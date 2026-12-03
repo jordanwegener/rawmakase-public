@@ -1,4 +1,4 @@
-//! Colour conversions the pipeline shares: sRGB and Lab, Rec. 2020, hue weights and the profile matrix.
+//! Color conversions the pipeline shares: sRGB and Lab, Rec. 2020, hue weights and the profile matrix.
 use super::*;
 
 pub(crate) fn srgb_to_lab(p: [f32; 3]) -> [f32; 3] {
@@ -20,7 +20,7 @@ pub(crate) fn srgb_to_lab(p: [f32; 3]) -> [f32; 3] {
         a,
     )
 }
-pub(super) fn lab_to_srgb(p: [f32; 3]) -> [f32; 3] {
+pub(crate) fn lab_to_srgb(p: [f32; 3]) -> [f32; 3] {
     let a = mul(
         [
             [1., 0.39633778, 0.21580376],
@@ -71,12 +71,15 @@ pub(crate) fn hue_weights(hue: f32) -> [f32; 8] {
     }
     weights
 }
-/// What the camera stage does to a camera sample before the profile's tables: each
-/// channel held at most at `clip`, then `matrix`, the profile's (`scene_color`).
+/// What the camera stage does to a camera sample before the profile's tables: a
+/// scanned negative's conversion to a positive, each channel held at most at `clip`,
+/// then `matrix`, the profile's (`scene_color`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Camera {
     pub(crate) matrix: [[f32; 3]; 3],
     pub(crate) clip: [f32; 3],
+    /// The film negative conversion, prepared for this photo (`develop::negative`).
+    pub(crate) negative: Option<crate::develop::negative::Inversion>,
 }
 /// No clip: `Camera::clip` for samples kept as they are.
 pub(crate) const UNCLIPPED: f32 = f32::MAX;
@@ -85,10 +88,12 @@ pub(crate) const UNCLIPPED: f32 = f32::MAX;
 /// profile's matrix; a RAW's is `Recipe::wb`, unclipped.
 pub(crate) fn camera_stage(m: &Metadata, r: &Recipe) -> Camera {
     let matrix = profile_matrix(m, r);
+    let negative = crate::develop::negative::Inversion::of(r, m);
     if !m.is_rendered() {
         return Camera {
             matrix,
             clip: [UNCLIPPED; 3],
+            negative,
         };
     }
     let wb = crate::model::white_balance::rendered_white_balance(
@@ -97,11 +102,84 @@ pub(crate) fn camera_stage(m: &Metadata, r: &Recipe) -> Camera {
     );
     Camera {
         matrix: crate::color::mul_matrix(matrix, wb.matrix),
-        clip: wb.clip.map(|c| c.min(UNCLIPPED)),
+        // Camera Raw 18.7 does not apply SDR's pre-matrix camera-white clip
+        // (`CAMERA_WHITE_SCALE = 6`) to HDR rendered masters, keeping linear WB
+        // gains up past 20× graphics white across warming, cooling, and
+        // cool-magenta settings.
+        clip: if r.hdr.is_active() {
+            [UNCLIPPED; 3]
+        } else {
+            wb.clip.map(|c| c.min(UNCLIPPED))
+        },
+        negative,
     }
 }
 fn profile_matrix(m: &Metadata, r: &Recipe) -> [[f32; 3]; 3] {
     r.profile
         .as_ref()
-        .map_or(m.matrix, |p| p.camera_matrix(r.temperature))
+        .map_or(m.matrix, |p| p.camera_matrix_at(r.temperature, r.tint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera_data::{Metadata, Source};
+    use crate::model::recipe::Recipe;
+
+    #[test]
+    fn rendered_camera_stage_preserves_cool_magenta_blue_and_clip() {
+        let m = Metadata {
+            source: Source::Rendered,
+            ..Default::default()
+        };
+        let mut r = Recipe::for_rendered(&m);
+        r.incremental_temperature = -25.;
+        r.incremental_tint = 100.;
+        r.update_wb(&m);
+        let stage = camera_stage(&m, &r);
+        assert!(
+            stage.clip.iter().all(|&c| c >= 0.37),
+            "Temp -25 Tint +100 camera stage clip must not collapse: {:?}",
+            stage.clip
+        );
+        // Applying the stage to a dark grey keeps all three sRGB channels positive
+        // (warm white rather than neon yellow).
+        let srgb = mul(stage.matrix, [0.02; 3]);
+        assert!(
+            srgb[0] > srgb[1] && srgb[1] > srgb[2] && srgb[2] > 0.01,
+            "Temp -25 Tint +100 camera stage should warm grey without dropping blue: {srgb:?}"
+        );
+    }
+
+    /// Camera Raw 18.7 does not apply SDR's `CAMERA_WHITE_SCALE = 6` pre-matrix clip to
+    /// HDR rendered masters (measured on a 16-bit BT.2020 PQ TIFF up to 20× graphics
+    /// white across strong warming, strong cooling, and cool-magenta WB).
+    #[test]
+    fn hdr_rendered_camera_stage_leaves_clip_unclipped() {
+        let m = Metadata {
+            source: Source::Rendered,
+            ..Default::default()
+        };
+        for (t, n) in [(100., 0.), (-100., 0.), (-50., 50.), (-25., 100.)] {
+            let mut sdr = Recipe::for_rendered(&m);
+            sdr.incremental_temperature = t;
+            sdr.incremental_tint = n;
+            sdr.update_wb(&m);
+            let sdr_stage = camera_stage(&m, &sdr);
+            assert!(
+                sdr_stage.clip.iter().any(|&c| c < 10.),
+                "SDR ({t}, {n}) should keep its pre-matrix clip: {:?}",
+                sdr_stage.clip
+            );
+
+            let mut hdr = sdr.clone();
+            hdr.hdr.enabled = true;
+            let hdr_stage = camera_stage(&m, &hdr);
+            assert_eq!(
+                hdr_stage.clip, [UNCLIPPED; 3],
+                "HDR rendered master ({t}, {n}) must not apply SDR pre-matrix clip"
+            );
+            assert_eq!(hdr_stage.matrix, sdr_stage.matrix);
+        }
+    }
 }

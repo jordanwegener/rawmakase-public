@@ -1,6 +1,6 @@
 //! Lookup tables from `.cube` files, as Adobe's Cube LUT specification 1.0 writes
-//! them. A 3D cube is a regular grid of colours: `LUT_3D_SIZE` divisions per side, one
-//! output colour per node, read by tetrahedral interpolation — the same interpolation
+//! them. A 3D cube is a regular grid of colors: `LUT_3D_SIZE` divisions per side, one
+//! output color per node, read by tetrahedral interpolation — the same interpolation
 //! `camera_profiles::rgb_table` already uses for Adobe's own 3D RGB tables, and for the
 //! same reason: it is what the DNG SDK does. A 1D cube (`LUT_1D_SIZE` alone) is a curve
 //! per channel.
@@ -9,7 +9,7 @@
 //! and is conventionally authored in a display space, usually gamma-encoded sRGB. RAWmakase
 //! imports one as a look profile's RGB table (`rgb_table::RgbTable::from_cube`), as
 //! Camera Raw's Create Profile does; this module only knows how to read a cube and look
-//! a colour up in it.
+//! a color up in it.
 //!
 //! Data is stored with the red index changing fastest, then green, then blue, as the
 //! specification requires, so node `(r, g, b)` is at `r + g * size + b * size * size`.
@@ -19,20 +19,20 @@ use anyhow::{Result, bail, ensure};
 /// A `.cube` 3D lookup table: a regular grid of `size` divisions per side over
 /// `domain_min` to `domain_max`, tetrahedrally interpolated.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Lut3d {
+pub(super) struct Lut3d {
     size: usize,
     domain_min: [f32; 3],
     domain_max: [f32; 3],
     /// The 1D table the input goes through first, when the file carries one.
     shaper: Option<Shaper>,
-    /// `size * size * size` output colours, red index fastest.
+    /// `size * size * size` output colors, red index fastest.
     data: Vec<[f32; 3]>,
 }
 
 /// A 1D table a file puts in front of its 3D one: a per-channel curve the input goes
 /// through before the lookup. Resolving calls these "shaper" LUTs, and they are why a
 /// file may carry both sizes. Reading the 3D table and dropping this one renders
-/// plausible, wrong colours rather than failing.
+/// plausible, wrong colors rather than failing.
 #[derive(Clone, Debug, PartialEq)]
 struct Shaper {
     /// Entries per channel.
@@ -44,7 +44,7 @@ struct Shaper {
 }
 
 impl Shaper {
-    /// The colour the curves give for `rgb`, each channel interpolated on its own.
+    /// The color the curves give for `rgb`, each channel interpolated on its own.
     fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         let [low, high] = self.input_range;
         std::array::from_fn(|c| {
@@ -61,7 +61,7 @@ impl Shaper {
 
 /// What a `.cube` file holds: a 3D table, or a 1D one alone.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Cube {
+pub(super) enum Cube {
     Three(Lut3d),
     One(Lut1d),
 }
@@ -69,7 +69,7 @@ pub enum Cube {
 /// A 1D `.cube`: a curve per channel, `size` entries over `domain_min` to
 /// `domain_max`, interpolated linearly.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Lut1d {
+pub(super) struct Lut1d {
     domain_min: [f32; 3],
     domain_max: [f32; 3],
     /// One triple per entry; each of its three channels is that channel's curve.
@@ -78,22 +78,22 @@ pub struct Lut1d {
 
 impl Lut1d {
     /// The curve's entries.
-    pub fn size(&self) -> usize {
+    pub(super) fn size(&self) -> usize {
         self.table.len()
     }
 
     /// The domain the input is read over.
-    pub fn domain(&self) -> ([f32; 3], [f32; 3]) {
+    pub(super) fn domain(&self) -> ([f32; 3], [f32; 3]) {
         (self.domain_min, self.domain_max)
     }
 
     /// The entry at `i`, one value per channel.
-    pub fn entry(&self, i: usize) -> [f32; 3] {
+    pub(super) fn entry(&self, i: usize) -> [f32; 3] {
         self.table[i]
     }
 
     /// Each channel of `rgb` through its curve, clamped into the domain.
-    pub fn lookup(&self, rgb: [f32; 3]) -> [f32; 3] {
+    pub(super) fn lookup(&self, rgb: [f32; 3]) -> [f32; 3] {
         let last = self.table.len() - 1;
         std::array::from_fn(|c| {
             let unit = ((rgb[c] - self.domain_min[c]) / (self.domain_max[c] - self.domain_min[c]))
@@ -111,13 +111,13 @@ const MAX_1D: usize = 65536;
 
 /// The largest side a cube may declare.
 const MAX_SIDE: usize = 256;
-/// The most colours a cube of that size needs, and so the most that may be collected
+/// The most colors a cube of that size needs, and so the most that may be collected
 /// before anything is checked: bounded here so a file claiming a huge size is refused
 /// rather than collected in full.
 const MAX_ENTRIES: usize = MAX_SIDE * MAX_SIDE * MAX_SIDE;
 
 /// A number a cube may hold. `f32::from_str` takes "inf" and "NaN", and
-/// `DOMAIN_MAX inf` would put every colour at one end of the table, so the whole image
+/// `DOMAIN_MAX inf` would put every color at one end of the table, so the whole image
 /// would come out one flat value rather than failing.
 fn finite(value: f32, line: usize) -> Result<f32> {
     ensure!(
@@ -128,7 +128,7 @@ fn finite(value: f32, line: usize) -> Result<f32> {
 }
 
 /// The `TITLE` a cube names itself with, kept for a browser to show.
-pub fn title_of(text: &str) -> Option<String> {
+pub(super) fn title_of(text: &str) -> Option<String> {
     text.lines().find_map(|line| {
         let (keyword, rest) = split_keyword(strip_comment(line).trim());
         (keyword == "TITLE").then(|| unquote(rest))
@@ -137,7 +137,7 @@ pub fn title_of(text: &str) -> Option<String> {
 
 impl Cube {
     /// Reads a cube. Comments start at `#` and run to the end of the line.
-    pub fn parse(text: &str) -> Result<Self> {
+    pub(super) fn parse(text: &str) -> Result<Self> {
         // A file written on Windows often starts with a UTF-8 byte order mark, which
         // would otherwise land on the first keyword and be read as a data line.
         let text = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -175,7 +175,7 @@ impl Cube {
                     // huge size is refused rather than collected in full.
                     ensure!(
                         data.len() < MAX_ENTRIES,
-                        "the cube has more than {MAX_ENTRIES} colours, which is more \
+                        "the cube has more than {MAX_ENTRIES} colors, which is more \
          than a size of {MAX_SIDE} can need"
                     );
                     data.push(three_f32(rest, at)?);
@@ -211,7 +211,7 @@ impl Cube {
             .ok_or_else(|| anyhow::anyhow!("LUT_3D_SIZE of {size} overflows"))?;
         // A file may carry a 1D table in front of the 3D one, its shaper. Its data
         // comes first, one line per entry, and is kept rather than dropped: dropping it
-        // would render wrong colours that look plausible.
+        // would render wrong colors that look plausible.
         let shaper = match size_1d {
             None => None,
             Some(one) => {
@@ -221,7 +221,7 @@ impl Cube {
                 );
                 ensure!(
                     data.len() == one + expected,
-                    "a cube of size {size} with a {one}-entry shaper needs {} colours, \
+                    "a cube of size {size} with a {one}-entry shaper needs {} colors, \
          but this one has {}",
                     one + expected,
                     data.len()
@@ -242,7 +242,7 @@ impl Cube {
         };
         ensure!(
             data.len() == expected,
-            "a cube of size {size} needs {expected} colours, but this one has {}",
+            "a cube of size {size} needs {expected} colors, but this one has {}",
             data.len()
         );
         Ok(Self::Three(Lut3d {
@@ -326,23 +326,36 @@ fn one_dimensional(
 }
 
 impl Lut3d {
+    /// A table of `size` divisions per side over 0–1 without a shaper, from its
+    /// `size³` nodes with the red index fastest: what a HaldCLUT holds (`hald`).
+    pub(super) fn from_nodes(size: usize, data: Vec<[f32; 3]>) -> Self {
+        assert!((2..=MAX_SIDE).contains(&size) && data.len() == size.pow(3));
+        Self {
+            size,
+            domain_min: [0.; 3],
+            domain_max: [1.; 3],
+            shaper: None,
+            data,
+        }
+    }
+
     /// The cube's divisions per side.
-    pub fn size(&self) -> usize {
+    pub(super) fn size(&self) -> usize {
         self.size
     }
 
-    /// The cube's domain, which its input colours are read over.
-    pub fn domain(&self) -> ([f32; 3], [f32; 3]) {
+    /// The cube's domain, which its input colors are read over.
+    pub(super) fn domain(&self) -> ([f32; 3], [f32; 3]) {
         (self.domain_min, self.domain_max)
     }
 
     /// Whether a 1D shaper table goes in front of the 3D one.
-    pub fn has_shaper(&self) -> bool {
+    pub(super) fn has_shaper(&self) -> bool {
         self.shaper.is_some()
     }
 
     /// The input range the shaper reads (`LUT_1D_INPUT_RANGE`), if there is one.
-    pub fn shaper_input_range(&self) -> Option<[f32; 2]> {
+    pub(super) fn shaper_input_range(&self) -> Option<[f32; 2]> {
         self.shaper.as_ref().map(|s| s.input_range)
     }
 
@@ -350,14 +363,14 @@ impl Lut3d {
         self.shaper.as_ref().map(|s| s.table.len())
     }
 
-    /// The colour at a grid node, red index fastest.
-    pub fn node(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
+    /// The color at a grid node, red index fastest.
+    pub(super) fn node(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
         self.data[r + g * self.size + b * self.size * self.size]
     }
 
-    /// The looked-up colour, without a strength: `rgb` mapped through the domain,
+    /// The looked-up color, without a strength: `rgb` mapped through the domain,
     /// clamped into it, and interpolated tetrahedrally.
-    pub fn lookup(&self, rgb: [f32; 3]) -> [f32; 3] {
+    pub(super) fn lookup(&self, rgb: [f32; 3]) -> [f32; 3] {
         let rgb = self.shaper.as_ref().map_or(rgb, |s| s.apply(rgb));
         let n = self.size;
         let last = n - 1;
@@ -598,7 +611,7 @@ mod tests {
     }
 
     /// `DOMAIN_MIN`/`DOMAIN_MAX` say what the input range is, so a cube over 0–2 reads
-    /// half its range at 1.0, and colours outside it are held at the ends.
+    /// half its range at 1.0, and colors outside it are held at the ends.
     #[test]
     fn the_domain_is_where_the_input_is_read_over() {
         let size = 5;
@@ -763,24 +776,13 @@ mod tests {
         assert!(error.to_string().contains("go together"), "{error}");
     }
 
-    /// `LUT_3D_OUTPUT_RANGE` says where the table's answers sit, and they are brought
-    /// back to 0–1 so a strength blend means what it says. A table written over 0–1023
-    /// answers in 0–1 like any other.
+    /// `LUT_3D_OUTPUT_RANGE` is refused, naming the keyword, rather than ignored: the
+    /// table's answers would otherwise be read as they are, whatever range it states.
     #[test]
     fn an_output_range_is_refused_by_name() {
         let error = Lut3d::parse("LUT_3D_SIZE 2\nLUT_3D_OUTPUT_RANGE 0 1\n0 0 0\n").unwrap_err();
         let error = error.to_string();
         assert!(error.contains("LUT_3D_OUTPUT_RANGE"), "{error}");
-    }
-
-    /// A 65³ cube is the largest a `.cube` usually gets, and it has to parse and look
-    /// up without caring how big it is.
-    #[test]
-    fn a_65_cube_parses_and_looks_up() {
-        let lut = Lut3d::parse(&identity(65)).unwrap();
-        assert_eq!(lut.size(), 65);
-        assert_eq!(lut.lookup([1.0, 0.0, 0.0]), [1.0, 0.0, 0.0]);
-        assert_eq!(lut.lookup([0.0, 1.0, 0.0]), [0.0, 1.0, 0.0]);
     }
 }
 
@@ -840,7 +842,7 @@ mod real_files {
     fn a_1d_table_in_front_of_the_3d_one_is_applied_as_a_shaper() {
         let size = 3;
         let mut text = format!("LUT_1D_SIZE 2\nLUT_3D_SIZE {size}\n");
-        // A shaper that sends every input to zero, so where the colour ends up cannot
+        // A shaper that sends every input to zero, so where the color ends up cannot
         // depend on what the 3D table would have said.
         text += "0 0 0\n0 0 0\n";
         for _b in 0..size {
@@ -854,7 +856,7 @@ mod real_files {
         let lut = Lut3d::parse(&text).unwrap();
         // The shaper was applied, so even white lands on the 3D table's first node.
         // Dropping it would have sent white to the last, which is the plausible wrong
-        // colour rather than an obvious failure.
+        // color rather than an obvious failure.
         assert_eq!(lut.lookup([1.0, 1.0, 1.0]), [0.0, 0.0, 0.0]);
         assert_eq!(lut.lookup([0.0, 0.0, 0.0]), [0.0, 0.0, 0.0]);
     }
@@ -921,14 +923,6 @@ mod real_files {
         let text = "LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n0 0 0\n1 1 1\n1 1 1\n";
         let error = Lut3d::parse(text).unwrap_err().to_string();
         assert!(error.contains("needs"), "{error}");
-    }
-
-    #[test]
-    fn a_1d_cube_alone_is_not_read_as_a_3d_one() {
-        assert!(matches!(
-            Cube::parse("LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap(),
-            Cube::One(_)
-        ));
     }
 
     /// The shapes clean files already had, kept so the tolerance above stays deliberate

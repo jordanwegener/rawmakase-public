@@ -1,4 +1,4 @@
-//! RAWmakase's own camera profiles, available for every camera with a colour matrix.
+//! RAWmakase's own camera profiles, available for every camera with a color matrix.
 //! They need no imported files, so presets and new photos render the same on every
 //! system. Everything here is our own work, released with the rest of RAWmakase.
 //!
@@ -85,7 +85,7 @@ const COLOR_BANDS: &[Band] = &[
     },
 ];
 /// Highlights lose up to this share of their saturation near white, so bright
-/// colours roll off instead of clipping to a flat hue.
+/// colors roll off instead of clipping to a flat hue.
 const COLOR_HIGHLIGHT_ROLLOFF: f32 = 0.1;
 /// Encoded-sRGB points of the Color look's curve: a mild S around mid grey.
 const COLOR_CURVE: &[[f32; 2]] = &[
@@ -97,10 +97,10 @@ const COLOR_CURVE: &[[f32; 2]] = &[
 ];
 const DIMS: [usize; 3] = [72, 8, 8];
 
-/// RAWmakase Standard for this camera, or None without a usable colour matrix.
+/// RAWmakase Standard for this camera, or None without a usable color matrix.
 pub fn standard(m: &Metadata) -> Option<CameraProfile> {
     matrix_standard(m).or_else(|| {
-        // LibRaw reports no matrix for some DNGs; use the D65 matrix the DNG's own
+        // Without a matrix from the decoder, use the D65 matrix the DNG's own
         // profile carries.
         let embedded = super::builtin(m)?;
         let mut with_matrix = m.clone();
@@ -109,7 +109,7 @@ pub fn standard(m: &Metadata) -> Option<CameraProfile> {
     })
 }
 
-/// RAWmakase Standard from the photo's own colour matrix (`Metadata::cam_xyz`)
+/// RAWmakase Standard from the photo's own color matrix (`Metadata::cam_xyz`)
 /// alone, never from a DNG's embedded profile.
 pub(super) fn matrix_standard(m: &Metadata) -> Option<CameraProfile> {
     let mut p = CameraProfile::camera_matrix_default(m)?;
@@ -118,7 +118,7 @@ pub(super) fn matrix_standard(m: &Metadata) -> Option<CameraProfile> {
     Some(p)
 }
 
-/// RAWmakase Color for this camera, or None without a usable colour matrix.
+/// RAWmakase Color for this camera, or None without a usable color matrix.
 pub fn color(m: &Metadata) -> Option<CameraProfile> {
     let base = standard(m)?;
     let mut p = base.clone();
@@ -137,6 +137,7 @@ pub fn color(m: &Metadata) -> Option<CameraProfile> {
         table: Some(color_table()),
         rgb: None,
         settings: Default::default(),
+        channels: None,
         curve: Box::new(CurveLut::new(&ToneCurve {
             points: COLOR_CURVE.to_vec(),
             ..Default::default()
@@ -144,6 +145,42 @@ pub fn color(m: &Metadata) -> Option<CameraProfile> {
     });
     p.validate().ok()?;
     Some(p)
+}
+
+/// The RAWmakase Standard that `color`, a RAWmakase Color, is built on: the same
+/// profile without its look, so the same matrices, calibration, tone curve and
+/// exposure, bit for bit. Taken from the profile itself rather than built again from
+/// the photo's metadata, so it is the Color's own base even where the camera's data has
+/// changed since the Color was chosen. `None` for any other profile.
+pub fn standard_of(color: &CameraProfile) -> Option<CameraProfile> {
+    let look = color.enhanced.as_ref()?;
+    if color.name != COLOR || look.base_name != STANDARD {
+        return None;
+    }
+    let mut p = color.clone();
+    p.name = STANDARD.into();
+    p.enhanced = None;
+    Some(p)
+}
+
+/// What a photo whose profile is `own` takes when another photo's settings bring
+/// `incoming`, RAWmakase Standard, where that takes no more than RAWmakase Color's
+/// look off: `own` is RAWmakase Color, and the photo takes its own Color's Standard
+/// ([`standard_of`]); or `own` is already RAWmakase Standard (a frame converted
+/// before), and the photo keeps it. Either way the matrices and exposure stay the
+/// photo's. `None` for any other change of profile. Settings transferred this way
+/// keep the photo's white balance and baseline exposure
+/// (`model::settings_groups::transfer`), as turning a colour negative conversion on
+/// does on the photo itself.
+pub fn look_taken_off(own: &CameraProfile, incoming: &CameraProfile) -> Option<CameraProfile> {
+    let is_standard = |p: &CameraProfile| p.name == STANDARD && p.enhanced.is_none();
+    if !is_standard(incoming) {
+        return None;
+    }
+    if is_standard(own) {
+        return Some(own.clone());
+    }
+    standard_of(own)
 }
 
 fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
@@ -267,6 +304,33 @@ mod tests {
         assert!(color(&dng).is_some());
     }
 
+    /// RAWmakase Color is RAWmakase Standard with a look and its own name, and nothing
+    /// else: taking the look off gives Standard back exactly, for a camera's own matrix
+    /// and for a DNG's embedded one. Only Color gives a base.
+    #[test]
+    fn rawmakase_color_without_its_look_is_rawmakase_standard() {
+        let dng = Metadata {
+            cam_xyz: [[0.; 3]; 3],
+            embedded_dcp: Some(x100f_dcp()),
+            ..camera()
+        };
+        let identity = Metadata {
+            make: "Synthetic".into(),
+            model: "Identity".into(),
+            cam_xyz: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            ..Default::default()
+        };
+        for m in [camera(), dng, identity] {
+            let color = color(&m).unwrap();
+            assert_eq!(standard_of(&color), standard(&m), "{} {}", m.make, m.model);
+        }
+        let standard = standard(&camera()).unwrap();
+        assert_eq!(standard_of(&standard), None);
+        let mut renamed = color(&camera()).unwrap();
+        renamed.name = "Adobe Color".into();
+        assert_eq!(standard_of(&renamed), None);
+    }
+
     #[test]
     fn color_keeps_neutrals_and_black_and_white() {
         let m = camera();
@@ -291,7 +355,7 @@ mod tests {
     fn color_look_is_gentle() {
         let m = camera();
         let (standard, color) = (super::standard(&m).unwrap(), super::color(&m).unwrap());
-        // Mid-tone colours move, but stay close to Standard.
+        // Mid-tone colors move, but stay close to Standard.
         for rgb in [
             [0.45, 0.2, 0.12],
             [0.1, 0.3, 0.08],

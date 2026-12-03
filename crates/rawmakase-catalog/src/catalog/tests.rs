@@ -49,7 +49,7 @@ fn lightroom_folder_stacks_are_imported_with_their_top_and_collapse() -> Result<
         )?;
     }
     let destination = d.path().join("stacks.rawmakase");
-    import_lightroom(&source, &destination)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
     let cat = Catalog::open(&destination)?;
     assert_eq!(
         cat.stack_of(PhotoId(40))?,
@@ -62,6 +62,43 @@ fn lightroom_folder_stacks_are_imported_with_their_top_and_collapse() -> Result<
         .db_for_tests()
         .query_row("SELECT count(*) FROM stacks", [], |r| r.get(0))?;
     assert_eq!(stacks, 2);
+    Ok(())
+}
+#[test]
+fn lightroom_original_filenames_become_import_facts() -> Result<()> {
+    let d = tempfile::tempdir()?;
+    // A catalog without the column gives no facts: none is invented.
+    let source = d.path().join("old.lrcat");
+    fixture(&source)?;
+    let destination = d.path().join("old.rawmakase");
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
+    assert_eq!(
+        Catalog::open(&destination)?.import_facts(PhotoId(40))?,
+        None
+    );
+    // Lightroom Classic's: the name the file had when Lightroom imported
+    // it, for the master only (a virtual copy reads its master's).
+    let source = d.path().join("renamed.lrcat");
+    fixture(&source)?;
+    {
+        let db = Connection::open(&source)?;
+        db.execute_batch(
+            "ALTER TABLE AgLibraryFile ADD COLUMN originalFilename TEXT;
+             UPDATE AgLibraryFile SET originalFilename='DSCF0001.RAF' WHERE id_local=30;
+             INSERT INTO AgLibraryFile VALUES(31,20,'other.ARW','other','ARW',NULL),(32,20,'third.ARW','third','ARW','');
+             INSERT INTO Adobe_images VALUES(42,31,'',0,0,'','RAW','',NULL,'AB'),(43,32,'',0,0,'','RAW','',NULL,'AB');",
+        )?;
+    }
+    let destination = d.path().join("renamed.rawmakase");
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
+    let cat = Catalog::open(&destination)?;
+    assert_eq!(
+        cat.import_facts(PhotoId(40))?,
+        Some(("DSCF0001.RAF".into(), None, None, false))
+    );
+    for id in [41, 42, 43] {
+        assert_eq!(cat.import_facts(PhotoId(id))?, None, "{id}");
+    }
     Ok(())
 }
 #[test]
@@ -93,7 +130,7 @@ fn lightroom_metadata_preserves_all_labels_flags_and_unrated_photos() -> Result<
     }
     let original = std::fs::read(&source)?;
     let destination = d.path().join("metadata.rawmakase");
-    import_lightroom(&source, &destination)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
     let mut cat = Catalog::open(&destination)?;
     let photos = cat.photos()?;
     let unrated = photos.iter().find(|p| p.id == PhotoId(40)).unwrap();
@@ -146,37 +183,23 @@ fn lightroom_metadata_preserves_all_labels_flags_and_unrated_photos() -> Result<
     Ok(())
 }
 #[test]
-fn a_catalog_too_large_to_archive_imports_without_its_archive() -> Result<()> {
+fn an_import_keeps_no_copy_of_the_lightroom_catalog() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("source.lrcat");
     fixture(&source)?;
     let size = std::fs::metadata(&source)?.len();
-    let archived = dir.path().join("Archived.rawmakase");
-    super::lightroom::import_archiving_up_to(&source, &archived, size)?;
-    let archive: Vec<u8> = Catalog::open(&archived)?.db_for_tests().query_row(
-        "SELECT original_catalog FROM sources",
-        [],
-        |r| r.get(0),
-    )?;
-    assert_eq!(archive, std::fs::read(&source)?);
-    // One byte over the limit: imported in full, but with an empty archive.
     let output = dir.path().join("Photos.rawmakase");
-    super::lightroom::import_archiving_up_to(&source, &output, size - 1)?;
-    let mut cat = Catalog::open(&output)?;
-    let (original_size, archive): (i64, Vec<u8>) = cat.db_for_tests().query_row(
-        "SELECT original_size, original_catalog FROM sources",
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &output)?;
+    let cat = Catalog::open(&output)?;
+    let (path, original_size, archive): (String, i64, Vec<u8>) = cat.db_for_tests().query_row(
+        "SELECT path, original_size, original_catalog FROM sources",
         [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
+    assert_eq!(path, source.to_string_lossy());
     assert_eq!(original_size as u64, size);
     assert!(archive.is_empty());
-    let photos = cat.photos()?;
-    assert_eq!(photos.len(), 2);
-    assert_eq!(photos[0].rating, 4);
-    assert_eq!(photos[0].keywords, "City");
-    // Opening it has nothing to backfill from.
-    assert_eq!(cat.backfill_lightroom_history()?, 0);
-    assert_eq!(cat.backfill_keyword_export()?, 0);
+    assert_eq!(cat.photos()?.len(), 2);
     Ok(())
 }
 #[test]
@@ -187,18 +210,14 @@ fn import_is_lossless_atomic_and_virtual_copies_are_independent() -> Result<()> 
     let bytes = std::fs::read(&source)?;
     let identity = Identity::read(&source)?;
     let output = dir.path().join("Photos.rawmakase");
-    import_lightroom(&source, &output)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &output)?;
     assert_eq!(identity, Identity::read(&source)?);
     assert_eq!(bytes, std::fs::read(&source)?);
     let mut cat = Catalog::open(&output)?;
-    let archive: Vec<u8> =
-        cat.db_for_tests()
-            .query_row("SELECT original_catalog FROM sources", [], |r| r.get(0))?;
-    assert_eq!(archive, bytes);
     let photos = cat.photos()?;
     assert_eq!(photos.len(), 2);
     assert_eq!(photos[0].rating, 4);
-    assert_eq!(photos[0].keywords, "City");
+    assert_eq!(photos[0].keywords, ["City"]);
     assert_eq!(photos[1].copy_name, "B&W");
     assert_eq!(cat.collection_members(CollectionId(50))?.len(), 2);
     let local = dir.path().join("local");
@@ -221,6 +240,7 @@ fn import_is_lossless_atomic_and_virtual_copies_are_independent() -> Result<()> 
     cat.save_edit(
         PhotoId(40),
         &p,
+        &crate::storage::Identity::read(&p)?,
         &edit,
         &ExportOptions::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -237,6 +257,7 @@ fn import_is_lossless_atomic_and_virtual_copies_are_independent() -> Result<()> 
         cat.save_edit(
             PhotoId(40),
             &p,
+            &crate::storage::Identity::read(&p)?,
             &edit,
             &ExportOptions::default(),
             crate::catalog::HistoryUpdate::Keep
@@ -244,7 +265,7 @@ fn import_is_lossless_atomic_and_virtual_copies_are_independent() -> Result<()> 
         .is_err()
     );
     let size = output.metadata()?.len();
-    assert!(import_lightroom(&source, &output).is_err());
+    assert!(import_lightroom(&crate::catalog::Opener::for_tests(), &source, &output).is_err());
     assert_eq!(size, output.metadata()?.len());
     assert_eq!(bytes, std::fs::read(&source)?);
     Ok(())
@@ -255,12 +276,12 @@ fn bad_imports_leave_no_destination_and_future_catalogs_are_rejected() -> Result
     let source = dir.path().join("bad.lrcat");
     std::fs::write(&source, b"not sqlite")?;
     let dest = dir.path().join("bad.rawmakase");
-    assert!(import_lightroom(&source, &dest).is_err());
+    assert!(import_lightroom(&crate::catalog::Opener::for_tests(), &source, &dest).is_err());
     assert!(!dest.exists());
     std::fs::remove_file(&source)?;
     fixture(&source)?;
     std::fs::write(dir.path().join("bad.lrcat-wal"), b"active")?;
-    assert!(import_lightroom(&source, &dest).is_err());
+    assert!(import_lightroom(&crate::catalog::Opener::for_tests(), &source, &dest).is_err());
     assert!(!dest.exists());
     std::fs::remove_file(dir.path().join("bad.lrcat-wal"))?;
     let db = Connection::open(&source)?;
@@ -269,7 +290,7 @@ fn bad_imports_leave_no_destination_and_future_catalogs_are_rejected() -> Result
         [],
     )?;
     drop(db);
-    assert!(import_lightroom(&source, &dest).is_err());
+    assert!(import_lightroom(&crate::catalog::Opener::for_tests(), &source, &dest).is_err());
     assert!(!dest.exists());
     let cat = Catalog::create(&dest)?;
     cat.db_for_tests()
@@ -329,7 +350,9 @@ fn lightroom_jpeg_edits_import_with_embedded_and_relative_white_balance() -> Res
         source: crate::camera_data::Source::Rendered,
         ..Default::default()
     };
-    let profiles = crate::camera_profiles::installed(&m).0;
+    let profiles = crate::camera_profiles::ProfileLibrary::none()
+        .installed(&m)
+        .0;
     // A synthetic record, shaped as Lightroom stores a JPEG's Develop settings.
     let text = r#"s = { CameraProfile = "Embedded", Exposure2012 = 0.5, IncrementalTemperature = 25, IncrementalTint = -10, ProcessVersion = "15.4", WhiteBalance = "Custom" }"#;
     let (r, w) = convert_develop(text, &m, &profiles, None)?;
@@ -513,6 +536,28 @@ fn lightroom_edits_fall_back_to_rawmakase_profiles() -> Result<()> {
     assert_eq!(r.exposure, 0.5);
     assert_eq!(r.profile.as_ref().unwrap().name, open::STANDARD);
     assert!(w.iter().any(|s| s.contains("Adobe Vivid")), "{w:?}");
+    // The look's own `ConvertToGrayscale`, in the settings the catalog stores with it,
+    // sets the Treatment, as in Camera Raw (#666); a look that isn't available
+    // leaves the photo's own flag.
+    let look = |name: &str, flag: &str| {
+        format!(
+            r#"s = {{ ConvertToGrayscale = true, CameraProfile = "Adobe Standard", Look = {{ Name = "{name}", Amount = 1, Parameters = {{ ConvertToGrayscale = {flag}, ProcessVersion = "11.0" }} }} }}"#
+        )
+    };
+    let (r, _) = convert_develop(&look("Adobe Color", "false"), &m, &profiles, None)?;
+    assert_eq!(r.profile.as_ref().unwrap().name, open::COLOR);
+    assert!(!r.effects.monochrome);
+    let (r, _) = convert_develop(&look("Adobe Vivid", "false"), &m, &profiles, None)?;
+    assert!(r.effects.monochrome);
+    // Settings that can't be read leave the photo's flag rather than failing the edit.
+    let (r, _) = convert_develop(
+        &look("Adobe Color", "false, Bad-Key = 1"),
+        &m,
+        &profiles,
+        None,
+    )?;
+    assert_eq!(r.profile.as_ref().unwrap().name, open::COLOR);
+    assert!(r.effects.monochrome);
     Ok(())
 }
 #[test]
@@ -610,16 +655,12 @@ fn lightroom_history_text_is_bounded_by_its_declared_length() {
     );
 }
 #[test]
-fn process_version_2010_edits_keep_exposure_and_report_the_rest() -> Result<()> {
+fn process_version_2010_edits_convert_their_basic_controls() -> Result<()> {
     let text = r#"s = { ProcessVersion = "5.7", Exposure = 0.75, Contrast = 40, Brightness = 50, Clarity = 0 }"#;
     let (r, w) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
     assert_eq!(r.exposure, 0.75);
-    assert!(w.iter().any(|s| s.starts_with("Contrast")));
-    // Controls at their legacy defaults are not reported.
-    assert!(
-        !w.iter()
-            .any(|s| s.starts_with("Brightness") || s.starts_with("Clarity"))
-    );
+    assert!((r.contrast - 0.2).abs() < 1e-6, "{}", r.contrast);
+    assert!(w.is_empty(), "{w:?}");
     // With 2012 keys present the legacy ones are ignored.
     let text = r#"s = { ProcessVersion = "11.0", Exposure = 0.75, Exposure2012 = 0.25 }"#;
     let (r, _) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
@@ -673,6 +714,7 @@ fn catalog_keeps_spots_and_masks_out_of_the_recipe_column() -> Result<()> {
     c.save_edit(
         id,
         &photo,
+        &crate::storage::Identity::read(&photo)?,
         &r,
         &ExportOptions::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -687,11 +729,14 @@ fn catalog_keeps_spots_and_masks_out_of_the_recipe_column() -> Result<()> {
             })?;
     assert!(!column.contains("masks"));
     assert_eq!(c.load_edit(id, &photo)?.unwrap().recipe, r);
-    let (text, _) = c.edit_texts(id)?;
-    assert_eq!(serde_json::from_str::<Recipe>(&text.unwrap())?, r);
+    assert_eq!(
+        c.preview_edit(id)?,
+        crate::catalog::PreviewEdit::Saved(Ok(Box::new(r.clone())))
+    );
     c.save_edit(
         id,
         &photo,
+        &crate::storage::Identity::read(&photo)?,
         &Recipe::default(),
         &ExportOptions::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -713,7 +758,7 @@ fn adding_a_folder_imports_sidecar_edits() -> Result<()> {
         exposure: 0.75,
         ..Default::default()
     };
-    super::legacy_sidecar::save(&edited, &edit, &ExportOptions::default())?;
+    super::legacy_sidecar::save(&edited, &edit, &ExportOptions::default(), dir.path())?;
     let mut cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
     assert_eq!(cat.add_folder(&folder)?, 2);
     let photos = cat.photos()?;
@@ -728,27 +773,6 @@ fn adding_a_folder_imports_sidecar_edits() -> Result<()> {
     assert!(cat.load_edit(plain_photo.id, &plain_photo.path)?.is_none());
     // The sidecar is left as it was.
     assert!(super::legacy_sidecar::sidecar_path(&edited).exists());
-    Ok(())
-}
-#[test]
-fn lightroom_history_is_backfilled_once() -> Result<()> {
-    let d = tempfile::tempdir()?;
-    let dest = d.path().join("catalog.rawmakase");
-    let mut cat = Catalog::create(&dest)?;
-    // A stored Lightroom catalog from before history steps were kept.
-    let original = d.path().join("original.lrcat");
-    Connection::open(&original)?.execute_batch("CREATE TABLE Adobe_images(id_local INTEGER)")?;
-    cat.db_for_tests().execute(
-        "INSERT INTO sources(path, original_size, original_catalog) VALUES ('x.lrcat', 0, ?)",
-        [std::fs::read(&original)?],
-    )?;
-    assert_eq!(cat.backfill_lightroom_history()?, 0);
-    // Reading it again would now fail: it is not read again, on this or a later open.
-    cat.db_for_tests()
-        .execute("UPDATE sources SET original_catalog=randomblob(4096)", [])?;
-    assert_eq!(cat.backfill_lightroom_history()?, 0);
-    drop(cat);
-    assert_eq!(Catalog::open(&dest)?.backfill_lightroom_history()?, 0);
     Ok(())
 }
 #[test]
@@ -769,6 +793,7 @@ fn virtual_copies_are_created_promoted_renamed_and_removed() -> Result<()> {
     cat.save_edit(
         original.id,
         &path,
+        &crate::storage::Identity::read(&path)?,
         &edit,
         &ExportOptions::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -788,7 +813,7 @@ fn virtual_copies_are_created_promoted_renamed_and_removed() -> Result<()> {
     assert_eq!(copy.master, Some(original.id));
     assert_eq!(copy.copy_name, "Copy 1");
     assert_eq!((copy.rating, copy.flag, copy.label.as_str()), (3, 1, "Red"));
-    assert_eq!(copy.keywords, "City");
+    assert_eq!(copy.keywords, ["City"]);
     let copy = photos.iter().find(|p| p.id == second).unwrap();
     assert_eq!(
         (copy.master, copy.copy_name.as_str()),
@@ -803,6 +828,7 @@ fn virtual_copies_are_created_promoted_renamed_and_removed() -> Result<()> {
     cat.save_edit(
         first,
         &path,
+        &crate::storage::Identity::read(&path)?,
         &other,
         &ExportOptions::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -891,7 +917,7 @@ fn lightroom_import_copies_photo_info_from_apex_values() -> Result<()> {
         )?;
     }
     let output = d.path().join("info.rawmakase");
-    import_lightroom(&source, &output)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &output)?;
     let cat = Catalog::open(&output)?;
     let info = cat.photo_info(PhotoId(40))?.unwrap();
     assert_eq!(info.camera.as_deref(), Some("ILCE-7M2"));
@@ -903,8 +929,11 @@ fn lightroom_import_copies_photo_info_from_apex_values() -> Result<()> {
     assert_eq!(info.iso_text().as_deref(), Some("ISO 1000"));
     // A quarter-turned photo shows taller than it is stored.
     assert_eq!(info.dimensions_text().as_deref(), Some("4000 × 6000"));
-    // A virtual copy has its master's info.
-    assert_eq!(cat.photo_info(PhotoId(41))?, Some(info));
+    // A virtual copy has its master's info, read one by one or all at once.
+    assert_eq!(cat.photo_info(PhotoId(41))?, Some(info.clone()));
+    let all = cat.photo_infos()?;
+    assert_eq!(all.get(&PhotoId(40)), Some(&info));
+    assert_eq!(all.get(&PhotoId(41)), Some(&info));
     Ok(())
 }
 #[test]
@@ -955,7 +984,7 @@ fn edit_times_come_from_rawmakase_or_else_lightroom_history() -> Result<()> {
 
 /// A develop-history snapshot as Lightroom stores it: a 4-byte big-endian
 /// length and a zlib stream.
-fn compressed(text: &str) -> Vec<u8> {
+pub(super) fn compressed(text: &str) -> Vec<u8> {
     use std::io::Write;
     let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     z.write_all(text.as_bytes()).unwrap();
@@ -1003,7 +1032,7 @@ fn imported_develop_history_is_copied_in_date_order_and_decoded() -> Result<()> 
     drop(db);
 
     let dest = d.path().join("history.rawmakase");
-    import_lightroom(&source, &dest)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &dest)?;
     let cat = Catalog::open(&dest)?;
     let steps = cat.lightroom_history(PhotoId(40))?;
     // Ordered by dateCreated, the step with no text dropped, the zlib snapshot
@@ -1068,6 +1097,7 @@ fn reopening_a_catalog_adds_the_tables_a_newer_release_needs() -> Result<()> {
     cat.save_edit(
         id,
         &photo,
+        &crate::storage::Identity::read(&photo)?,
         &Recipe::default(),
         &ExportOptions::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -1103,7 +1133,7 @@ fn lightroom_import_reads_each_photos_descriptive_metadata() -> Result<()> {
         )?;
     }
     let destination = d.path().join("descriptive.rawmakase");
-    import_lightroom(&source, &destination)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
     let cat = Catalog::open(&destination)?;
     let title = |id| -> Result<_> { Ok(cat.descriptive(id)?.title) };
     assert_eq!(
@@ -1123,7 +1153,7 @@ fn lightroom_import_reads_each_photos_descriptive_metadata() -> Result<()> {
     Ok(())
 }
 #[test]
-fn lightroom_keyword_export_options_are_imported_and_backfilled() -> Result<()> {
+fn lightroom_keyword_export_options_are_imported() -> Result<()> {
     let d = tempfile::tempdir()?;
     let source = d.path().join("keywords.lrcat");
     fixture(&source)?;
@@ -1138,8 +1168,8 @@ fn lightroom_keyword_export_options_are_imported_and_backfilled() -> Result<()> 
         )?;
     }
     let destination = d.path().join("keywords.rawmakase");
-    import_lightroom(&source, &destination)?;
-    let mut cat = Catalog::open(&destination)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
+    let cat = Catalog::open(&destination)?;
     let exported = |cat: &Catalog| -> Result<Vec<(Vec<String>, Vec<bool>)>> {
         Ok(cat
             .keywords(PhotoId(40))?
@@ -1155,15 +1185,6 @@ fn lightroom_keyword_export_options_are_imported_and_backfilled() -> Result<()> 
         ),
     ];
     assert_eq!(exported(&cat)?, expected);
-    // A catalog imported before the options were kept gets them once.
-    cat.db_for_tests().execute_batch(
-        "DELETE FROM keyword_export;
-         DELETE FROM meta WHERE key='lightroom_keyword_export_backfilled';",
-    )?;
-    assert!(exported(&cat)?.iter().all(|(_, e)| e.iter().all(|x| *x)));
-    assert_eq!(cat.backfill_keyword_export()?, 2);
-    assert_eq!(cat.backfill_keyword_export()?, 0);
-    assert_eq!(exported(&cat)?, expected);
     Ok(())
 }
 #[test]
@@ -1174,7 +1195,7 @@ fn lightroom_root_keyword_is_left_out_and_holds_the_top_level() -> Result<()> {
     let source = d.path().join("root.lrcat");
     fixture(&source)?;
     let destination = d.path().join("root.rawmakase");
-    import_lightroom(&source, &destination)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
     let mut cat = Catalog::open(&destination)?;
     let paths = |cat: &Catalog, id| -> Result<Vec<(Vec<String>, Vec<bool>)>> {
         Ok(cat
@@ -1222,12 +1243,15 @@ fn lightroom_root_keyword_is_left_out_and_holds_the_top_level() -> Result<()> {
     cat.add_keyword(&[PhotoId(40)], 59)?;
     assert_eq!(paths(&cat, PhotoId(40))?.len(), 2);
     let photo = cat.photos()?.into_iter().find(|p| p.id == PhotoId(40));
-    assert_eq!(photo.map(|p| p.keywords), Some("City, City".into()));
+    assert_eq!(
+        photo.map(|p| p.keywords),
+        Some(vec!["City".to_string(), "City".into()])
+    );
     Ok(())
 }
 #[test]
 fn develop_history_saves_with_the_edit_and_goes_with_the_photo() -> Result<()> {
-    use crate::catalog::{HistoryUpdate, SavedHistory, SavedStep};
+    use crate::catalog::{HistoryUpdate, SavedHistory, SavedStep, StoredHistory};
     use crate::export_settings::ExportOptions;
     let d = tempfile::tempdir()?;
     let photos = d.path().join("photos");
@@ -1254,14 +1278,28 @@ fn develop_history_saves_with_the_edit_and_goes_with_the_photo() -> Result<()> {
     c.save_edit(
         id,
         &photo,
+        &crate::storage::Identity::read(&photo)?,
         &edited,
         &export,
         HistoryUpdate::Replace(&history),
     )?;
-    assert_eq!(c.load_history(id)?, Some(history.clone()));
+    assert_eq!(
+        c.load_history(id).readable().unwrap(),
+        Some(history.clone())
+    );
     // Saving from outside Develop keeps it.
-    c.save_edit(id, &photo, &Recipe::default(), &export, HistoryUpdate::Keep)?;
-    assert_eq!(c.load_history(id)?, Some(history.clone()));
+    c.save_edit(
+        id,
+        &photo,
+        &crate::storage::Identity::read(&photo)?,
+        &Recipe::default(),
+        &export,
+        HistoryUpdate::Keep,
+    )?;
+    assert_eq!(
+        c.load_history(id).readable().unwrap(),
+        Some(history.clone())
+    );
     // A History from a newer release is left unread, not misread.
     c.db_for_tests().execute(
         "UPDATE develop_history SET data=? WHERE photo=?",
@@ -1275,14 +1313,44 @@ fn develop_history_saves_with_the_edit_and_goes_with_the_photo() -> Result<()> {
             id.0
         ],
     )?;
-    assert_eq!(c.load_history(id)?, None);
-    // Saving with nothing recorded (an export-only change) keeps that History.
-    let empty = SavedHistory {
-        origin: edited.clone(),
-        steps: Vec::new(),
-        applied: 0,
+    assert_eq!(c.load_history(id), StoredHistory::Newer);
+    // A damaged one is reported as unreadable, with why, not as a newer release's.
+    let stored = |c: &Catalog| -> Result<Vec<u8>> {
+        Ok(c.db_for_tests().query_row(
+            "SELECT data FROM develop_history WHERE photo=?",
+            [id.0],
+            |r| r.get(0),
+        )?)
     };
-    c.save_edit(id, &photo, &edited, &export, HistoryUpdate::of(&empty))?;
+    let later = stored(&c)?;
+    for damaged in [b"not zlib".to_vec(), {
+        use std::io::Write;
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), Default::default());
+        z.write_all(br#"{"version": 1, "pool": []}"#)?;
+        z.finish()?
+    }] {
+        c.db_for_tests().execute(
+            "UPDATE develop_history SET data=? WHERE photo=?",
+            rusqlite::params![damaged, id.0],
+        )?;
+        let StoredHistory::Unreadable(why) = c.load_history(id) else {
+            panic!("a damaged History read as {:?}", c.load_history(id));
+        };
+        assert!(!why.is_empty());
+    }
+    c.db_for_tests().execute(
+        "UPDATE develop_history SET data=? WHERE photo=?",
+        rusqlite::params![later, id.0],
+    )?;
+    // Saving that keeps it (an export-only change) keeps that History.
+    c.save_edit(
+        id,
+        &photo,
+        &crate::storage::Identity::read(&photo)?,
+        &edited,
+        &export,
+        HistoryUpdate::Keep,
+    )?;
     let count = |c: &Catalog| -> Result<i64> {
         Ok(c.db_for_tests()
             .query_row("SELECT COUNT(*) FROM develop_history", [], |r| r.get(0))?)
@@ -1291,6 +1359,31 @@ fn develop_history_saves_with_the_edit_and_goes_with_the_photo() -> Result<()> {
     c.save_edit(
         id,
         &photo,
+        &crate::storage::Identity::read(&photo)?,
+        &edited,
+        &export,
+        HistoryUpdate::Replace(&history),
+    )?;
+    // Replacing it with an empty one stores none, as a cleared History is.
+    let empty = SavedHistory {
+        origin: edited.clone(),
+        steps: Vec::new(),
+        applied: 0,
+    };
+    c.save_edit(
+        id,
+        &photo,
+        &crate::storage::Identity::read(&photo)?,
+        &edited,
+        &export,
+        HistoryUpdate::Replace(&empty),
+    )?;
+    assert_eq!(c.load_history(id), StoredHistory::None);
+    assert_eq!(count(&c)?, 0);
+    c.save_edit(
+        id,
+        &photo,
+        &crate::storage::Identity::read(&photo)?,
         &edited,
         &export,
         HistoryUpdate::Replace(&history),
@@ -1298,7 +1391,7 @@ fn develop_history_saves_with_the_edit_and_goes_with_the_photo() -> Result<()> {
     // A virtual copy starts with the History of the edit it copies, and takes its
     // own with it when removed.
     let copy = c.create_virtual_copy(id)?;
-    assert_eq!(c.load_history(copy)?, Some(history));
+    assert_eq!(c.load_history(copy).readable().unwrap(), Some(history));
     assert_eq!(count(&c)?, 2);
     c.remove_virtual_copy(copy)?;
     assert_eq!(count(&c)?, 1);
@@ -1306,6 +1399,9 @@ fn develop_history_saves_with_the_edit_and_goes_with_the_photo() -> Result<()> {
     c.db_for_tests()
         .execute("DELETE FROM photos WHERE id=?", [id.0])?;
     assert_eq!(count(&c)?, 0);
+    // A catalog that can't be read just then says so, as a History not read.
+    c.db_for_tests().execute("DROP TABLE develop_history", [])?;
+    assert!(matches!(c.load_history(id), StoredHistory::Unreadable(_)));
     Ok(())
 }
 #[test]
@@ -1344,14 +1440,19 @@ fn develop_history_stores_each_large_setting_once() -> Result<()> {
         steps,
         applied: 100,
     };
-    let encoded = super::develop_history::encode(&history)?;
+    let mut storer = crate::model::stored_recipe::Storer::new();
+    let encoded = super::develop_history::encode(&history, &mut storer)?;
+    let assets = crate::storage::recipe_assets::InMemory::of(storer.assets());
     // A hundred steps cost less than two recipes would uncompressed.
     assert!(
         encoded.len() < 2 * one,
         "{} bytes for a {one}-byte recipe",
         encoded.len()
     );
-    assert_eq!(super::develop_history::decode(&encoded)?, Some(history));
+    assert_eq!(
+        super::develop_history::decode(&encoded, &assets)?,
+        Some(history)
+    );
     Ok(())
 }
 #[test]
@@ -1465,10 +1566,8 @@ fn lightroom_snapshots_import_with_their_photo() -> Result<()> {
         )?;
     }
     let destination = d.path().join("snapshots.rawmakase");
-    import_lightroom(&source, &destination)?;
-    let mut cat = Catalog::open(&destination)?;
-    // Imported here, so opening the catalog has nothing to recover.
-    assert_eq!(cat.backfill_lightroom_snapshots()?, 0);
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &destination)?;
+    let cat = Catalog::open(&destination)?;
     let snapshots = cat.snapshots(PhotoId(40))?;
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].name, "Before crop");
@@ -1476,23 +1575,6 @@ fn lightroom_snapshots_import_with_their_photo() -> Result<()> {
         snapshots[0].settings,
         SnapshotSettings::Lightroom("s = { Exposure2012 = 0.5 }".into())
     );
-    // A catalog imported before snapshots were kept recovers them once.
-    cat.db_for_tests()
-        .execute("DELETE FROM develop_snapshots", [])?;
-    cat.db_for_tests().execute(
-        "DELETE FROM meta WHERE key='lightroom_snapshots_backfilled'",
-        [],
-    )?;
-    assert_eq!(cat.backfill_lightroom_snapshots()?, 1);
-    assert_eq!(cat.snapshots(PhotoId(40))?.len(), 1);
-    assert_eq!(cat.backfill_lightroom_snapshots()?, 0);
-    // A copy cut short before its marker was written copies nothing twice.
-    cat.db_for_tests().execute(
-        "DELETE FROM meta WHERE key='lightroom_snapshots_backfilled'",
-        [],
-    )?;
-    assert_eq!(cat.backfill_lightroom_snapshots()?, 0);
-    assert_eq!(cat.snapshots(PhotoId(40))?.len(), 1);
     Ok(())
 }
 #[test]
@@ -1503,12 +1585,32 @@ fn lightroom_15_controls_at_rest_are_not_reported() -> Result<()> {
     let (r, w) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
     assert!(w.is_empty(), "{w:?}");
     assert_eq!(r.exposure, 0.5);
-    // Active, they are still reported.
-    for active in ["Glow = 20", "HDREditMode = 1"] {
-        let text = format!("s = {{ {active}, GlowRange = 50, HDRMaxValue = 2.3 }}");
-        let (_, w) = convert_develop(&text, &crate::camera_data::Metadata::default(), &[], None)?;
-        assert!(!w.is_empty(), "{active}");
-    }
+    // An active Glow is still reported.
+    let text = "s = { Glow = 20, GlowRange = 50, HDRMaxValue = 2.3 }";
+    let (_, w) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
+    assert!(!w.is_empty());
+    // HDR on is kept, never dropped: rendered without it, the edit would be SDR. With
+    // an adjustment HDR does not render yet, its HDR master is what is refused.
+    let text = "s = { Exposure2012 = 0.5, HDREditMode = 1, HDRMaxValue = 5 }";
+    let (r, _) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
+    assert!(r.hdr.is_active());
+    assert_eq!(r.hdr.limit, 5.);
+    assert!(crate::model::hdr::check_recipe(&r).is_ok());
+    let text = "s = { Exposure2012 = 0.5, Highlights2012 = -20, HDREditMode = 1, HDRMaxValue = 5 }";
+    let (r, _) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
+    assert!(r.hdr.is_active());
+    let error = crate::model::hdr::check_recipe(&r).unwrap_err().to_string();
+    assert!(error.contains("HDR"), "{error}");
+    // HDR values set while HDR is off are kept, so switching it on restores them.
+    let text = "s = { Exposure2012 = 0.5, HDREditMode = 0, HDRMaxValue = 3.5, SDRBrightness = 20, SDRBlend = -40 }";
+    let (r, w) = convert_develop(text, &crate::camera_data::Metadata::default(), &[], None)?;
+    assert!(w.is_empty(), "{w:?}");
+    assert!(!r.hdr.enabled);
+    assert_eq!(r.hdr.limit, 3.5);
+    assert_eq!(
+        (r.hdr.sdr.brightness, r.hdr.sdr.blend),
+        (20. * 0.01, -40. * 0.01)
+    );
     Ok(())
 }
 #[test]
@@ -1539,6 +1641,64 @@ fn raw_cameras_leave_out_cameras_seen_only_in_jpegs() -> Result<()> {
     cat.fill_photo_info(&infos)?;
     assert_eq!(cat.cameras()?, ["ILCE-7M2", "iPhone 8"]);
     assert_eq!(cat.raw_cameras()?, ["ILCE-7M2"]);
+    Ok(())
+}
+
+#[test]
+fn raw_paths_for_camera_filters_jpegs_before_capping_and_includes_alias_fallback() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let folder = dir.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    // More than 32 JPEGs for the same camera before its RAW master, plus
+    // RAWs from two other bodies (one with multiple files, to verify 1-per-body fallback).
+    for i in 0..40 {
+        std::fs::write(folder.join(format!("img_{i:02}.JPG")), "jpg")?;
+    }
+    std::fs::write(folder.join("z_raw.ARW"), "raw")?;
+    std::fs::write(folder.join("other_1.CR3"), "cr3")?;
+    std::fs::write(folder.join("other_2.CR3"), "cr3")?;
+    std::fs::write(folder.join("third.NEF"), "nef")?;
+
+    let mut cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
+    cat.add_folder(&folder)?;
+    let info = |camera: &str| {
+        Some(PhotoInfo {
+            camera: Some(camera.into()),
+            ..Default::default()
+        })
+    };
+    let mut raw_id = None;
+    let infos: Vec<_> = cat
+        .photos()?
+        .iter()
+        .map(|p| {
+            let cam = match p.filename.as_str() {
+                "z_raw.ARW" => {
+                    raw_id = Some(p.id);
+                    "Sony ILCE-7M4"
+                }
+                "other_1.CR3" | "other_2.CR3" => "Canon EOS Rebel T8i",
+                "third.NEF" => "NIKON Z f",
+                _ => "Sony ILCE-7M4",
+            };
+            (p.id, info(cam))
+        })
+        .collect();
+    cat.fill_photo_info(&infos)?;
+    // Add a virtual copy of the RAW master; copies must not be duplicated in the list.
+    cat.create_virtual_copy(raw_id.unwrap())?;
+
+    let resolved_folder = cat.folders()?[0].path.clone();
+    let paths = cat.raw_paths_for_camera("ILCE-7M4")?;
+    assert!(paths.iter().all(|p| p.is_file()), "got {paths:?}");
+    assert_eq!(paths[0], resolved_folder.join("z_raw.ARW"));
+    // Matched RAW first, then 1 per distinct remaining RAW camera (2 other bodies).
+    assert_eq!(paths.len(), 3, "got {paths:?}");
+    assert!(paths.iter().all(|p| p.extension() != Some("JPG".as_ref())));
+    assert!(paths.contains(&resolved_folder.join("other_1.CR3")));
+    assert!(!paths.contains(&resolved_folder.join("other_2.CR3")));
+    assert!(paths.contains(&resolved_folder.join("third.NEF")));
+    assert!(cat.raw_paths_for_camera("   ")?.is_empty());
     Ok(())
 }
 
@@ -1615,7 +1775,11 @@ fn an_imported_catalog_names_the_lightroom_catalog_it_came_from() -> Result<()> 
     let dir = tempfile::tempdir()?;
     let source = dir.path().join("Lightroom Catalog.lrcat");
     fixture(&source)?;
-    let imported = import_lightroom(&source, &dir.path().join("Imported.rawmakase"))?;
+    let imported = import_lightroom(
+        &crate::catalog::Opener::for_tests(),
+        &source,
+        &dir.path().join("Imported.rawmakase"),
+    )?;
     assert_eq!(Catalog::open(&imported)?.lightroom_sources()?, [source]);
     let made = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
     assert!(made.lightroom_sources()?.is_empty());

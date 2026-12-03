@@ -4,19 +4,21 @@
 //! edit live here, and nowhere else writes those rows; a backend that
 //! detected conflicting edits would do it here.
 //!
-//! Six operations: a checked save or clear ([`write_edit`]), of a photo
+//! Seven operations: a checked save or clear ([`write_edit`]), of a photo
 //! being added too ([`CheckedNew`]), an opaque copy for virtual copies
-//! ([`copy_edit`]), a checked identity refresh for a file found moved
+//! ([`copy_edit`]), an opaque copy of another catalog's edits for Import
+//! from Catalog ([`copy_attached`]), a checked identity refresh for a file found moved
 //! ([`refresh_identity`]), removal with a virtual copy ([`delete_edits`]),
-//! and the catalog upgrade's migration of every stored edit
-//! ([`migrate_edits`]).
-use super::db::{Reads, Write, sql};
+//! and the catalog upgrade's migration of every stored edit and History
+//! ([`migrate_edits`], [`migrate_histories`]).
+use super::db::{LightroomWrite, Reads, Write, sql, sqlite_sql};
+use super::format_upgrade::{BATCH, Rewrite, Upgrade};
 use super::value::row;
 use super::{Catalog, EditChange, HistoryUpdate, PhotoId};
+use crate::edits::Original;
 use crate::storage::Identity;
 use crate::{export_settings::ExportOptions, model::recipe::Recipe};
 use anyhow::{Result, ensure};
-use std::path::Path;
 
 /// A change to one photo's edit, checked and ready to write. Only
 /// [`Catalog::check_edit`] and [`CheckedNew`] make one, so nothing
@@ -26,10 +28,12 @@ pub(super) struct CheckedChange<'a> {
     save: Option<Checked<'a>>,
 }
 impl CheckedChange<'_> {
-    /// Notes that the change committed: its mask rasters are stored.
+    /// Notes that the change committed: its mask rasters, profiles and
+    /// calibrations are stored.
     pub(super) fn committed(&self) {
         if let Some(save) = &self.save {
             save.assets.saved();
+            super::recipe_assets::committed(&save.recipe_assets);
         }
     }
 }
@@ -42,8 +46,12 @@ struct Checked<'a> {
     /// Spots and masks, `None` without any.
     local: Option<String>,
     history: HistoryUpdate<'a>,
+    /// A replaced History with steps, as stored.
+    history_data: Option<Vec<u8>>,
     /// The mask rasters the recipe and a replaced History refer to.
     assets: super::mask_assets::Assets,
+    /// The profiles and calibrations the recipe and a replaced History name.
+    recipe_assets: Vec<crate::storage::recipe_assets::Asset>,
 }
 
 /// The edit of a photo that the same transaction adds, checked as a save is,
@@ -61,67 +69,107 @@ impl CheckedNew {
 
 impl Catalog {
     /// Checks `change` before it is written: the recipe and export options
-    /// are valid, the photo's file can be identified, and the edit it
-    /// replaces was saved for that same file.
+    /// are valid, the photo's original is still the one the edit was made for,
+    /// and the edit it replaces or clears was saved for that same photo. A
+    /// clear is checked as a save is, so it is refused while the original can't
+    /// be read, unless a recorded identity stands in for it ([`Original`]).
     pub(super) fn check_edit<'a>(&self, change: &EditChange<'_, 'a>) -> Result<CheckedChange<'a>> {
         let e = match change {
-            EditChange::Clear { id } => {
+            EditChange::Clear(e) => {
+                self.check_original(e.id, e.original, e.source, "cleared")?;
                 return Ok(CheckedChange {
-                    id: *id,
+                    id: e.id,
                     save: None,
                 });
             }
             EditChange::Save(e) => e,
         };
-        let save = self.checked(e.path, e.recipe, e.export, e.history)?;
-        // Refuse replacing an edit after the underlying source changed.
-        let _ = self.load_edit(e.id, e.path)?;
+        let now = self.check_original(e.id, e.original, e.source, "saved")?;
+        // Stored for the file as it is, so a new modification time alone
+        // (issue #870) is taken up by the next save. For a photo whose original
+        // is absent, that is the identity recorded for its editable preview: an
+        // ordinary one, which older releases read as they always have.
+        let save = self.checked(&now, e.recipe, e.export, e.history)?;
         Ok(CheckedChange {
             id: e.id,
             save: Some(save),
         })
     }
+    /// The identity of photo `id`'s `original` now, when it is still the photo
+    /// `source` names ([`Identity::same_photo`]) and the photo its stored edit,
+    /// if any, was saved for; otherwise why its edit can't be `done`.
+    fn check_original(
+        &self,
+        id: PhotoId,
+        original: Original<'_>,
+        source: &Identity,
+        done: &str,
+    ) -> Result<Identity> {
+        let now = original.identity()?;
+        if !now.same_photo(source) {
+            return Err(rawmakase_model::error::Changed::new(format!(
+                "{} changed since its edit was made; edit not {done}",
+                original.path.display()
+            ))
+            .into());
+        }
+        // Refuse replacing or clearing an edit after the underlying source changed.
+        let _ = self.load_edit(id, original)?;
+        Ok(now)
+    }
     /// Checks the edit of a photo not yet in the catalog, as `check_edit`
-    /// checks a save.
+    /// checks a save, for the file `identity` names: the one the edit was
+    /// read for, not the file as it is by the time this runs.
     pub(super) fn check_new_edit(
         &self,
-        path: &Path,
+        identity: &Identity,
         recipe: &Recipe,
         export: &ExportOptions,
     ) -> Result<CheckedNew> {
         Ok(CheckedNew(self.checked(
-            path,
+            identity,
             recipe,
             export,
             HistoryUpdate::Keep,
         )?))
     }
-    /// A valid edit for `path`, as its rows store it.
+    /// A valid edit for the file `identity` names, as its rows store it.
     fn checked<'a>(
         &self,
-        path: &Path,
+        identity: &Identity,
         recipe: &Recipe,
         export: &ExportOptions,
         history: HistoryUpdate<'a>,
     ) -> Result<Checked<'a>> {
         recipe.validate()?;
         export.validate()?;
-        let identity = Identity::read(path)?;
         let (saved, local) = recipe.split_local();
         let history_ids = match history {
             HistoryUpdate::Replace(h) => h.mask_asset_ids(),
             HistoryUpdate::Keep => Default::default(),
         };
         let assets = self.assets_of(recipe.mask_asset_ids().chain(history_ids))?;
+        // The recipe and every History state in the catalog's stored form, each
+        // profile and calibration stored once.
+        let mut storer = crate::model::stored_recipe::Storer::new();
+        let stored = storer.to_stored(&saved).to_text();
+        let history_data = match history {
+            HistoryUpdate::Replace(h) if !h.steps.is_empty() => {
+                Some(super::develop_history::encode(h, &mut storer)?)
+            }
+            _ => None,
+        };
         Ok(Checked {
-            recipe: serde_json::to_string(&saved)?,
+            recipe: stored,
             export: serde_json::to_string(export)?,
-            identity: serde_json::to_string(&identity)?,
+            identity: serde_json::to_string(identity)?,
             local: (!local.is_empty())
                 .then(|| serde_json::to_string(&local))
                 .transpose()?,
             history,
+            history_data,
             assets,
+            recipe_assets: storer.into_assets(),
         })
     }
 }
@@ -152,6 +200,7 @@ pub(super) fn write_edit(
         return Ok(());
     };
     e.assets.write(w)?;
+    super::recipe_assets::write(w, &e.recipe_assets)?;
     ensure!(
         w.execute(
             sql!("UPDATE photos SET recipe=?,export_options=?,identity=?,edited_at=? WHERE id=?"),
@@ -173,20 +222,21 @@ pub(super) fn write_edit(
             )?;
         }
     }
-    match e.history {
-        HistoryUpdate::Keep => {}
-        // An empty History stores as none (Sync's Undo on a photo that had none).
-        HistoryUpdate::Replace(h) if h.steps.is_empty() => {
-            w.execute(sql!("DELETE FROM develop_history WHERE photo=?"), &[id])?;
-        }
-        HistoryUpdate::Replace(h) => {
+    match (e.history, &e.history_data) {
+        (HistoryUpdate::Keep, _) => {}
+        (HistoryUpdate::Replace(_), Some(data)) => {
             w.execute(
                 sql!(
                     "INSERT INTO develop_history(photo, data) VALUES (?, ?)
                      ON CONFLICT(photo) DO UPDATE SET data=excluded.data"
                 ),
-                &[id, &super::develop_history::encode(h)?],
+                &[id, data],
             )?;
+        }
+        // An empty History stores as none (Sync's Undo on a photo that had
+        // none, a cleared History).
+        (HistoryUpdate::Replace(_), None) => {
+            w.execute(sql!("DELETE FROM develop_history WHERE photo=?"), &[id])?;
         }
     }
     Ok(())
@@ -235,11 +285,39 @@ pub(super) enum Refresh {
     Protected,
 }
 
+/// Copies the edit of every photo of the catalog attached as `src` (see
+/// [`super::db::Db::with_catalog`]) to its photo here, whose id is `offset`
+/// more, as stored: the edit was checked where it was saved, for the same
+/// file, and its rows keep their bytes as [`copy_edit`]'s do. The photos
+/// are already inserted, without an edit.
+pub(super) fn copy_attached(w: &mut LightroomWrite<'_>, offset: i64) -> Result<()> {
+    for statement in [
+        sqlite_sql!(
+            "UPDATE photos SET (recipe, export_options, identity, edited_at) =
+                 (SELECT s.recipe, s.export_options, s.identity, s.edited_at
+                  FROM src.photos s WHERE s.id + ?1 = photos.id)
+             WHERE id IN (SELECT id + ?1 FROM src.photos)"
+        ),
+        sqlite_sql!(
+            "INSERT INTO local_edits(photo, data) SELECT photo + ?1, data FROM src.local_edits
+             WHERE photo IN (SELECT id FROM src.photos)"
+        ),
+        sqlite_sql!(
+            "INSERT INTO develop_history(photo, data)
+             SELECT photo + ?1, data FROM src.develop_history
+             WHERE photo IN (SELECT id FROM src.photos)"
+        ),
+    ] {
+        w.execute_sqlite(statement, &[&offset])?;
+    }
+    Ok(())
+}
+
 /// Gives the saved edit of `photo`, whose file was found moved, the identity
-/// of the file found (`now`), only when that edit was saved for exactly the
-/// version `was` names (mtime included) and the file found was verified to
-/// have that version's content. An edit saved for another version stays
-/// bound to it.
+/// of the file found (`now`), only when that edit was saved for the photo
+/// `was` names ([`Identity::same_photo`]) and the file found was verified to
+/// have that version's content. An edit saved for another photo stays bound
+/// to it.
 pub(super) fn refresh_identity(
     w: &mut Write<'_>,
     photo: PhotoId,
@@ -251,7 +329,7 @@ pub(super) fn refresh_identity(
     let Some(Some(saved)) = saved else {
         return Ok(Refresh::NoEdit);
     };
-    if serde_json::from_str::<Identity>(&saved).ok().as_ref() != Some(was) {
+    if !serde_json::from_str::<Identity>(&saved).is_ok_and(|saved| saved.same_photo(was)) {
         return Ok(Refresh::Protected);
     }
     w.execute(
@@ -268,44 +346,90 @@ pub(super) fn delete_edits(w: &mut Write<'_>, photo: PhotoId) -> Result<()> {
     Ok(())
 }
 
-/// Removes the settings that chose an engine or operator
-/// (`saved_format::OBSOLETE_SETTINGS`) from every stored edit and History, in the
-/// catalog's upgrade. Everything else stays as stored, edit times included; rows
-/// this release cannot read are left as they are.
-pub(super) fn migrate_edits(w: &mut Write<'_>) -> Result<()> {
-    use crate::model::saved_format::recipe_text_without_obsolete_settings;
+/// How many stored edits and Histories an upgrade reads.
+pub(super) fn stored_recipes(db: &impl Reads) -> Result<i64> {
+    db.read_one(
+        sql!(
+            "SELECT (SELECT COUNT(*) FROM photos WHERE recipe IS NOT NULL)
+                  + (SELECT COUNT(*) FROM develop_history)"
+        ),
+        &[],
+    )
+}
+
+/// Rewrites every stored edit as the current format stores it, in the catalog's
+/// upgrade ([`Upgrade::recipe`]), a batch at a time. Everything else stays as
+/// stored, edit times included; edits this release cannot read are left as they are.
+pub(super) fn migrate_edits(w: &mut Write<'_>, u: &mut Upgrade<'_>) -> Result<()> {
     row! {
         struct Edit {
             id: PhotoId,
             recipe: String,
         }
     }
-    let edits: Vec<Edit> = w.read(
-        sql!("SELECT id, recipe FROM photos WHERE recipe IS NOT NULL"),
-        &[],
-    )?;
-    for edit in edits {
-        if let Some(recipe) = recipe_text_without_obsolete_settings(&edit.recipe) {
-            w.execute(
-                sql!("UPDATE photos SET recipe=? WHERE id=?"),
-                &[&recipe, &edit.id],
-            )?;
+    let mut after = PhotoId(i64::MIN);
+    loop {
+        let edits: Vec<Edit> = w.read(
+            sql!(
+                "SELECT id, recipe FROM photos WHERE recipe IS NOT NULL AND id > ?
+                 ORDER BY id LIMIT ?"
+            ),
+            &[&after, &BATCH],
+        )?;
+        let Some(last) = edits.last() else {
+            return Ok(());
+        };
+        after = last.id;
+        let rows = edits.len();
+        for edit in edits {
+            if let Rewrite::To(recipe, original) = u.recipe(w, &edit.recipe)? {
+                w.execute(
+                    sql!("UPDATE photos SET recipe=? WHERE id=?"),
+                    &[&recipe, &edit.id],
+                )?;
+                let stored: String =
+                    w.read_one(sql!("SELECT recipe FROM photos WHERE id=?"), &[&edit.id])?;
+                u.check_recipe(w, &stored, &original)?;
+            }
         }
+        u.batch_done(rows);
     }
+}
+
+/// Rewrites every stored History as the current format stores it, in the
+/// catalog's upgrade ([`Upgrade::history`]), a batch at a time; ones this release
+/// cannot read are left as they are.
+pub(super) fn migrate_histories(w: &mut Write<'_>, u: &mut Upgrade<'_>) -> Result<()> {
     row! {
         struct History {
             photo: PhotoId,
             data: Vec<u8>,
         }
     }
-    let histories: Vec<History> = w.read(sql!("SELECT photo, data FROM develop_history"), &[])?;
-    for history in histories {
-        if let Some(data) = super::develop_history::without_obsolete_settings(&history.data) {
-            w.execute(
-                sql!("UPDATE develop_history SET data=? WHERE photo=?"),
-                &[&data, &history.photo],
-            )?;
+    let mut after = PhotoId(i64::MIN);
+    loop {
+        let histories: Vec<History> = w.read(
+            sql!("SELECT photo, data FROM develop_history WHERE photo > ? ORDER BY photo LIMIT ?"),
+            &[&after, &BATCH],
+        )?;
+        let Some(last) = histories.last() else {
+            return Ok(());
+        };
+        after = last.photo;
+        let rows = histories.len();
+        for history in histories {
+            if let Rewrite::To(data, original) = u.history(w, &history.data)? {
+                w.execute(
+                    sql!("UPDATE develop_history SET data=? WHERE photo=?"),
+                    &[&data, &history.photo],
+                )?;
+                let stored: Vec<u8> = w.read_one(
+                    sql!("SELECT data FROM develop_history WHERE photo=?"),
+                    &[&history.photo],
+                )?;
+                u.check_history(w, &stored, &original)?;
+            }
         }
+        u.batch_done(rows);
     }
-    Ok(())
 }

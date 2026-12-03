@@ -1,4 +1,5 @@
-//! Additional photographic controls used by imported XMP recipes.
+//! Rendering a recipe's [`Effects`]: the post-crop vignette, grain, manual lens
+//! Vignetting and Defringe.
 use crate::model::effects::{Effects, VignetteStyle};
 use crate::model::recipe::Recipe;
 use crate::rendered::Rendered;
@@ -8,7 +9,7 @@ mod lens_vignette;
 mod vignette;
 pub(crate) use grain::GrainField;
 pub(crate) use lens_vignette::{ManualVignette, combined_table};
-pub(crate) use vignette::PostCropVignette;
+pub(crate) use vignette::{HdrResponse, PostCropVignette};
 /// How the renderer applies a recipe's Effects, Calibration and Defringe settings, and the
 /// Fringe Color Selector.
 pub trait EffectsRendering {
@@ -18,14 +19,14 @@ pub trait EffectsRendering {
     /// The parametric curve's region (0 Shadows, 1 Darks, 2 Lights, 3 Highlights) an
     /// input `x` falls in, between the split points.
     fn parametric_region(&self, x: f32) -> usize;
-    /// As [`Self::pick_fringe_hue`], for the fringe colour `rgb` (encoded sRGB, as
+    /// As [`Self::pick_fringe_hue`], for the fringe color `rgb` (encoded sRGB, as
     /// shown).
     #[cfg(test)]
     fn pick_fringe(&mut self, rgb: [f32; 3]) -> Option<usize>;
     /// Lightroom's Fringe Color Selector: points the Purple or Green hue range at the
-    /// fringe colour of Oklab `hue` and `chroma`, as Defringe sees it, and turns that
+    /// fringe color of Oklab `hue` and `chroma`, as Defringe sees it, and turns that
     /// Amount on if it is off. Returns which (0 purple, 1 green), or `None` when the
-    /// colour is neither.
+    /// color is neither.
     fn pick_fringe_hue(&mut self, hue: f32, chroma: f32) -> Option<usize>;
     /// Lightroom's Defringe: chroma of hues inside the Purple and Green ranges is
     /// reduced, the more the higher Amount and the chroma (see
@@ -64,7 +65,7 @@ impl EffectsRendering for Effects {
             .enumerate()
             .filter(|(_, at)| (0.15..=0.85).contains(at))
             .min_by(|a, b| (a.1 - 0.5).abs().total_cmp(&(b.1 - 0.5).abs()))?;
-        // A range 20 wide on Lightroom's 0–100 hue sliders around the picked colour.
+        // A range 20 wide on Lightroom's 0–100 hue sliders around the picked color.
         let lo = (at - 0.1).clamp(0., 0.8);
         self.defringe_ranges[i] = [lo, lo + 0.2];
         if self.defringe[i] == 0. {
@@ -94,7 +95,7 @@ const DEFRINGE_CENTERS: [f32; 2] = [0.875, 0.46];
 const DEFRINGE_WINDOW: f32 = 0.5;
 /// Half width of the soft edge of a hue range.
 const DEFRINGE_SOFT: f32 = 0.025;
-/// Share of chroma kept at full strength for a grey-ish colour, falling as chroma
+/// Share of chroma kept at full strength for a grey-ish color, falling as chroma
 /// rises (Oklab chroma scale), and the Amount (0–20) over which strength builds up.
 const DEFRINGE_KEEP: f32 = 0.45;
 const DEFRINGE_CHROMA: f32 = 0.09;
@@ -110,23 +111,74 @@ fn defringe_weight(h: f32, center: f32, [lo, hi]: [f32; 2]) -> f32 {
     step(d - (lo - 0.5) * DEFRINGE_WINDOW) * step((hi - 0.5) * DEFRINGE_WINDOW - d)
 }
 /// Share of chroma removed at full weight for Amount `amount` (0–1): Camera Raw
-/// removes more of a stronger fringe colour.
+/// removes more of a stronger fringe color.
 fn defringe_strength(amount: f32, chroma: f32) -> f32 {
     (1. - DEFRINGE_KEEP * (-chroma / DEFRINGE_CHROMA).exp())
         * (1. - (-amount * 20. / DEFRINGE_RATE).exp())
 }
+/// Vignette and grain on an HDR master's linear pixels (1 = graphics white, not
+/// negative, unclipped), as [`spatial_finish_scaled`] places them: the vignette by
+/// [`PostCropVignette::apply_hdr`] through `tone`, the photo's HDR response, then grain
+/// added to each channel's sRGB-curve-encoded value, extended above 1, by the encoded
+/// ProPhoto luminance the pixel had before the vignette, as in SDR
+/// ([`GrainField::noise_hdr`]).
+pub(crate) fn hdr_spatial_finish(
+    im: &mut Rendered,
+    r: &Recipe,
+    origin: [u32; 2],
+    full: [u32; 2],
+    scale: f32,
+    tone: &HdrResponse,
+) {
+    use crate::color::{srgb_decode, srgb_encode};
+    let e = &r.effects;
+    if e.grain == 0. && e.vignette == 0. {
+        return;
+    }
+    let vignette = PostCropVignette::new(e, full);
+    let edge = full[0].max(full[1]) as f32 / scale;
+    let grain = GrainField::new(e, edge);
+    im.pixels.par_iter_mut().enumerate().for_each(|(i, p)| {
+        let x = origin[0] + i as u32 % im.width;
+        let y = origin[1] + i as u32 / im.width;
+        // Grain's strength follows the pixel before the vignette, as in SDR.
+        let l = crate::develop::scene_tone::luminance(p.map(|v| srgb_encode(v.max(0.))));
+        if let Some(v) = &vignette {
+            let nx = ((x as f32 + 0.5) / full[0] as f32 - 0.5) * 2.;
+            let ny = ((y as f32 + 0.5) / full[1] as f32 - 0.5) * 2.;
+            *p = v.apply_hdr(*p, v.mask(nx, ny), tone);
+        }
+        if e.grain == 0. {
+            return;
+        }
+        let (gx, gy) = if scale == 1. {
+            (x as f32, y as f32)
+        } else {
+            (
+                (x as f32 + 0.5) / scale - 0.5,
+                (y as f32 + 0.5) / scale - 0.5,
+            )
+        };
+        let encoded = p.map(|v| srgb_encode(v.max(0.)));
+        let noise = grain.noise_hdr(gx, gy, scale, l);
+        *p = encoded.map(|v| srgb_decode((v + noise).max(0.)));
+    });
+}
 pub fn spatial_finish(im: &mut Rendered, r: &Recipe, origin: [u32; 2], full: [u32; 2]) {
-    spatial_finish_scaled(im, r, origin, full, 1.);
+    spatial_finish_scaled(im, r, origin, full, 1., crate::color::OutputSpace::Srgb);
 }
 /// Vignettes and grain for an output with `scale` pixels per full-resolution pixel.
 /// Grain keeps its full-resolution pattern and, like the full render resized, loses
-/// amplitude where a preview pixel averages several grains.
+/// amplitude where a preview pixel averages several grains. `im` is encoded in
+/// `space`, whose curve the vignette decodes with and whose primaries weigh the
+/// luminance grain follows.
 pub(crate) fn spatial_finish_scaled(
     im: &mut Rendered,
     r: &Recipe,
     origin: [u32; 2],
     full: [u32; 2],
     scale: f32,
+    space: crate::color::OutputSpace,
 ) {
     let e = &r.effects;
     if e.grain == 0. && e.vignette == 0. {
@@ -141,9 +193,9 @@ pub(crate) fn spatial_finish_scaled(
         let y = origin[1] + i as u32 / im.width;
         let nx = ((x as f32 + 0.5) / full[0] as f32 - 0.5) * 2.;
         let ny = ((y as f32 + 0.5) / full[1] as f32 - 0.5) * 2.;
-        let l = crate::color::luminance(*p);
+        let l = space.luminance(*p);
         if let Some(v) = &vignette {
-            *p = v.apply(*p, v.mask(nx, ny));
+            *p = v.apply(*p, v.mask(nx, ny), space);
         }
         let (gx, gy) = if scale == 1. {
             (x as f32, y as f32)
@@ -300,7 +352,7 @@ mod tests {
         e.defringe[1] = 0.6;
         assert_eq!(e.pick_fringe([0.3, 0.7, 0.3]), Some(1));
         assert_eq!(e.defringe[1], 0.6);
-        // Neither purple nor green, or no colour at all.
+        // Neither purple nor green, or no color at all.
         let before = e.clone();
         assert_eq!(e.pick_fringe([0.8, 0.2, 0.2]), None);
         assert_eq!(e.pick_fringe([0.5, 0.5, 0.5]), None);

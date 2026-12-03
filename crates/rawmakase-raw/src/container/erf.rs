@@ -14,7 +14,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::epson;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// Where the sensor data is and how it is packed, and its levels.
 #[derive(Clone, Debug)]
@@ -127,7 +127,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &ErfPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let width = plan.width as usize;
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
@@ -142,7 +142,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: plan.black,
         black_pattern: (0, 0, Vec::new()),
@@ -155,6 +155,7 @@ pub(crate) fn decode(
 mod tests {
     use super::*;
     use crate::container::test_tiff::{E, ascii, dir, long, offsets, point, short, shorts, tiff};
+    use std::sync::atomic::AtomicBool;
 
     const BE: Order = Order::Big;
 
@@ -209,7 +210,7 @@ mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
     }
 
@@ -238,7 +239,7 @@ mod tests {
         assert_eq!(info.variant, Variant::ErfPacked);
         assert_eq!(info.make, "Epson");
         assert_eq!(
-            &s.data[..],
+            s.data.u16s(),
             &[[0x123; 10].as_slice(), &[0x456, 0x456]].concat()
         );
         assert_eq!(s.black, [61, 64, 60, 63]);
@@ -256,7 +257,7 @@ mod tests {
         let file = erf("Mamiya-OP Co.,Ltd.", [2, 2], 1, &strip, vec![]);
         let (info, s) = decode(&file).unwrap();
         assert_eq!(info.variant, Variant::MefPacked);
-        assert_eq!(s.data, [0x123, 0x456, 0x789, 0xabc]);
+        assert_eq!(s.data.u16s(), [0x123, 0x456, 0x789, 0xabc]);
         let files = [
             file,
             erf("SEIKO EPSON CORP.", [12, 1], 32769, &[0x5a; 20], vec![]),
@@ -265,13 +266,13 @@ mod tests {
             let info = crate::open(&file).unwrap();
             let cancelled = AtomicBool::new(true);
             assert_eq!(
-                crate::decode(&info, &file, &cancelled).unwrap_err(),
+                crate::decode(&info, &file, Cancel::new(&cancelled)).unwrap_err(),
                 Error::Cancelled
             );
             for end in (0..file.len()).step_by(3) {
                 let _ = decode(&file[..end]);
             }
-            let mut noisy = file.clone();
+            let mut noisy = file;
             for (i, b) in noisy.iter_mut().enumerate().skip(8) {
                 *b ^= (i * 7919 % 251) as u8;
             }

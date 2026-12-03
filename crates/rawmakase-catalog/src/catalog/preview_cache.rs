@@ -10,6 +10,8 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{
     path::{Path, PathBuf},
+    sync::Arc,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 const APP_ID: i64 = 0x4f4d5052;
@@ -37,13 +39,95 @@ const VERSION: i64 = 1;
 //     opcodes, Adobe profiles).
 // 12: Fujifilm's distortion table is scaled as Adobe's warps of it are, so its photos
 //     frame as in Lightroom.
-const GENERATION: i64 = 12;
+// 13: a half-size decode sharpens and grains at its photo's scale, which edited
+//     thumbnails rendered from it show differently.
+// 14: a half-size decode reduces luminance and color noise at its photo's scales.
+// 15: a DNG's OpcodeList3 FixVignetteRadial applies (iPhones' and DJI drones'
+//     vignetting), which saved edits of those DNGs render differently.
+// 16: AI Denoise keeps its own color below Amount 100 and corrects dark areas over
+//     larger blocks, which saved edits with AI Denoise render differently.
+// 17: the Canon EOS Rebel T8i is the EOS 850D, whose color matrix and baseline
+//     exposure its photos had none of before.
+const GENERATION: i64 = 17;
 // 3: a JPEG, PNG or TIFF is converted from its embedded ICC profile.
 // 4: the one engine, as `GENERATION` 3.
 // 5: an edited JPEG, PNG or TIFF renders from the scene its rendering is of.
 // 6: Highlights, as `GENERATION` 6.
 const RASTER_GENERATION: i64 = 6;
-const LIMIT: i64 = 512 * 1024 * 1024;
+/// The oldest generation whose RAW thumbnails without a tag, the file's
+/// embedded preview (the camera's JPEG, or the JPEG XL Lightroom writes into a
+/// DNG), are still made as this build makes them. Such a preview is not an
+/// engine render, so [`GENERATION`]'s later bumps leave it alone. 5 is the
+/// first generation every build of which extracts Lightroom's JPEG XL
+/// previews, which replaced its 256 px JPEG (#525, merged while 4 was
+/// current). When extracting or scaling embedded previews changes, bump
+/// [`GENERATION`] and set this to the new value.
+const EMBEDDED_GENERATION_MIN: i64 = 5;
+/// The most edits of one file whose thumbnails are kept, each with every
+/// variant it was rendered in ([`PreviewCache::store_tagged`]).
+const EDIT_FAMILIES: usize = 8;
+/// Thumbnails a prune deletes in one write.
+const PRUNE_STEP: usize = 256;
+/// The most pages, of 4 KiB, one step of giving space back to the disk gives
+/// back in one write ([`PreviewCache::release_step`]).
+const RELEASE_STEP: u32 = 256;
+/// How long one such step may write for, well within the 250 ms another
+/// connection waits for a write. Free pages at the end of the file are given
+/// back in microseconds each, but a page in use there has to be moved first,
+/// which took about 1 ms a page next to a 4 GiB free list (measured). Rows
+/// another connection writes meanwhile land in the free space, so such pages
+/// keep turning up: 256 of them made a step of 645 ms, and some writes beside
+/// it failed.
+const RELEASE_STEP_TIME: Duration = Duration::from_millis(25);
+/// The shortest pause after each such write, which is otherwise as long as
+/// the write took. SQLite wakes a writer waiting for the lock after 1, 2, 5
+/// ... 50, 100 ms; with only a short pause between such writes, some found
+/// it taken each time and gave up after their 250 ms (measured).
+const RELEASE_PAUSE: Duration = Duration::from_millis(5);
+/// The thumbnails' budget when none is set, in bytes.
+pub const DEFAULT_THUMBNAIL_BUDGET: u64 = 512 * 1024 * 1024;
+
+/// The preview cache's file and the thumbnails' budget its connections prune
+/// to. Clones share the budget, so a change holds for every connection opened
+/// from one of them, from its next prune.
+#[derive(Clone, Debug)]
+pub struct Previews {
+    path: PathBuf,
+    /// In bytes.
+    budget: Arc<AtomicU64>,
+}
+
+impl Previews {
+    /// The cache in the file at `path` (the desktop's is `previews.sqlite3`
+    /// in its data folder), with [`DEFAULT_THUMBNAIL_BUDGET`].
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: path.into(),
+            budget: Arc::new(AtomicU64::new(DEFAULT_THUMBNAIL_BUDGET)),
+        }
+    }
+    /// The cache's file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    /// A connection to the cache, made and pruned to its budgets; see
+    /// [`PreviewCache`].
+    pub fn open(&self) -> Result<PreviewCache> {
+        PreviewCache::open_with(&self.path, self.budget.clone())
+    }
+    /// Sets how many bytes of Library thumbnails the cache keeps, the least
+    /// recently used going first (Preferences > Performance > Thumbnail
+    /// cache). It holds for every connection opened from these previews, from
+    /// its next prune: when it is opened, and every 32 thumbnails stored.
+    /// Standard and 1:1 previews keep their own budgets.
+    pub fn set_thumbnail_budget(&self, bytes: u64) {
+        self.budget.store(bytes, Ordering::Relaxed);
+    }
+    /// The budget [`Previews::set_thumbnail_budget`] set.
+    pub fn thumbnail_budget(&self) -> u64 {
+        self.budget.load(Ordering::Relaxed)
+    }
+}
 // 2: the one engine, as `GENERATION` 3.
 // 3: highlight recovery, as `GENERATION` 4.
 // 4: OpcodeList3 GainMaps, as `GENERATION` 5.
@@ -54,7 +138,12 @@ const LIMIT: i64 = 512 * 1024 * 1024;
 // 9: Canon's built-in lens correction, as `GENERATION` 10.
 // 10: optical centres and framing, as `GENERATION` 11.
 // 11: Fujifilm's distortion framing, as `GENERATION` 12.
-const SIZED_GENERATION: i64 = 11;
+// 12: a half-size decode's sharpening and grain, as `GENERATION` 13 (Standard
+//     previews built from it).
+// 13: a half-size decode's noise reduction, as `GENERATION` 14.
+// 14: OpcodeList3 FixVignetteRadial, as `GENERATION` 15.
+// 15: the EOS Rebel T8i as the EOS 850D, as `GENERATION` 17.
+const SIZED_GENERATION: i64 = 15;
 const SIZED_QUALITY: u8 = 85;
 /// Tables added after version 1, created on open so older builds, which ignore
 /// them, keep opening the file.
@@ -94,8 +183,20 @@ pub struct PreviewUsage {
     pub one_to_one: u64,
 }
 pub use crate::storage::Stamp;
+/// What became of a preview offered to [`PreviewCache::store_tagged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreOutcome {
+    Stored,
+    /// The file differs from the [`Stamp`] it was rendered from, is gone or
+    /// can't be reached: nothing was stored, and nothing is wrong with the
+    /// cache.
+    Stale,
+}
 pub struct PreviewCache {
     db: Connection,
+    /// The thumbnails' budget, in bytes, shared with the [`Previews`] it was
+    /// opened from.
+    budget: Arc<AtomicU64>,
     writes: u32,
     /// Built previews stored, counted apart so thumbnails never delay their pruning.
     sized_writes: u32,
@@ -129,6 +230,136 @@ fn generation(path: &Path) -> i64 {
         RASTER_GENERATION
     }
 }
+/// What a `previews` row is a thumbnail of, as its key and the family stored
+/// with it tell: the file, and the edit it was rendered with, if any.
+#[derive(Debug, PartialEq, Eq)]
+struct Row<'a> {
+    /// The file's key ([`key`]).
+    path: &'a str,
+    /// The edit family ([`PreviewCache::store_tagged`]): `None` for a file's
+    /// own thumbnail, or a row whose edit can't be told.
+    family: Option<&'a str>,
+    /// Rendered with an edit, rather than the file's own thumbnail.
+    tagged: bool,
+}
+/// Reads a row's key and its `prefix_hash` column, which holds the family of
+/// an edited thumbnail. Earlier builds left that column empty: their edited
+/// rows are told by a key ending in `#edit-` and 16 hex digits, as
+/// `EditSource::tag` makes them, then one of the variants any build has
+/// written ([`legacy_variant`]). Any other key is a file's own thumbnail,
+/// such as that of a file named `x.ARW#edit-…-copy.ARW`; one with a tag of
+/// another form, which no build has stored outside tests, is taken for one
+/// too.
+fn row_kind<'a>(key: &'a str, family: &'a str) -> Row<'a> {
+    if !family.is_empty()
+        && let Some(at) = key.rfind(&format!("#{family}"))
+    {
+        return Row {
+            path: &key[..at],
+            family: Some(&key[at + 1..at + 1 + family.len()]),
+            tagged: true,
+        };
+    }
+    const EDIT: &str = "#edit-";
+    if let Some(at) = key.rfind(EDIT) {
+        let rest = &key[at + EDIT.len()..];
+        if let Some((hex, variant)) = rest.split_at_checked(16)
+            && hex.bytes().all(|b| b.is_ascii_hexdigit())
+            && legacy_variant(variant)
+        {
+            return Row {
+                path: &key[..at],
+                family: Some(&key[at + 1..at + EDIT.len() + 16]),
+                tagged: true,
+            };
+        }
+    }
+    Row {
+        path: key,
+        family: None,
+        tagged: false,
+    }
+}
+/// Whether `variant` follows an edit family in a tag some build wrote: none
+/// (Develop's renders before the Library told how they were rendered),
+/// `-fit`, `-fit-noai`, or `-fit-ai-` and the AI Denoise model
+/// (`ai_denoise::model_tag`: hex digits, `-a` and its version). A file's name
+/// has an extension, so a `.` or a path separator never belongs to one.
+fn legacy_variant(variant: &str) -> bool {
+    matches!(variant, "" | "-fit" | "-fit-noai")
+        || variant.strip_prefix("-fit-ai-").is_some_and(|model| {
+            !model.is_empty()
+                && model
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+/// Whether a row made in `made` can still be shown. An edited thumbnail, and
+/// any of a JPEG, PNG or TIFF, is the engine's render, made again whenever the
+/// engine renders differently; a RAW's own thumbnail is its embedded preview
+/// (see [`EMBEDDED_GENERATION_MIN`]).
+fn fresh(row: &Row<'_>, made: i64) -> bool {
+    let path = Path::new(row.path);
+    if !row.tagged && crate::storage::is_raw(path) {
+        made >= EMBEDDED_GENERATION_MIN
+    } else {
+        made == generation(path)
+    }
+}
+/// Drops the edited thumbnails of the file keyed `path` beyond those of
+/// `family`, just stored, and the [`EDIT_FAMILIES`]` - 1` other edits used
+/// most recently (ties by family), in the caller's write transaction.
+fn keep_edit_families(db: &Connection, path: &str, family: &str) -> Result<()> {
+    // The file's tagged keys sort between `path#` and `path$`, '$' following
+    // '#' in UTF-8: a range of the primary key, which a LIKE on a path with
+    // '%' or '_' would not be. Other files whose names begin `path#` fall in
+    // it too, and are told apart by `row_kind`.
+    let rows: Vec<(String, String, i64)> = db
+        .prepare(
+            "SELECT source_path,prefix_hash,last_used FROM previews WHERE source_path>=?1 AND source_path<?2",
+        )?
+        .query_map(params![format!("{path}#"), format!("{path}$")], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut used: std::collections::HashMap<&str, i64> = std::collections::HashMap::new();
+    let mut members: Vec<(&str, &str)> = Vec::new();
+    for (key, stored, last_used) in &rows {
+        let row = row_kind(key, stored);
+        let Some(other) = row.family.filter(|_| row.path == path) else {
+            continue;
+        };
+        members.push((key, other));
+        if other != family {
+            let latest = used.entry(other).or_insert(*last_used);
+            *latest = (*latest).max(*last_used);
+        }
+    }
+    if used.len() < EDIT_FAMILIES {
+        return Ok(());
+    }
+    let mut ranked: Vec<(&str, i64)> = used.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let dropped: std::collections::HashSet<&str> = ranked[EDIT_FAMILIES - 1..]
+        .iter()
+        .map(|(family, _)| *family)
+        .collect();
+    let mut delete = db.prepare("DELETE FROM previews WHERE source_path=?1")?;
+    for (key, family) in members {
+        if dropped.contains(family) {
+            delete.execute([key])?;
+        }
+    }
+    Ok(())
+}
+/// A row a prune read, which it deletes only if no connection has made it
+/// again since.
+#[derive(Debug)]
+struct Doomed {
+    key: String,
+    generation: i64,
+    last_used: i64,
+}
 /// Whether the file at `path` is no longer the one a row was made from. An
 /// offline original is not stale, so its previews stay usable.
 fn stale(path: &Path, size: i64, modified: &str) -> bool {
@@ -136,10 +367,13 @@ fn stale(path: &Path, size: i64, modified: &str) -> bool {
         .is_ok_and(|stamp| stamp.size as i64 != size || stamp.modified_ns.to_string() != modified)
 }
 impl PreviewCache {
-    pub fn path() -> PathBuf {
-        crate::storage::data_dir().join("previews.sqlite3")
-    }
+    /// A connection to the cache at `path` with the default thumbnail
+    /// budget, as tests open one; the app opens [`Previews`].
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(path: &Path) -> Result<Self> {
+        Previews::new(path).open()
+    }
+    fn open_with(path: &Path, budget: Arc<AtomicU64>) -> Result<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -170,14 +404,20 @@ impl PreviewCache {
         db.execute_batch(SIZED_SCHEMA)?;
         let mut cache = Self {
             db,
+            budget,
             writes: 0,
             sized_writes: 0,
         };
-        cache.prune(LIMIT)?;
+        cache.prune(cache.budget())?;
         for kind in PreviewKind::ALL {
             cache.prune_sized(kind, kind.budget())?;
         }
+        cache.tidy();
         Ok(cache)
+    }
+    /// The thumbnails' budget in bytes, as SQLite counts.
+    fn budget(&self) -> i64 {
+        i64::try_from(self.budget.load(Ordering::Relaxed)).unwrap_or(i64::MAX)
     }
     pub fn load(&self, path: &Path) -> Result<Option<image::RgbImage>> {
         self.load_tagged(path, "")
@@ -212,7 +452,12 @@ impl PreviewCache {
                 .db
                 .execute("DELETE FROM previews WHERE source_path=?", [&key]);
         };
-        if generation != self::generation(path) || stale {
+        let row = Row {
+            path: &self::key(path),
+            family: None,
+            tagged: !tag.is_empty(),
+        };
+        if !fresh(&row, generation) || stale {
             forget();
             return Ok(None);
         }
@@ -229,16 +474,9 @@ impl PreviewCache {
         );
         Ok(Some(image))
     }
+    /// Keeps `image` as the file's own thumbnail: a RAW's embedded preview, or
+    /// a JPEG, PNG or TIFF as it is.
     pub fn store(&mut self, path: &Path, stamp: &Stamp, image: &image::RgbImage) -> Result<()> {
-        self.store_tagged(path, "", stamp, image)
-    }
-    pub fn store_tagged(
-        &mut self,
-        path: &Path,
-        tag: &str,
-        stamp: &Stamp,
-        image: &image::RgbImage,
-    ) -> Result<()> {
         ensure!(
             image.width() <= 1024 && image.height() <= 1024,
             "Preview exceeds cache size limit"
@@ -247,6 +485,56 @@ impl PreviewCache {
             Stamp::read(path)? == *stamp,
             "Source changed while generating preview"
         );
+        self.put(path, "", "", stamp, image)
+    }
+    /// Keeps `image` as the file's thumbnail rendered with an edit: under
+    /// `tag`, a variant of the edit `family` (`EditSource::tag`, of which
+    /// `tag` is an extension, such as with or without AI Denoise's result).
+    ///
+    /// A file keeps the thumbnails of [`EDIT_FAMILIES`] edits, every variant
+    /// of each: this one and those used most recently. It is a cap rather
+    /// than an LRU: a file with more live edits than that, as virtual copies
+    /// and catalogs give it, has the edit used longest ago made again when it
+    /// is shown, and while the file is offline it can't be.
+    ///
+    /// A file changed, removed or unreachable since `stamp` was read is
+    /// [`StoreOutcome::Stale`], not an error: nothing is stored, and nothing
+    /// is wrong with the cache. The file is compared in the same call that
+    /// writes the row, so callers need not check it first. A preview too
+    /// large to keep, or a failure to encode or write it, is still an error.
+    pub fn store_tagged(
+        &mut self,
+        path: &Path,
+        family: &str,
+        tag: &str,
+        stamp: &Stamp,
+        image: &image::RgbImage,
+    ) -> Result<StoreOutcome> {
+        debug_assert!(
+            !family.is_empty() && tag.starts_with(family),
+            "{tag} is not a variant of {family}"
+        );
+        ensure!(!family.is_empty(), "An edited preview has no edit family");
+        ensure!(
+            image.width() <= 1024 && image.height() <= 1024,
+            "Preview exceeds cache size limit"
+        );
+        if Stamp::read(path).ok().as_ref() != Some(stamp) {
+            return Ok(StoreOutcome::Stale);
+        }
+        self.put(path, family, tag, stamp, image)?;
+        Ok(StoreOutcome::Stored)
+    }
+    /// Writes `image` under `tag` of `family`, for a file the caller has
+    /// checked against `stamp`.
+    fn put(
+        &mut self,
+        path: &Path,
+        family: &str,
+        tag: &str,
+        stamp: &Stamp,
+        image: &image::RgbImage,
+    ) -> Result<()> {
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 88).encode(
             image.as_raw(),
@@ -254,11 +542,21 @@ impl PreviewCache {
             image.height(),
             image::ExtendedColorType::Rgb8,
         )?;
-        // prefix_hash, which needed the file's first 64 KB, is no longer checked.
-        self.db.execute("INSERT INTO previews VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path) DO UPDATE SET source_size=excluded.source_size,modified_ns=excluded.modified_ns,prefix_hash=excluded.prefix_hash,generation=excluded.generation,width=excluded.width,height=excluded.height,jpeg=excluded.jpeg,last_used=excluded.last_used",params![tagged(path, tag),stamp.size as i64,stamp.modified_ns.to_string(),"",generation(path),image.width(),image.height(),jpeg,now()])?;
+        // prefix_hash held a hash of the file's first 64 KB, which no build
+        // since 0.1.11 reads; it now holds an edited row's family, and is
+        // empty for the file's own thumbnail.
+        let tx = self
+            .db
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute("INSERT INTO previews VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(source_path) DO UPDATE SET source_size=excluded.source_size,modified_ns=excluded.modified_ns,prefix_hash=excluded.prefix_hash,generation=excluded.generation,width=excluded.width,height=excluded.height,jpeg=excluded.jpeg,last_used=excluded.last_used",params![tagged(path, tag),stamp.size as i64,stamp.modified_ns.to_string(),family,generation(path),image.width(),image.height(),jpeg,now()])?;
+        if !family.is_empty() {
+            keep_edit_families(&tx, &key(path), family)?;
+        }
+        tx.commit()?;
         self.writes += 1;
         if self.writes.is_multiple_of(32) {
-            self.prune(LIMIT)?;
+            self.prune(self.budget())?;
+            self.tidy();
         }
         Ok(())
     }
@@ -395,6 +693,7 @@ impl PreviewCache {
             for kind in PreviewKind::ALL {
                 self.prune_sized(kind, kind.budget())?;
             }
+            self.tidy();
         }
         Ok(())
     }
@@ -412,7 +711,8 @@ impl PreviewCache {
         })
     }
     /// Drops every built preview of `kind` for these files, whatever edit they
-    /// were built for.
+    /// were built for. The space they leave is given back by
+    /// [`Self::release_step`].
     pub fn discard(&mut self, paths: &[PathBuf], kind: PreviewKind) -> Result<()> {
         let tx = self.db.transaction()?;
         for path in paths {
@@ -425,12 +725,12 @@ impl PreviewCache {
         Ok(())
     }
     /// Drops every built preview of `kind`, and every request to keep one.
+    /// The space they leave is given back by [`Self::release_step`].
     pub fn clear(&mut self, kind: PreviewKind) -> Result<()> {
         let tx = self.db.transaction()?;
         tx.execute("DELETE FROM sized_previews WHERE kind=?", [kind.code()])?;
         tx.execute("DELETE FROM preview_intent WHERE kind=?", [kind.code()])?;
         tx.commit()?;
-        self.db.execute_batch("PRAGMA incremental_vacuum;")?;
         Ok(())
     }
     /// Counts a preview as used now, as when it is asked for again.
@@ -443,7 +743,8 @@ impl PreviewCache {
     }
     /// Lightroom's Automatically Discard 1:1 Previews: drops the previews of
     /// `kind` not shown or built for `unused`, and the requests for files left
-    /// without one, so an edit does not build them again. Returns how many went.
+    /// without one, so an edit does not build them again. Returns how many went;
+    /// the space they leave is given back by [`Self::release_step`].
     pub fn expire(&mut self, kind: PreviewKind, unused: Duration) -> Result<usize> {
         let before = now() - unused.as_secs() as i64;
         let tx = self.db.transaction()?;
@@ -456,9 +757,6 @@ impl PreviewCache {
             [kind.code()],
         )?;
         tx.commit()?;
-        if gone > 0 {
-            self.db.execute_batch("PRAGMA incremental_vacuum;")?;
-        }
         Ok(gone)
     }
     /// Records that the user asked for `kind` previews of this catalog photo,
@@ -495,9 +793,6 @@ impl PreviewCache {
             .optional()?
             .is_some())
     }
-    /// Forgets the requests for these catalog photos: of `kind`, or of every
-    /// kind when the photos left the catalog, so a later photo that reuses an
-    /// id starts without any.
     /// Points `photo`'s requests at its file's new path, after the file was
     /// found moved, so its previews are built from there.
     pub fn move_intent(
@@ -512,6 +807,9 @@ impl PreviewCache {
         )?;
         Ok(())
     }
+    /// Forgets the requests for these catalog photos: of `kind`, or of every
+    /// kind when the photos left the catalog, so a later photo that reuses an
+    /// id starts without any.
     pub fn forget_intent(
         &mut self,
         catalog: &CatalogLocation,
@@ -550,22 +848,167 @@ impl PreviewCache {
                 [kind.code()],
             )?;
         }
-        self.db.execute_batch("PRAGMA incremental_vacuum(256);")?;
         Ok(())
     }
-    fn prune(&mut self, budget: i64) -> Result<()> {
-        loop {
-            let bytes: i64 = self.db.query_row(
-                "SELECT COALESCE(sum(length(jpeg)),0) FROM previews",
-                [],
-                |r| r.get(0),
-            )?;
-            if bytes <= budget {
+    /// Gives back to the disk the space dropped thumbnails and previews leave
+    /// in the file, which pruning releases only a little at a time: for a
+    /// smaller thumbnail budget to free the disk space it promises. The file is
+    /// shortened up to [`RELEASE_STEP`] pages, or [`RELEASE_STEP_TIME`], at a
+    /// time, each its own short write, with a pause after each as long as the
+    /// write took, so the connections
+    /// making thumbnails meanwhile get their writes in; for gigabytes it takes
+    /// a minute or more, on a thread of its own. It ends once a step gives
+    /// nothing back, as in a file made without incremental vacuum.
+    pub fn release_free_space(&mut self) -> Result<()> {
+        while let Some(pause) = self.release_step()? {
+            std::thread::sleep(pause);
+        }
+        Ok(())
+    }
+    /// One step of [`Self::release_free_space`], for a worker that gives the
+    /// space back between other work: up to [`RELEASE_STEP`] pages in one
+    /// short write. Returns how long to pause before the next step, so other
+    /// connections get their writes in, or `None` once nothing more can be
+    /// given back.
+    ///
+    /// A step only records the shorter file in the WAL; the file itself is
+    /// shortened when the WAL is folded back into it. So once nothing more can
+    /// be given back, the step folds it in, unless another connection is
+    /// reading or writing, rather than leaving that to whichever connection
+    /// closes last (and [`Self::close_at_exit`] never does it).
+    pub fn release_step(&mut self) -> Result<Option<Duration>> {
+        let started = std::time::Instant::now();
+        if self.vacuum_step(RELEASE_STEP_TIME)? == 0 {
+            // PASSIVE: it neither waits for other connections nor makes them
+            // wait; what it leaves is folded in by a later checkpoint. It is a
+            // write as long as the WAL, as is the checkpoint SQLite runs in any
+            // step's commit once the WAL reaches 1000 pages, so it costs no
+            // more than a step can.
+            self.db
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))?;
+            return Ok(None);
+        }
+        Ok(Some(RELEASE_PAUSE.max(started.elapsed())))
+    }
+    /// Closes the connection without folding the WAL back into the file,
+    /// which the last connection to close otherwise does: a write as long as
+    /// the WAL, flushed to the disk, that took up to 1.65 s on a busy Windows
+    /// runner (measured). For a worker stopping at exit, which must wait for
+    /// no more than the short write it is in. Nothing is lost: the next
+    /// connection reads the WAL, and a later checkpoint folds it in.
+    pub fn close_at_exit(self) {
+        // Best effort: if it can't be set, closing folds the WAL in as before.
+        let _ = self.db.set_db_config(
+            rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
+            true,
+        );
+    }
+    /// After a prune, gives back one step of the space left in the file. At
+    /// the budget most of what a prune frees is filled again by the next rows,
+    /// so one step each time is enough. It is best effort, as another
+    /// connection may hold the database; a step not taken is taken after a
+    /// later prune.
+    fn tidy(&mut self) {
+        let _ = self.vacuum_step(RELEASE_STEP_TIME);
+    }
+    #[cfg(test)]
+    fn free_pages(&self) -> Result<i64> {
+        Ok(self
+            .db
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))?)
+    }
+    /// Gives back up to [`RELEASE_STEP`] pages, stopping after the first
+    /// once `within` has passed; how many it gave back. The pragma frees a
+    /// page each time it is stepped (run once, as by `execute_batch`, it frees
+    /// a single page), and what it freed is committed when it is stopped early.
+    fn vacuum_step(&mut self, within: Duration) -> Result<usize> {
+        let started = std::time::Instant::now();
+        let mut step = self
+            .db
+            .prepare(&format!("PRAGMA incremental_vacuum({RELEASE_STEP})"))?;
+        let mut rows = step.query([])?;
+        let mut freed = 0;
+        while rows.next()?.is_some() {
+            freed += 1;
+            if started.elapsed() >= within {
                 break;
             }
-            self.db.execute("DELETE FROM previews WHERE source_path IN (SELECT source_path FROM previews ORDER BY last_used,source_path LIMIT 32)",[])?;
         }
-        self.db.execute_batch("PRAGMA incremental_vacuum(256);")?;
+        Ok(freed)
+    }
+    /// Drops the least recently used thumbnails until those left fit
+    /// `budget` bytes: the cache is read once, newest first, and the rest
+    /// deleted [`PRUNE_STEP`] at a time, each its own short write, so a large
+    /// cache cut down to a small budget neither takes time growing with the
+    /// square of its size nor keeps other connections waiting on one long
+    /// transaction.
+    fn prune(&mut self, budget: i64) -> Result<()> {
+        // The sum alone is cheap; the newest-first order is read only when
+        // there is something to drop.
+        let bytes: i64 = self.db.query_row(
+            "SELECT COALESCE(sum(length(jpeg)),0) FROM previews",
+            [],
+            |r| r.get(0),
+        )?;
+        if bytes > budget {
+            self.drop_beyond(budget)?;
+        }
+        Ok(())
+    }
+    /// Deletes the thumbnails no lookup can show ([`fresh`]), then those
+    /// beyond the newest that fit `budget` bytes.
+    fn drop_beyond(&mut self, budget: i64) -> Result<()> {
+        let doomed = self.beyond(budget)?;
+        self.delete_rows(&doomed)
+    }
+    /// The rows [`Self::drop_beyond`] deletes, those no lookup can show first.
+    /// Freshness goes by generation alone, never reading the files, so the
+    /// current thumbnails of offline files stay.
+    fn beyond(&self, budget: i64) -> Result<Vec<Doomed>> {
+        let mut rows = self.db.prepare(
+            "SELECT source_path,prefix_hash,generation,last_used,length(jpeg) FROM previews ORDER BY last_used DESC, source_path DESC",
+        )?;
+        let mut rows = rows.query([])?;
+        let (mut unusable, mut older) = (Vec::new(), Vec::new());
+        let mut kept = 0i64;
+        while let Some(r) = rows.next()? {
+            let (key, family): (String, String) = (r.get(0)?, r.get(1)?);
+            let doomed = Doomed {
+                generation: r.get(2)?,
+                last_used: r.get(3)?,
+                key,
+            };
+            if !fresh(&row_kind(&doomed.key, &family), doomed.generation) {
+                unusable.push(doomed);
+                continue;
+            }
+            // Once one doesn't fit, none older is kept, as before rows were
+            // told apart: a prune keeps the newest, not the most.
+            if kept <= budget {
+                kept = kept.saturating_add(r.get(4)?);
+            }
+            if kept > budget {
+                older.push(doomed);
+            }
+        }
+        unusable.append(&mut older);
+        Ok(unusable)
+    }
+    /// Deletes `doomed`, [`PRUNE_STEP`] rows to a write, sparing a row made
+    /// again since it was read: at a new generation or a later second. One
+    /// made again at the same generation within the same second still goes,
+    /// as `last_used` is in whole seconds.
+    fn delete_rows(&self, doomed: &[Doomed]) -> Result<()> {
+        let mut delete = self.db.prepare(
+            "DELETE FROM previews WHERE source_path=?1 AND generation=?2 AND last_used=?3",
+        )?;
+        for step in doomed.chunks(PRUNE_STEP) {
+            let tx = self.db.unchecked_transaction()?;
+            for row in step {
+                delete.execute(params![row.key, row.generation, row.last_used])?;
+            }
+            tx.commit()?;
+        }
         Ok(())
     }
 }
@@ -619,7 +1062,7 @@ mod tests {
         let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
         let im = image::RgbImage::new(8, 8);
         cache.store(&raw, &Stamp::read(&raw)?, &im)?;
-        cache.store_tagged(&raw, "edit-1", &Stamp::read(&raw)?, &im)?;
+        cache.store_tagged(&raw, "edit-1", "edit-1", &Stamp::read(&raw)?, &im)?;
         std::fs::set_permissions(&raw, std::fs::Permissions::from_mode(0o000))?;
         // Unless running as root, which ignores permissions.
         if std::fs::File::open(&raw).is_err() {
@@ -665,13 +1108,97 @@ mod tests {
         let plain = image::RgbImage::from_pixel(24, 16, image::Rgb([120, 70, 40]));
         let edited = image::RgbImage::from_pixel(16, 16, image::Rgb([20, 70, 140]));
         cache.store(&raw, &stamp, &plain)?;
-        cache.store_tagged(&raw, "edit-1", &stamp, &edited)?;
+        cache.store_tagged(&raw, "edit-1", "edit-1", &stamp, &edited)?;
         assert_eq!(cache.load(&raw)?.unwrap().dimensions(), (24, 16));
         assert_eq!(
             cache.load_tagged(&raw, "edit-1")?.unwrap().dimensions(),
             (16, 16)
         );
         assert!(cache.load_tagged(&raw, "edit-2")?.is_none());
+        Ok(())
+    }
+    /// An edited preview of a file changed or removed while it rendered is
+    /// stale, not a failure, and is not kept; an unchanged file's is.
+    #[test]
+    fn edited_previews_of_a_file_changed_since_are_stale() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let raw = d.path().join("photo.ARW");
+        std::fs::write(&raw, b"original raw")?;
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        let im = image::RgbImage::new(8, 8);
+        let rendered = Stamp::read(&raw)?;
+        std::fs::write(&raw, b"rewritten while it rendered")?;
+        assert_eq!(
+            cache.store_tagged(&raw, "edit-1", "edit-1", &rendered, &im)?,
+            StoreOutcome::Stale
+        );
+        assert!(keys(&cache, "")?.is_empty());
+        let stamp = Stamp::read(&raw)?;
+        std::fs::remove_file(&raw)?;
+        assert_eq!(
+            cache.store_tagged(&raw, "edit-1", "edit-1", &stamp, &im)?,
+            StoreOutcome::Stale
+        );
+        assert!(keys(&cache, "")?.is_empty());
+        std::fs::write(&raw, b"original raw")?;
+        let stamp = Stamp::read(&raw)?;
+        assert_eq!(
+            cache.store_tagged(&raw, "edit-1", "edit-1", &stamp, &im)?,
+            StoreOutcome::Stored
+        );
+        assert!(cache.load_tagged(&raw, "edit-1")?.is_some());
+        // The file's own thumbnail still reports a change as an error.
+        std::fs::write(&raw, b"rewritten again")?;
+        assert!(cache.store(&raw, &stamp, &im).is_err());
+        Ok(())
+    }
+    /// An edited preview of a file whose folder became unreadable while it
+    /// rendered is stale too, while the file's own thumbnail and an oversized
+    /// preview are still errors.
+    #[cfg(unix)]
+    #[test]
+    fn edited_previews_of_an_unreachable_file_are_stale() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        /// Opens the folder again, so the temporary directory can be removed.
+        struct Reopen<'a>(&'a Path);
+        impl Drop for Reopen<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let d = tempfile::tempdir()?;
+        let folder = d.path().join("shoot");
+        std::fs::create_dir(&folder)?;
+        let raw = folder.join("photo.ARW");
+        std::fs::write(&raw, b"original raw")?;
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        let im = image::RgbImage::new(8, 8);
+        let stamp = Stamp::read(&raw)?;
+        let reopen = Reopen(&folder);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000))?;
+        if Stamp::read(&raw).is_ok() {
+            // Root reads it regardless.
+            return Ok(());
+        }
+        assert_eq!(
+            cache.store_tagged(&raw, "edit-1", "edit-1", &stamp, &im)?,
+            StoreOutcome::Stale
+        );
+        assert!(keys(&cache, "")?.is_empty());
+        assert!(cache.store(&raw, &stamp, &im).is_err());
+        assert!(
+            cache
+                .store_tagged(
+                    &raw,
+                    "edit-1",
+                    "edit-1",
+                    &stamp,
+                    &image::RgbImage::new(2048, 8)
+                )
+                .is_err()
+        );
+        drop(reopen);
+        assert!(Stamp::read(&raw).is_ok());
         Ok(())
     }
     #[test]
@@ -718,6 +1245,161 @@ mod tests {
         );
         Ok(())
     }
+    /// A prune keeps the most recently used thumbnails that fit the budget,
+    /// and drops every one used before them, whatever their number.
+    #[test]
+    fn a_prune_keeps_the_newest_that_fit() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        for n in 0..3000i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',?2,1,1,zeroblob(100),?3)",
+                params![format!("{n}.ARW"), GENERATION, n],
+            )?;
+        }
+        cache.prune(100 * 1000 + 50)?;
+        let kept: Vec<i64> = cache
+            .db
+            .prepare("SELECT last_used FROM previews ORDER BY last_used")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(kept, (2000..3000).collect::<Vec<_>>());
+        cache.prune(0)?;
+        let left: i64 = cache
+            .db
+            .query_row("SELECT count(*) FROM previews", [], |r| r.get(0))?;
+        assert_eq!(left, 0);
+        Ok(())
+    }
+    /// The space thumbnails dropped for a smaller budget leave in the file is
+    /// given back to the disk.
+    #[test]
+    fn released_space_shortens_the_file() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("previews.sqlite3");
+        let mut cache = PreviewCache::open(&path)?;
+        for n in 0..500i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',0,1,1,zeroblob(20000),?2)",
+                params![format!("{n}.ARW"), n],
+            )?;
+        }
+        cache.db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let full = std::fs::metadata(&path)?.len();
+        cache.prune(0)?;
+        cache.release_free_space()?;
+        let free: i64 = cache
+            .db
+            .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        assert_eq!(free, 0);
+        assert!(std::fs::metadata(&path)?.len() < full / 10);
+        Ok(())
+    }
+    /// Closing at exit leaves the WAL for the next connection instead of
+    /// folding it into the file, and loses nothing.
+    #[test]
+    fn closing_at_exit_leaves_the_wal_for_later() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("previews.sqlite3");
+        let wal = d.path().join("previews.sqlite3-wal");
+        let cache = PreviewCache::open(&path)?;
+        cache.db.execute(
+            "INSERT INTO previews VALUES('a.ARW',0,'0','',0,1,1,zeroblob(20000),0)",
+            [],
+        )?;
+        cache.close_at_exit();
+        assert!(std::fs::metadata(&wal)?.len() > 0);
+        let other = Connection::open(&path)?;
+        let rows: i64 = other.query_row("SELECT count(*) FROM previews", [], |r| r.get(0))?;
+        assert_eq!(rows, 1);
+        // An ordinary close, as the last connection, folds the WAL in.
+        drop(other);
+        assert!(!wal.exists());
+        Ok(())
+    }
+    /// One step of giving space back frees up to [`RELEASE_STEP`] pages,
+    /// not one.
+    #[test]
+    fn a_release_step_frees_many_pages() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        for n in 0..500i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',0,1,1,zeroblob(20000),?2)",
+                params![format!("{n}.ARW"), n],
+            )?;
+        }
+        cache.prune(0)?;
+        let before = cache.free_pages()?;
+        assert!(before > i64::from(RELEASE_STEP));
+        cache.vacuum_step(Duration::MAX)?;
+        assert_eq!(before - cache.free_pages()?, i64::from(RELEASE_STEP));
+        Ok(())
+    }
+    /// A step that runs out of time stops after the page it is on, and keeps
+    /// what it gave back.
+    #[test]
+    fn a_release_step_out_of_time_keeps_what_it_gave_back() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("previews.sqlite3");
+        let mut cache = PreviewCache::open(&path)?;
+        for n in 0..100i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',0,1,1,zeroblob(20000),?2)",
+                params![format!("{n}.ARW"), n],
+            )?;
+        }
+        cache.prune(0)?;
+        let before = cache.free_pages()?;
+        assert_eq!(cache.vacuum_step(Duration::ZERO)?, 1);
+        drop(cache);
+        let other = Connection::open(&path)?;
+        let free: i64 = other.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+        assert_eq!(before - free, 1);
+        Ok(())
+    }
+    /// Opening, as storing does every 32 thumbnails, gives back one step of
+    /// the space left in the file, not one page per prune. A step also ends
+    /// on time, so a slow machine may give back fewer than [`RELEASE_STEP`].
+    #[test]
+    fn opening_gives_back_a_step_of_the_space_left() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("previews.sqlite3");
+        let cache = PreviewCache::open(&path)?;
+        for n in 0..500i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',0,1,1,zeroblob(20000),?2)",
+                params![format!("{n}.ARW"), n],
+            )?;
+        }
+        cache.db.execute("DELETE FROM previews", [])?;
+        let before = cache.free_pages()?;
+        assert!(before > i64::from(RELEASE_STEP));
+        drop(cache);
+        let cache = PreviewCache::open(&path)?;
+        let freed = before - cache.free_pages()?;
+        assert!(freed > 16 && freed <= i64::from(RELEASE_STEP), "{freed}");
+        Ok(())
+    }
+    /// A file whose space can't be given back page by page (made without
+    /// incremental vacuum) ends the release instead of trying for ever.
+    #[test]
+    fn a_release_ends_where_space_cannot_be_given_back() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("previews.sqlite3");
+        let mut cache = PreviewCache::open(&path)?;
+        cache.db.execute_batch("PRAGMA auto_vacuum=NONE; VACUUM;")?;
+        for n in 0..100i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',0,1,1,zeroblob(20000),?2)",
+                params![format!("{n}.ARW"), n],
+            )?;
+        }
+        cache.prune(0)?;
+        assert!(cache.free_pages()? > 0);
+        cache.release_free_space()?;
+        Ok(())
+    }
     fn photo(d: &tempfile::TempDir) -> Result<(PathBuf, PreviewCache)> {
         let raw = d.path().join("photo.ARW");
         std::fs::write(&raw, b"original raw")?;
@@ -729,7 +1411,13 @@ mod tests {
         let d = tempfile::tempdir()?;
         let (raw, mut cache) = photo(&d)?;
         let stamp = Stamp::read(&raw)?;
-        cache.store_tagged(&raw, "edit-1", &stamp, &image::RgbImage::new(16, 8))?;
+        cache.store_tagged(
+            &raw,
+            "edit-1",
+            "edit-1",
+            &stamp,
+            &image::RgbImage::new(16, 8),
+        )?;
         let standard = image::RgbImage::from_pixel(64, 32, image::Rgb([200, 100, 50]));
         let one_to_one = image::RgbImage::from_pixel(128, 64, image::Rgb([50, 100, 200]));
         cache.store_sized(
@@ -1075,6 +1763,351 @@ mod tests {
             .execute("UPDATE sized_previews SET last_used=?", [long_ago])?;
         cache.touch_sized(&raw, "new", PreviewKind::OneToOne)?;
         assert_eq!(cache.expire(PreviewKind::OneToOne, month)?, 0);
+        Ok(())
+    }
+    /// An edit family as `EditSource::tag` names one.
+    fn family(n: u64) -> String {
+        format!("edit-{n:016x}")
+    }
+    /// Keeps a tiny preview of `path` under `family`'s variant `suffix`.
+    fn store_variant(
+        cache: &mut PreviewCache,
+        path: &Path,
+        family: &str,
+        suffix: &str,
+    ) -> Result<()> {
+        let im = image::RgbImage::new(4, 4);
+        cache.store_tagged(
+            path,
+            family,
+            &format!("{family}{suffix}"),
+            &Stamp::read(path)?,
+            &im,
+        )?;
+        Ok(())
+    }
+    /// The keys of the rows whose key starts with `prefix`, sorted.
+    fn keys(cache: &PreviewCache, prefix: &str) -> Result<Vec<String>> {
+        let mut keys: Vec<String> = cache
+            .db
+            .prepare("SELECT source_path FROM previews")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?
+            .into_iter()
+            .filter(|k| k.starts_with(prefix))
+            .collect();
+        keys.sort();
+        Ok(keys)
+    }
+    /// The edit families kept for `path`'s file.
+    fn families(cache: &PreviewCache, path: &Path) -> Result<Vec<String>> {
+        let rows: Vec<(String, String)> = cache
+            .db
+            .prepare("SELECT source_path,prefix_hash FROM previews")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let path = key(path);
+        let mut families: Vec<String> = rows
+            .iter()
+            .map(|(k, family)| row_kind(k, family))
+            .filter(|row| row.path == path)
+            .filter_map(|row| row.family.map(str::to_string))
+            .collect();
+        families.sort();
+        families.dedup();
+        Ok(families)
+    }
+    /// A row is told by its stored family, else by a key as earlier builds
+    /// made it; a path that merely holds `#edit-` is a file's own row.
+    #[test]
+    fn rows_are_told_by_family_then_by_key() {
+        let f = family(0xabc);
+        let own = |path| Row {
+            path,
+            family: None,
+            tagged: false,
+        };
+        let edited = |path, family| Row {
+            path,
+            family: Some(family),
+            tagged: true,
+        };
+        assert_eq!(row_kind("/a/x.ARW", ""), own("/a/x.ARW"));
+        let fit = format!("/a/x.ARW#{f}-fit-noai");
+        assert_eq!(row_kind(&fit, &f), edited("/a/x.ARW", &f));
+        assert_eq!(row_kind(&fit, ""), edited("/a/x.ARW", &f));
+        let plain = format!("/a/x.ARW#{f}");
+        assert_eq!(row_kind(&plain, ""), edited("/a/x.ARW", &f));
+        let folder = format!("/a/#{f}/x.ARW");
+        assert_eq!(row_kind(&folder, ""), own(&folder));
+        let ai = format!("/a/x.ARW#{f}-fit-ai-0123456789abcdef-a2");
+        assert_eq!(row_kind(&ai, ""), edited("/a/x.ARW", &f));
+        // Files whose names hold a family, and folders.
+        let paths = [
+            format!("/a/x.ARW#{f}-copy.ARW"),
+            format!("/a/x.ARW#{f}.ARW"),
+            format!("/a/x.ARW#{f}-fit.ARW"),
+            format!("/a/x.ARW#{f}-fit-ai-m/y.ARW"),
+            format!("/a/#{f}-fit/y.ARW"),
+        ];
+        for path in &paths {
+            assert_eq!(row_kind(path, ""), own(path));
+        }
+        assert_eq!(row_kind("/a/x.ARW#edit-1", ""), own("/a/x.ARW#edit-1"));
+        assert_eq!(
+            row_kind("/a/x.ARW#edit-1", "edit-1"),
+            edited("/a/x.ARW", "edit-1")
+        );
+    }
+    /// A RAW's embedded preview is the camera's (or Lightroom's) and not an
+    /// engine render, so it stays usable across engine generations from the
+    /// first one that extracted Lightroom's JPEG XL previews. Edited
+    /// previews and rasters still need their exact generation.
+    #[test]
+    fn embedded_raw_previews_outlive_engine_generations() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let raw = d.path().join("photo.ARW");
+        let dng = d.path().join("photo.dng");
+        let jpeg = d.path().join("photo.jpg");
+        for path in [&raw, &dng, &jpeg] {
+            std::fs::write(path, b"original")?;
+        }
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        let im = image::RgbImage::new(8, 8);
+        for path in [&raw, &dng, &jpeg] {
+            cache.store(path, &Stamp::read(path)?, &im)?;
+        }
+        store_variant(&mut cache, &raw, &family(1), "-fit")?;
+        let set = |key: String, generation: i64| {
+            cache.db.execute(
+                "UPDATE previews SET generation=?2 WHERE source_path=?1",
+                params![key, generation],
+            )
+        };
+        set(key(&raw), 12)?;
+        set(key(&dng), EMBEDDED_GENERATION_MIN - 1)?;
+        set(key(&jpeg), RASTER_GENERATION - 1)?;
+        set(tagged(&raw, &format!("{}-fit", family(1))), 12)?;
+        assert!(cache.load(&raw)?.is_some(), "an embedded preview at 12");
+        // Before JPEG XL: a Lightroom DNG's preview was its 256 px JPEG.
+        assert!(cache.load(&dng)?.is_none());
+        assert!(cache.load(&jpeg)?.is_none());
+        assert!(
+            cache
+                .load_tagged(&raw, &format!("{}-fit", family(1)))?
+                .is_none()
+        );
+        // Offline, the embedded preview still shows.
+        std::fs::remove_file(&raw)?;
+        assert!(cache.load(&raw)?.is_some());
+        Ok(())
+    }
+    /// Each saved edit leaves its own previews; a file keeps those of the
+    /// eight edits used last, every variant of each.
+    #[test]
+    fn a_file_keeps_eight_edit_families() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (raw, mut cache) = photo(&d)?;
+        for n in 0..10 {
+            store_variant(&mut cache, &raw, &family(n), "-fit")?;
+            store_variant(&mut cache, &raw, &family(n), "-fit-noai")?;
+        }
+        let kept = families(&cache, &raw)?;
+        assert_eq!(kept.len(), 8, "{kept:?}");
+        assert!(kept.contains(&family(9)));
+        assert_eq!(keys(&cache, &format!("{}#", key(&raw)))?.len(), 16);
+        assert_eq!(
+            keys(&cache, &format!("{}#{}", key(&raw), family(9)))?.len(),
+            2
+        );
+        Ok(())
+    }
+    /// The families used least recently go; the one just stored stays, even
+    /// with every other used later (clocks, or another connection).
+    #[test]
+    fn edit_families_go_least_recently_used_first() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (raw, mut cache) = photo(&d)?;
+        for n in 0..8 {
+            store_variant(&mut cache, &raw, &family(n), "-fit")?;
+        }
+        // Family 0 used last, family 1 longest ago.
+        for n in 0..8u64 {
+            let used = if n == 0 { 1000 } else { 100 + n as i64 };
+            cache.db.execute(
+                "UPDATE previews SET last_used=?2 WHERE source_path=?1",
+                params![tagged(&raw, &format!("{}-fit", family(n))), used],
+            )?;
+        }
+        store_variant(&mut cache, &raw, &family(8), "-fit")?;
+        let kept = families(&cache, &raw)?;
+        assert!(!kept.contains(&family(1)), "{kept:?}");
+        assert!(kept.contains(&family(0)) && kept.contains(&family(8)));
+        // Every row used after the next store.
+        cache
+            .db
+            .execute("UPDATE previews SET last_used=?", [now() + 1000])?;
+        store_variant(&mut cache, &raw, &family(9), "-fit")?;
+        let kept = families(&cache, &raw)?;
+        assert_eq!(kept.len(), 8);
+        assert!(kept.contains(&family(9)));
+        Ok(())
+    }
+    /// Only the file's own previews count: not those of files whose names
+    /// begin with its name, nor whose names hold LIKE's wildcards.
+    #[test]
+    fn edit_families_are_counted_per_file() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let raw = d.path().join("zdjęcie_%.ARW");
+        std::fs::write(&raw, b"original raw")?;
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        let base = key(&raw);
+        let neighbours = [
+            format!("{base}2"),
+            format!("{base}#y"),
+            base.replace('_', "x").replace('%', "y"),
+            format!("{base}#z.ARW"),
+        ];
+        // Files of their own, named as an edit of this one would be keyed.
+        let lookalikes = [
+            format!("{base}#{}-copy.ARW", family(0)),
+            format!("{base}#{}-fit.ARW", family(1)),
+        ];
+        for lookalike in &lookalikes {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',?2,1,1,zeroblob(10),0)",
+                params![lookalike, GENERATION],
+            )?;
+        }
+        for neighbour in &neighbours {
+            for n in 0..10 {
+                cache.db.execute(
+                    "INSERT INTO previews VALUES(?1,0,'0',?2,?3,1,1,zeroblob(10),?4)",
+                    params![
+                        format!("{neighbour}#{}-fit", family(n)),
+                        family(n),
+                        GENERATION,
+                        n as i64
+                    ],
+                )?;
+            }
+        }
+        for n in 0..10 {
+            store_variant(&mut cache, &raw, &family(100 + n), "-fit")?;
+        }
+        assert_eq!(families(&cache, &raw)?.len(), 8);
+        assert_eq!(keys(&cache, &format!("{base}#edit-"))?.len(), 8 + 2);
+        for lookalike in &lookalikes {
+            assert_eq!(keys(&cache, lookalike)?, vec![lookalike.clone()]);
+        }
+        for neighbour in &neighbours {
+            assert_eq!(
+                keys(&cache, &format!("{neighbour}#edit-"))?.len(),
+                10,
+                "{neighbour}"
+            );
+        }
+        Ok(())
+    }
+    /// Rows earlier builds left, without their family, count by the family
+    /// their key names.
+    #[test]
+    fn earlier_builds_edit_rows_count_by_their_key() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let (raw, mut cache) = photo(&d)?;
+        for n in 0..10u64 {
+            for suffix in ["-fit", "-fit-noai", ""] {
+                cache.db.execute(
+                    "INSERT INTO previews VALUES(?1,0,'0','',?2,1,1,zeroblob(10),?3)",
+                    params![
+                        tagged(&raw, &format!("{}{suffix}", family(n))),
+                        GENERATION,
+                        n as i64
+                    ],
+                )?;
+            }
+        }
+        store_variant(&mut cache, &raw, &family(100), "-fit")?;
+        let kept = families(&cache, &raw)?;
+        assert_eq!(kept.len(), 8, "{kept:?}");
+        // The seven used last, with every one of their rows.
+        for n in 3..10 {
+            assert!(kept.contains(&family(n)), "{kept:?}");
+        }
+        assert_eq!(keys(&cache, &format!("{}#", key(&raw)))?.len(), 7 * 3 + 1);
+        Ok(())
+    }
+    /// Over the budget, rows no lookup can use go before any that can, even
+    /// those used later; a current preview of an offline file is usable.
+    #[test]
+    fn a_prune_drops_unusable_rows_first() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut cache = PreviewCache::open(&d.path().join("previews.sqlite3"))?;
+        let row = |key: String, family: &str, generation: i64, used: i64| {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0',?2,?3,1,1,zeroblob(100),?4)",
+                params![key, family, generation, used],
+            )
+        };
+        // Live, used long ago, of files that aren't there.
+        for n in 0..10i64 {
+            row(format!("old{n}.ARW"), "", GENERATION, n)?;
+            row(
+                format!("old{n}.ARW#{}-fit", family(n as u64)),
+                &family(n as u64),
+                GENERATION,
+                n,
+            )?;
+            row(format!("old{n}.jpg"), "", RASTER_GENERATION, n)?;
+        }
+        // Unusable, used lately.
+        for n in 0..10i64 {
+            row(
+                format!("new{n}.ARW#{}-fit", family(n as u64)),
+                &family(n as u64),
+                GENERATION - 1,
+                1000 + n,
+            )?;
+            row(format!("new{n}.ARW#{}-fit", family(99)), "", 3, 1000 + n)?;
+            row(format!("new{n}.jpg"), "", RASTER_GENERATION - 1, 1000 + n)?;
+            row(
+                format!("new{n}.dng"),
+                "",
+                EMBEDDED_GENERATION_MIN - 1,
+                1000 + n,
+            )?;
+        }
+        // Under the budget, nothing goes.
+        cache.prune(100 * 70)?;
+        assert_eq!(keys(&cache, "")?.len(), 70);
+        cache.prune(100 * 30)?;
+        let left = keys(&cache, "")?;
+        assert_eq!(left.len(), 30, "{left:?}");
+        assert!(left.iter().all(|k| k.starts_with("old")), "{left:?}");
+        Ok(())
+    }
+    /// A row another connection makes again between a prune's reading and
+    /// its deleting is not deleted.
+    #[test]
+    fn a_prune_spares_rows_made_again_meanwhile() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("previews.sqlite3");
+        let cache = PreviewCache::open(&path)?;
+        for n in 0..4i64 {
+            cache.db.execute(
+                "INSERT INTO previews VALUES(?1,0,'0','',?2,1,1,zeroblob(100),?3)",
+                params![format!("{n}.ARW"), GENERATION - 1, n],
+            )?;
+        }
+        let doomed = cache.beyond(0)?;
+        assert_eq!(doomed.len(), 4);
+        let other = Connection::open(&path)?;
+        other.execute(
+            "UPDATE previews SET generation=?1,last_used=?2 WHERE source_path='0.ARW'",
+            params![GENERATION, now()],
+        )?;
+        cache.delete_rows(&doomed)?;
+        assert_eq!(keys(&cache, "")?, vec!["0.ARW".to_string()]);
         Ok(())
     }
 }

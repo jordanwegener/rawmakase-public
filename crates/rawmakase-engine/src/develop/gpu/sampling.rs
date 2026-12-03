@@ -2,25 +2,7 @@
 //! their ranges for the Rust side, and the `S_*` offsets generated from them for
 //! the shader, so the two sides cannot drift apart. The radial lens tables follow
 //! the header, at [`HEADER`].
-use std::ops::Range;
-
-/// Declares each slot as a `Range` that starts where the previous one ends, the
-/// header's length as `HEADER`, and every slot by name as `ALL`.
-macro_rules! slots {
-    ($($name:ident: $len:expr),* $(,)?) => {
-        slots!(@at 0; $($name: $len,)*);
-        /// Every slot, in order, by the name the shader gives it.
-        pub(crate) const ALL: &[(&str, Range<usize>)] = &[$((stringify!($name), $name)),*];
-    };
-    (@at $at:expr;) => {
-        /// Parameters before the radial tables.
-        pub(crate) const HEADER: usize = $at;
-    };
-    (@at $at:expr; $name:ident: $len:expr, $($rest:tt)*) => {
-        pub(crate) const $name: Range<usize> = $at..$at + $len;
-        slots!(@at $name.end; $($rest)*);
-    };
-}
+use crate::develop::slots::slots;
 
 slots! {
     WIDTH: 1,
@@ -57,8 +39,13 @@ slots! {
     COUNT: 1,
     // `ManualDistortion`: k (0 when off) and the frame's axes.
     MANUAL: 3,
-    // Protect reconstructed X-Trans stripe colour during CA remapping.
+    // Protect reconstructed X-Trans stripe color during CA remapping.
     XTRANS: 1,
+    // The transparency mask's width and height (`Metadata::coverage`), 0 without one.
+    COVERAGE: 2,
+    // First source row held in `photo` (0 when the full photo is uploaded; non-zero
+    // when source-strip banding uploads a horizontal slice of a large sensor).
+    PHOTO_Y0: 1,
 }
 
 /// `S_*` offset constants for `local.wgsl`, and `RADIAL_STEPS`, the halvings its
@@ -121,8 +108,10 @@ mod tests {
                 ("COUNT", 51),
                 ("MANUAL", 52),
                 ("XTRANS", 55),
+                ("COVERAGE", 56),
+                ("PHOTO_Y0", 58),
             ]
         );
-        assert_eq!(HEADER, 56);
+        assert_eq!(HEADER, 59);
     }
 }

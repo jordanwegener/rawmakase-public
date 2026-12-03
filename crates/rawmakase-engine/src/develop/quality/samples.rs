@@ -1,20 +1,66 @@
 //! What the panels read from the developed photo: highlights recovered once, retouching applied, and the Point Color and Targeted Adjustment samples.
 use super::*;
 use crate::develop::recipe::RenderedRecipe;
+use rawmakase_cancel::Cancel;
 
 /// The highlight-recovered image, computed once per decoded image. A rendered file's
 /// is the file as it is: recovery rebuilds a camera's clipped channels, and a rendered
-/// file's bright colours are its rendering, not clipping. (That costs one copy of its
-/// pixels, as recovery does.)
-pub fn recovered(im: &CameraImage, cancel: &AtomicBool) -> Result<Arc<CameraImage>> {
+/// file's bright colors are its rendering, not clipping. It holds the file's
+/// buffer with it when the file's pixels are shared ([`Pixels::share`], as
+/// `rawmakase_decode`'s `photo::open_source` opens one), else a copy. A RAW's is a
+/// second buffer here, where `im` is only borrowed; [`with_recovered`] makes it
+/// without one.
+///
+/// [`Pixels::share`]: crate::camera_data::Pixels::share
+pub fn recovered(im: &CameraImage, cancel: Cancel<'_>) -> Result<Arc<CameraImage>> {
     if let Some(recovered) = im.recovered.get() {
         return Ok(recovered.clone());
     }
     let recovered = Arc::new(match im.metadata.is_rendered() {
         true => im.clone(),
-        false => recover_highlights_cancellable(im, cancel)?,
+        false => recover_highlights(im, cancel)?,
     });
     Ok(im.recovered.get_or_init(|| recovered).clone())
+}
+/// `image` with its highlight-recovered image made, which [`recovered`] then returns,
+/// the two holding one buffer between them: for whoever owns a decode before it
+/// is shared. Highlights are recovered in the decode's own buffer, which becomes
+/// the recovered image's, and the decode keeps the values it had where recovery
+/// changed them ([`Pixels::pair_masked`]): every pixel of both images is what
+/// [`recovered`] would have made it, for 12 bytes a changed pixel in place of 12
+/// bytes a pixel. Stops with an error once `cancel` is set, and only then.
+///
+/// [`Pixels::pair_masked`]: crate::camera_data::Pixels::pair_masked
+pub fn with_recovered(mut image: CameraImage, cancel: Cancel<'_>) -> Result<CameraImage> {
+    if image.recovered.get().is_some() {
+        return Ok(image);
+    }
+    if image.metadata.is_rendered() {
+        image.pixels.share();
+        recovered(&image, cancel)?;
+        return Ok(image);
+    }
+    let mut buffer = std::mem::take(&mut image.pixels).into_vec();
+    let (changed, had) = highlights::recover_in_place(&mut buffer, &image, cancel)?;
+    let (own, recovered) = crate::camera_data::Pixels::pair_masked(buffer, changed, had)
+        .ok_or_else(|| anyhow::anyhow!("Highlight recovery lost count of its pixels"))?;
+    image.pixels = own;
+    // As `recover_highlights` makes it: a copy of the decode with other pixels.
+    let mut twin = image.clone();
+    twin.pixels = recovered;
+    let _ = image.recovered.set(Arc::new(twin));
+    Ok(image)
+}
+/// The camera image after highlight recovery, AI Denoise's blend and Color and
+/// luminance noise reduction, before retouching: what noise reduction made of the photo,
+/// for measuring it (`rawmakase denoise --camera-dump`).
+pub fn denoised_camera(
+    im: &CameraImage,
+    r: &Recipe,
+    ai: Option<&develop::AiSource>,
+    cancel: Cancel<'_>,
+) -> Result<Arc<CameraImage>> {
+    Ok(retouched(im, r, ai, cancel, None)?.unretouched)
 }
 /// The retouched photo at full resolution, and the image it was retouched from.
 #[derive(Clone)]
@@ -25,6 +71,9 @@ pub(crate) struct Retouched {
     /// level is measured on (`PhotoMeasures::dark`): a local repair does not move the
     /// whole photo's black. The same image when the recipe has none.
     pub(crate) unretouched: Arc<CameraImage>,
+    /// Highlight-recovered image before noise reduction and retouching, keeping signed
+    /// below-black demosaiced noise intact for Contrast pivot measurement.
+    pub(crate) recovered: Arc<CameraImage>,
 }
 /// The recovered image with Color and luminance noise reduction, then the recipe's red
 /// eye corrections and spot removal, so those stay within their shapes: from the
@@ -32,26 +81,52 @@ pub(crate) struct Retouched {
 pub(crate) fn retouched(
     im: &CameraImage,
     r: &Recipe,
-    cancel: &AtomicBool,
+    ai: Option<&develop::AiSource>,
+    cancel: Cancel<'_>,
     cache: Option<&mut develop::retouch::RetouchCache>,
+) -> Result<Retouched> {
+    retouched_with_backend(im, r, ai, cancel, cache, None, false)
+}
+/// As [`retouched`], using `backend`'s shared GPU pyramid runner for Color and luminance
+/// noise reduction when available and within device limits.
+pub(crate) fn retouched_with_backend(
+    im: &CameraImage,
+    r: &Recipe,
+    ai: Option<&develop::AiSource>,
+    cancel: Cancel<'_>,
+    cache: Option<&mut develop::retouch::RetouchCache>,
+    backend: Option<&mut develop::preview_renderer::Backend>,
+    keep_resident: bool,
 ) -> Result<Retouched> {
     let recovered = recovered(im, cancel)?;
     let ops = develop::retouch::Retouching::of(r);
-    let denoise = r.denoise();
+    let denoise = r.denoise_with(ai.filter(|a| a.fits(im)));
     let (base, image) = match cache {
         Some(cache) => {
-            let base = cache.denoised(&recovered, denoise, cancel)?;
+            let base = cache.denoised_with(
+                &recovered,
+                denoise,
+                keep_resident && ops.is_empty(),
+                cancel,
+                backend,
+            )?;
             let image = cache.get(&base, ops, cancel)?;
             (base, image)
         }
         None => {
             let base = match denoise {
-                Some(d) => Arc::new(d.apply(&recovered, cancel)?),
-                None => recovered,
+                Some(d) => d.apply_with(&recovered, cancel, |base, chroma, luminance| {
+                    let b = backend?;
+                    if !b.gpu.as_ref().is_some_and(|gpu| gpu.fits_pyramid(base)) {
+                        return None;
+                    }
+                    b.run_pyramid(cancel, |gpu| gpu.denoise(base, chroma, luminance, cancel))
+                })?,
+                None => recovered.clone(),
             };
             let image = match ops.is_empty() {
                 true => base.clone(),
-                false => Arc::new(develop::retouch::apply(&base, ops)),
+                false => Arc::new(develop::retouch::apply(&base, ops)?),
             };
             (base, image)
         }
@@ -59,6 +134,7 @@ pub(crate) fn retouched(
     Ok(Retouched {
         image,
         unretouched: base,
+        recovered,
     })
 }
 /// Point Color's dropper at (`u`, `v`) of the shown photo: the color Point Color sees
@@ -70,7 +146,7 @@ pub fn point_color_pick(
     r: &Recipe,
     u: f32,
     v: f32,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<[f32; 3]> {
     let [mean] = stage_means(
         im,
@@ -95,7 +171,7 @@ pub fn targeted_sample(
     r: &Recipe,
     u: f32,
     v: f32,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<develop::targeted::TargetSample> {
     use develop::pipeline::PixelOutput;
     let [tone, mixer, color] = stage_means(
@@ -110,8 +186,11 @@ pub fn targeted_sample(
         ],
         cancel,
     )?;
+    // The luma of the three channels the curves take in (Rec. 601 weights, as
+    // Refine Saturation's): the mean's luma is the pixels' mean luma.
+    let [red, green, blue] = tone;
     Ok(develop::targeted::TargetSample {
-        tone: tone[0],
+        tone: 0.299 * red + 0.587 * green + 0.114 * blue,
         mixer,
         color,
     })
@@ -131,7 +210,7 @@ pub enum Stage {
     /// Linear ProPhoto RGB leaving it, before the profile's look and tone curve: where
     /// Camera Raw's renders of a linear-profile DNG compare.
     SceneOutput,
-    /// The encoded colour Auto tone measures (`PixelOutput::AutoBasis`).
+    /// The encoded color Auto tone measures (`PixelOutput::AutoBasis`).
     AutoBasis,
 }
 /// The whole photo at full size, as linear ProPhoto RGB at `stage`, through the same
@@ -141,9 +220,22 @@ pub fn render_stage(
     im: &CameraImage,
     r: &Recipe,
     stage: Stage,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<crate::rendered::Rendered> {
     render_stage_sized(im, r, stage, 0, cancel)
+}
+/// [`render_stage`], with the global tone rule's diagnostics written under
+/// `dump` as it renders (`rawmakase render --tap … --rule-dump`): the
+/// developer's, for `scripts/corpus/scene-tone-rule.py`. One such render runs at
+/// a time; another waits for it.
+pub fn render_stage_dumping_rule(
+    im: &CameraImage,
+    r: &Recipe,
+    stage: Stage,
+    dump: &std::path::Path,
+    cancel: Cancel<'_>,
+) -> Result<crate::rendered::Rendered> {
+    develop::rule_dump::dumping(dump, || render_stage(im, r, stage, cancel))
 }
 /// [`render_stage`] at most `max_edge` pixels on the long edge (0 for full size),
 /// sampled from the full-size photo as a preview is.
@@ -152,7 +244,7 @@ pub fn render_stage_sized(
     r: &Recipe,
     stage: Stage,
     max_edge: u32,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<crate::rendered::Rendered> {
     use develop::pipeline::PixelOutput;
     let shown = r.as_rendered();
@@ -166,9 +258,9 @@ pub fn render_stage_sized(
         let g = Geometry::new(im, r, max_edge);
         return develop::pipeline::camera_samples(im, r, &g, [0, 0, g.width, g.height], cancel);
     }
-    let source = retouched(im, r, cancel, None)?;
+    let source = retouched(im, r, None, cancel, None)?;
     let g = Geometry::new(&source.image, r, max_edge);
-    let (toned, tonal) = local_stage(&source.image, &source, r, 1., cancel, None)?;
+    let (toned, tonal) = local_stage(&source.image, &source, r, 1., cancel, None, None)?;
     let output = match stage {
         Stage::SceneInput => PixelOutput::SceneInput,
         Stage::SceneOutput => PixelOutput::SceneOutput,
@@ -184,6 +276,41 @@ pub fn render_stage_sized(
         cancel,
     )
 }
+/// The histogram of what the tone curves take in ([`PixelOutput::CurveInput`]), for
+/// the Tone Curve panel: the whole photo within `max_edge`, reduced to twice that
+/// edge first as [`render_hdr_preview`] reduces it, with lens corrections, retouching
+/// and masks as the render applies them. An HDR edit's is its SDR rendition's, whose
+/// curves work on the same encoded values. The tone curves themselves change
+/// nothing here, so their settings may be left out of a cache's key.
+///
+/// [`PixelOutput::CurveInput`]: develop::pipeline::PixelOutput::CurveInput
+/// [`render_hdr_preview`]: super::render_hdr_preview
+pub fn curve_input_histogram(
+    im: &CameraImage,
+    r: &ValidRecipe,
+    ai: Option<&develop::AiSource>,
+    max_edge: u32,
+    cancel: Cancel<'_>,
+) -> Result<crate::rendered::Histogram> {
+    let reduce = max_edge.saturating_mul(2);
+    let reduced = crate::develop::preview(im, reduce);
+    let ai = ai.filter(|a| a.fits(im)).map(|a| a.reduced(reduce));
+    let resolved = resolve(&reduced, r);
+    let source = resolved.source(&reduced, ai.as_ref(), cancel, None)?;
+    let r = resolved.recipe.as_ref();
+    let g = Geometry::new(&source.image, r, max_edge);
+    let scale = reduced.photo_scale();
+    let (toned, tonal) = local_stage(&source.image, &source, r, scale, cancel, None, None)?;
+    let out = develop::pipeline::stage_samples(
+        &toned,
+        &tonal,
+        &g,
+        [0, 0, g.width, g.height],
+        develop::pipeline::PixelOutput::CurveInput,
+        cancel,
+    )?;
+    Ok(out.histogram())
+}
 /// The mean of 5×5 output pixels around (`u`, `v`) at each of `outputs`' stages.
 fn stage_means<const N: usize>(
     im: &CameraImage,
@@ -191,7 +318,7 @@ fn stage_means<const N: usize>(
     u: f32,
     v: f32,
     outputs: [develop::pipeline::PixelOutput; N],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<[[f32; 3]; N]> {
     let shown = r.as_rendered();
     shown.validate()?;
@@ -202,9 +329,9 @@ fn stage_means<const N: usize>(
     }
     // Through a fresh retouch cache, which checks `cancel` between operations.
     let mut retouch = develop::retouch::RetouchCache::default();
-    let source = retouched(im, r, cancel, Some(&mut retouch))?;
+    let source = retouched(im, r, None, cancel, Some(&mut retouch))?;
     let g = Geometry::new(&source.image, r, 0);
-    let (toned, tonal) = local_stage(&source.image, &source, r, 1., cancel, None)?;
+    let (toned, tonal) = local_stage(&source.image, &source, r, 1., cancel, None, None)?;
     let at = |t: f32, size: u32| {
         let c = (t.clamp(0., 1.) * size as f32) as u32;
         c.saturating_sub(2).min(size.saturating_sub(5))

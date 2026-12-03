@@ -1,7 +1,7 @@
 // The per-pixel color and tone stage: a port of `pipeline::process_pixel` for recipes
 // with a camera profile (see `pixel_params.rs`).
 // The CPU implementation is the reference; functions keep its names and order.
-// `P_*` indices into `params` are generated from `pixel_params::FIELDS`.
+// `P_*` indices into `params` are generated from `pixel_params::slot`.
 
 @group(0) @binding(0) var<storage, read> samples: array<f32>;
 @group(0) @binding(1) var<storage, read> positions: array<f32>;
@@ -13,7 +13,7 @@
 @group(0) @binding(6) var<storage, read> weights: array<u32>;
 // The Shadows/Highlights map's grids (`local_tone::MapGrid`), kept on the device per map.
 @group(0) @binding(7) var<storage, read> grid: array<f32>;
-// The camera colour per sample, kept between renders that change only the stages after
+// The camera color per sample, kept between renders that change only the stages after
 // it: `size.z` 1 reads it, 2 computes and writes it, 0 neither (see `Kept`).
 @group(0) @binding(8) var<storage, read_write> kept: array<f32>;
 
@@ -37,6 +37,19 @@ const RGB_TO_PRO = mat3x3<f32>(
     vec3(0.330072, 0.873462, 0.117673),
     vec3(0.140583, 0.028164, 0.865444),
 );
+// `color::output::SRGB_TO_ADOBE` and `SRGB_TO_PROPHOTO` (column-major).
+const SRGB_TO_ADOBE = mat3x3<f32>(
+    vec3(0.7151256, 0.0, 0.0),
+    vec3(0.2848744, 1.0, 0.04116195),
+    vec3(0.0, 0.0, 0.95883805),
+);
+const SRGB_TO_PROPHOTO = mat3x3<f32>(
+    vec3(0.5292804, 0.09836622, 0.016875341),
+    vec3(0.330153, 0.8734639, 0.11765941),
+    vec3(0.14056661, 0.028169824, 0.8654652),
+);
+const ADOBE_GAMMA: f32 = 563.0 / 256.0;
+const ROMM_LINEAR: f32 = 1.0 / 512.0;
 const TAU: f32 = 6.28318530717958647692;
 const OUTSIDE: f32 = -1e38;
 
@@ -186,9 +199,10 @@ fn table_lookup(t: Table, h: f32, s: f32, v: f32) -> vec3<f32> {
     }
     return out;
 }
-fn table_apply(t: Table, rgb: vec3<f32>, other: i32, weight: f32) -> vec3<f32> {
-    let max_v = max(max(max(rgb.x, rgb.y), rgb.z), 0.0);
-    let min_v = max(min(min(rgb.x, rgb.y), rgb.z), 0.0);
+fn table_apply(t: Table, rgb_in: vec3<f32>, other: i32, weight: f32) -> vec3<f32> {
+    let rgb = max(rgb_in, vec3(0.0));
+    let max_v = max(max(rgb.x, rgb.y), rgb.z);
+    let min_v = min(min(rgb.x, rgb.y), rgb.z);
     let d = max_v - min_v;
     let h = hue_of(rgb, max_v, d);
     let sat = select(0.0, d / max_v, max_v > 0.0);
@@ -240,6 +254,28 @@ fn rgb_tone_values(q: vec3<f32>, a: f32, b: f32, lo: f32, hi: f32) -> vec3<f32> 
     }
     return vec3(a);
 }
+/// Camera Raw's PV2012 profile tone curve operator (`camera_profiles::pv2012_tone`).
+fn pv2012_tone_eval(q: vec3<f32>) -> vec3<f32> {
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(q.x, q.y), q.z);
+    let span = hi - lo;
+    if span <= 1e-8 {
+        return vec3(clamp(tone_eval(hi), 0.0, 1.0));
+    }
+    let mid = max(min(q.x, q.y), min(max(q.x, q.y), q.z));
+    let r = clamp((mid - lo) / span, 0.0, 1.0);
+    let one_minus_r = 1.0 - r;
+    let alpha = 0.5 * r * r * one_minus_r;
+    let beta = 0.5 * r * one_minus_r * one_minus_r;
+    let x_hi = (1.0 - alpha) * hi + alpha * lo;
+    let x_lo = beta * hi + (1.0 - beta) * lo;
+    let y_hi = tone_eval(x_hi);
+    let y_lo = tone_eval(x_lo);
+    let denom = 1.0 - alpha - beta;
+    let o_hi = clamp(((1.0 - beta) * y_hi - alpha * y_lo) / denom, 0.0, 1.0);
+    let o_lo = clamp((-beta * y_hi + (1.0 - alpha) * y_lo) / denom, 0.0, 1.0);
+    return o_lo + (o_hi - o_lo) * ((q - lo) / span);
+}
 fn enhanced_curve(rgb: vec3<f32>) -> vec3<f32> {
     let q = vec3(
         srgb_encode(clamp(rgb.x, 0.0, 1.0)),
@@ -252,19 +288,554 @@ fn enhanced_curve(rgb: vec3<f32>) -> vec3<f32> {
     let r = rgb_tone_values(q, lut(base, 4096u, lo), lut(base, 4096u, hi), lo, hi);
     return vec3(srgb_decode(r.x), srgb_decode(r.y), srgb_decode(r.z));
 }
+// camera_profiles::overrange: DNG 1.7's encoding of linear values, white at about
+// 0.502 and 16 at 1, which an HDR profile's tables and curve read.
+fn overrange_encode(x_in: f32) -> f32 {
+    let x = max(x_in, 0.0);
+    return x * (256.0 + x) / (256.0 * (1.0 + x));
+}
+fn overrange_decode(y_in: f32) -> f32 {
+    let y = max(y_in, 0.0);
+    return 16.0 * y / (sqrt(64.0 * y * y - 127.0 * y + 64.0) + 8.0 - 8.0 * y);
+}
+// Table::apply_overrange: a 3D table looks up overrange-encoded values; a 2D one
+// (a single value division) the values as they are, not negative.
+fn table_apply_overrange(t: Table, rgb: vec3<f32>, other: i32, weight: f32) -> vec3<f32> {
+    if t.dims.z > 1u {
+        let e = vec3(overrange_encode(rgb.x), overrange_encode(rgb.y), overrange_encode(rgb.z));
+        let out = table_apply(t, e, other, weight);
+        return vec3(overrange_decode(out.x), overrange_decode(out.y), overrange_decode(out.z));
+    }
+    return table_apply(t, max(rgb, vec3(0.0)), other, weight);
+}
+// An HDR profile's curve on an overrange-encoded value: the profile's curve up to 1,
+// and on with its slope at 1 above it (`CameraProfile::finish_hdr`).
+fn overrange_tone(x: f32) -> f32 {
+    if x <= 1.0 {
+        return tone_eval(x);
+    }
+    let top = tone_eval(1.0);
+    return top + (x - 1.0) * (top - tone_eval(0.999)) / 0.001;
+}
+// hdr_look::encode and decode: the sRGB curve up to white, a log curve above it.
+fn look_encode(x: f32) -> f32 {
+    if x <= 1.0 {
+        return srgb_encode(max(x, 0.0));
+    }
+    return 1.0 + LOOK_SLOPE / LOOK_BEND * log2(1.0 + LOOK_BEND * log2(x));
+}
+fn look_decode(e: f32) -> f32 {
+    if e <= 1.0 {
+        return srgb_decode(max(e, 0.0));
+    }
+    return exp2((exp2((e - 1.0) * LOOK_BEND / LOOK_SLOPE) - 1.0) / LOOK_BEND);
+}
+// LookTone::evaluate: a look curve (`evaluate_as_look`) with samples at `curve` and
+// its rule at `tone` (as `P_HDR_LOOK`) on an encoded value, and above where it ends,
+// its lift held or its last slope.
+fn look_tone(curve: i32, tone: u32, e: f32) -> f32 {
+    let kind = p(tone);
+    if kind == 1.0 {
+        if e <= p(tone + 1u) {
+            return lut(curve, 4096u, e);
+        }
+        return min(e + p(tone + 2u), look_encode(LOOK_PEAK));
+    }
+    if e <= 1.0 {
+        return lut(curve, 4096u, e);
+    }
+    return lut(curve, 4096u, 1.0) + p(tone + 1u) * (e - 1.0);
+}
+fn look_eval(e: f32) -> f32 {
+    return look_tone(offset(P_ENH_CURVE), P_HDR_LOOK, e);
+}
+// tone::LookChannels::apply: the look's channel curves, each on its own channel, after
+// the user's curves.
+fn look_channels(rgb: vec3<f32>) -> vec3<f32> {
+    var out = rgb;
+    for (var c = 0u; c < 3u; c++) {
+        let tone = P_HDR_LOOK_CHANNELS + 3u * c;
+        if p(tone) != 0.0 {
+            out[c] = look_decode(look_tone(offset(P_ENH_CHANNELS + c), tone, look_encode(out[c])));
+        }
+    }
+    return out;
+}
+// LookTone::apply: DNG RGBTone with the look's curve on encoded values.
+fn look_apply(rgb: vec3<f32>) -> vec3<f32> {
+    let q = vec3(look_encode(rgb.x), look_encode(rgb.y), look_encode(rgb.z));
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(max(q.x, q.y), q.z), 0.0);
+    let a = look_eval(lo);
+    let b = look_eval(hi);
+    var out = vec3(b);
+    if hi - lo > 1e-8 {
+        out = a + (b - a) * (q - lo) / (hi - lo);
+    }
+    return vec3(look_decode(out.x), look_decode(out.y), look_decode(out.z));
+}
+// RGBTone on look-encoded values (`hdr_look::encode`), the darkest and brightest
+// channels through `curve` (0 Contrast, 1 the parametric curve).
+fn encoded_tone(q: vec3<f32>, curve: u32) -> vec3<f32> {
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(max(q.x, q.y), q.z), 0.0);
+    let a = encoded_curve(curve, lo);
+    let b = encoded_curve(curve, hi);
+    if hi - lo > 1e-8 {
+        return a + (b - a) * (q - lo) / (hi - lo);
+    }
+    return vec3(b);
+}
+// curve::apply_master_unbounded_above's C1-smooth hue-preserving master point curve
+// on look-encoded values (no upper bound at white).
+fn smooth_master_hdr(q: vec3<f32>) -> vec3<f32> {
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(q.x, q.y), q.z);
+    let diff = hi - lo;
+    if diff <= 1e-8 {
+        return vec3(max(encoded_curve(2u, lo), 0.0));
+    }
+    let mid = clamp(q.x + q.y + q.z - lo - hi, lo, hi);
+    let h = (mid - lo) / diff;
+    let u = 0.5 * h * (1.0 - h);
+    let fa = encoded_curve(2u, lo + u * (hi - mid));
+    let fb = encoded_curve(2u, hi - u * (mid - lo));
+    let span = (fb - fa) / (1.0 - u);
+    let a = max(fa - span * u * (1.0 - h), 0.0);
+    let b = max(fb + span * u * h, 0.0);
+    return a + (b - a) * ((q - lo) / diff);
+}
+fn encoded_curve(curve: u32, e: f32) -> f32 {
+    if curve == 0u {
+        // HdrContrast::evaluate: its table up to four stops above white, then on along
+        // its slope in linear light.
+        let end = look_encode(HDR_CONTRAST_TOP);
+        if e > end {
+            return look_encode(p(P_HDR_CONTRAST + 1u) + p(P_HDR_CONTRAST + 2u) * (look_decode(e) - HDR_CONTRAST_TOP));
+        }
+        let f = max(e, 0.0) / end * HDR_CONTRAST_SAMPLES;
+        let i = min(floor(f), HDR_CONTRAST_SAMPLES - 1.0);
+        let base = offset(P_HDR_CONTRAST) + i32(i);
+        return mix(table(base), table(base + 1), f - i);
+    }
+    if curve == 1u {
+        // hdr_curve::parametric: the curve over 0–encode(16), the identity above.
+        let top = look_encode(LOOK_PEAK);
+        if e >= top {
+            return e;
+        }
+        return lut(offset(P_PARAMETRIC_LUT), 1024u, max(e, 0.0) / top) * top;
+    }
+    // HdrPointCurve::evaluate: the curve up to white (or its last point left of
+    // white), then on along its end slope, held above four stops over white
+    // (hdr_curve::hold) unless it is the identity.
+    var out = 0.0;
+    let start = p(P_HDR_CURVES + 2u);
+    if e <= start {
+        out = lut(offset(P_MASTER), 4096u, e);
+    } else {
+        out = p(P_HDR_CURVES + 3u) + p(P_HDR_CURVES + 4u) * (e - start);
+    }
+    if p(P_HDR_CURVES + 5u) == 0.0 {
+        return out;
+    }
+    let knee = look_encode(LOOK_PEAK);
+    if out <= knee {
+        return out;
+    }
+    let room = HDR_CURVE_HOLD - knee;
+    return knee + room * (1.0 - exp(-(out - knee) / room));
+}
+// HdrCurves::apply's last step on channel `c`'s encoded value: its own curve, when it
+// applies (hdr_curve::channel: the samples up to white or its last point left of it,
+// then on along its end slope, held at 16), else the master curve's output decoded.
+fn hdr_channel(c: u32, e: f32) -> f32 {
+    let at = P_HDR_CHANNELS + 4u * c;
+    if p(at) == 0.0 {
+        return min(look_decode(e), HDR_CURVE_CEILING);
+    }
+    var q = 0.0;
+    let start = p(at + 1u);
+    if e <= start {
+        q = lut(offset(P_CHANNELS + c), 4096u, e);
+    } else {
+        q = p(at + 2u) + p(at + 3u) * (e - start);
+    }
+    return min(look_decode(q), LOOK_PEAK);
+}
+// hdr_curve::levels on a look-encoded value: the SDR Levels up to white, then on
+// along their slope there.
+fn hdr_levels(e: f32) -> f32 {
+    let black = p(P_LEVELS);
+    let white = p(P_LEVELS + 1u);
+    let midtone = p(P_LEVELS + 2u);
+    let at = min(e, 1.0);
+    let sdr = pow(clamp((at - black) / (white - black), 0.0, 1.0), 1.0 / midtone);
+    if e <= 1.0 {
+        return sdr;
+    }
+    var slope = 0.0;
+    if white >= 1.0 {
+        slope = 1.0 / (midtone * (1.0 - black));
+    }
+    return sdr + slope * (e - 1.0);
+}
+// HdrContrast::apply, then HdrCurves::apply: linear ProPhoto, not negative, in and out.
+fn hdr_tone_controls(rgb: vec3<f32>) -> vec3<f32> {
+    var out = rgb;
+    if offset(P_HDR_CONTRAST) >= 0 {
+        let q = vec3(look_encode(out.x), look_encode(out.y), look_encode(out.z));
+        let c = encoded_tone(q, 0u);
+        out = max(vec3(look_decode(c.x), look_decode(c.y), look_decode(c.z)), vec3(0.0));
+    }
+    if p(P_HDR_CURVES) != 0.0 {
+        var q = vec3(look_encode(out.x), look_encode(out.y), look_encode(out.z));
+        if p(P_HDR_CURVES + 1u) != 0.0 {
+            q = vec3(hdr_levels(q.x), hdr_levels(q.y), hdr_levels(q.z));
+        }
+        if offset(P_PARAMETRIC_LUT) >= 0 {
+            q = encoded_tone(q, 1u);
+        }
+        if offset(P_MASTER) >= 0 && p(P_HDR_CURVES + 2u) >= 0.0 {
+            let input = q;
+            var m = smooth_master_hdr(input);
+            if p(P_REFINE_SATURATION) < 1.0 {
+                let per = vec3(
+                    max(encoded_curve(2u, input.x), 0.0),
+                    max(encoded_curve(2u, input.y), 0.0),
+                    max(encoded_curve(2u, input.z), 0.0),
+                );
+                m = refine_saturation_hdr(input, m, per);
+            }
+            q = m;
+        }
+        out = vec3(hdr_channel(0u, q.x), hdr_channel(1u, q.y), hdr_channel(2u, q.z));
+    }
+    return look_channels(out);
+}
+// color_mixer::lookup_with on a grid of changes (three floats a cell) at HSV `h`, `s`,
+// `v`, or of value factors (`scalar`, one float a cell, in the third component).
+fn mixer_lookup(base: i32, h: f32, s: f32, v: f32, scalar: bool) -> vec3<f32> {
+    let fh = rem_euclid(h, 1.0) * 36.0 - 0.5;
+    let fs = clamp(sqrt(clamp(s, 0.0, 1.0)) * 6.0 - 0.5, 0.0, 5.0);
+    let fv = clamp(powf(clamp(v, 0.0, 1.0), 0.45) * 6.0 - 0.5, 0.0, 5.0);
+    let h0 = floor(fh);
+    let th = fh - h0;
+    let ts = fract(fs);
+    let tv = fract(fv);
+    let s0 = u32(fs);
+    let v0 = u32(fv);
+    let s1 = min(s0 + 1u, 5u);
+    let v1 = min(v0 + 1u, 5u);
+    var out = vec3(0.0);
+    for (var dh = 0; dh < 2; dh++) {
+        let hi = u32(rem_euclid(h0 + f32(dh), 36.0));
+        let wh = select(1.0 - th, th, dh == 1);
+        for (var k = 0u; k < 2u; k++) {
+            let si = select(s0, s1, k == 1u);
+            let ws = select(1.0 - ts, ts, k == 1u);
+            for (var m = 0u; m < 2u; m++) {
+                let vi = select(v0, v1, m == 1u);
+                let wv = select(1.0 - tv, tv, m == 1u);
+                let cell = i32((hi * 6u + si) * 6u + vi);
+                if scalar {
+                    out.z += table(base + cell) * (wh * ws * wv);
+                } else {
+                    out += table3(base + cell * 3) * (wh * ws * wv);
+                }
+            }
+        }
+    }
+    return out;
+}
+// color_mixer::tables_in with `Lookup::Hdr`: the changes looked up at the color's
+// value up to HDR_MIX_VALUE, and the same above it; with `fading` (a grid of Vibrance's
+// value factors, or -1) those factors at the color's own value, faded out from
+// HDR_MIX_FADE to white; with `luminance` (band Luminance's changes, or -1) those
+// changes looked up at the color's value up to HDR_LUMINANCE_VALUE, their value on each
+// ProPhoto channel, faded out by its scene level (`scene`, as the other changes change
+// it) from HDR_LUMINANCE_FADE to white. Linear sRGB primaries in and out.
+fn mixer_hdr(rgb: vec3<f32>, base: i32, fading: i32, luminance: i32, scene: vec3<f32>) -> vec3<f32> {
+    let q = max(RGB_TO_PRO * rgb, vec3(0.0));
+    let max_v = max(max(max(q.x, q.y), q.z), 0.0);
+    let min_v = min(min(q.x, q.y), q.z);
+    if max_v <= 1e-6 {
+        return rgb;
+    }
+    let d = max_v - min_v;
+    let h = hue_of(q, max_v, d);
+    let s = d / max_v;
+    let low = min(max_v, HDR_MIX_VALUE);
+    var delta = mixer_lookup(base, h, s, low, false);
+    if fading >= 0 {
+        let fade = clamp((1.0 - max_v) / (1.0 - HDR_MIX_FADE), 0.0, 1.0);
+        delta.z = delta.z - mixer_lookup(fading, h, s, low, true).z
+            + fade * mixer_lookup(fading, h, s, max_v, true).z;
+    }
+    var lum = 0.0;
+    if luminance >= 0 {
+        // Band Luminance's whole change at its own lookup value; its value factor
+        // applies per channel below.
+        let within = mixer_lookup(luminance, h, s, low, false);
+        let own = mixer_lookup(luminance, h, s, min(max_v, HDR_LUMINANCE_VALUE), false);
+        let keep = 1.0 - clamp((max_v - HDR_LUMINANCE_VALUE) / (1.0 - HDR_LUMINANCE_VALUE), 0.0, 1.0);
+        delta = vec3(delta.x + keep * (own.x - within.x), delta.y + keep * (own.y - within.y), delta.z - within.z);
+        lum = own.z;
+    }
+    let h2 = rem_euclid(h + delta.x, 1.0) * 6.0;
+    let s2 = clamp(s * exp2(delta.y), 0.0, 1.0);
+    let v = max_v * exp2(delta.z);
+    let c = v * s2;
+    var out = hsv_to_rgb(h2, v, s2) + (v - c);
+    if lum != 0.0 {
+        // Band Luminance by each channel's scene level as the other changes change
+        // it, none from white up.
+        let level = select(out, max(scene, vec3(0.0)) * out / max(q, vec3(1e-9)), q > vec3(1e-9));
+        let w = clamp((vec3(1.0) - level) / (1.0 - HDR_LUMINANCE_FADE), vec3(0.0), vec3(1.0));
+        // Darkening grows with the color's brightest channel towards white.
+        let top = max(max(level.x, level.y), level.z);
+        let t = clamp((top - HDR_LUMINANCE_DARKEN_FROM) / (1.0 - HDR_LUMINANCE_DARKEN_FROM), 0.0, 1.0);
+        // Brightening grows with its luminance where the profile's curve brightens it
+        // (color_mixer::hdr_luminance_lift).
+        let lw = vec3(0.2880402, 0.7118741, 0.0000857);
+        let scene_y = max(dot(level, lw), 1e-6);
+        let lift = clamp((scene_y - HDR_LUMINANCE_LIFT_FROM) / (HDR_LUMINANCE_FADE - HDR_LUMINANCE_LIFT_FROM), 0.0, 1.0)
+            * clamp(log2(max(dot(out, lw) / scene_y, 1e-6)) / HDR_LUMINANCE_LIFT_CURVE, 0.0, 1.0);
+        let l = select(lum * (1.0 + HDR_LUMINANCE_LIFT * lift), lum * (1.0 + HDR_LUMINANCE_DARKEN * t), lum < 0.0);
+        out = out * exp2(l * w);
+    }
+    return PRO_TO_RGB * out;
+}
+// HdrFinish::finish's color stage: the color mixer (with Saturation's fade to the
+// gray source's luminance), the black & white mix's gray (unclipped above white), a
+// look's RGB table, then color grading.
+// Linear ProPhoto, not negative, in and out.
+fn hdr_colour_stage(pro: vec3<f32>, scene: vec3<f32>) -> vec3<f32> {
+    let grid = offset(P_MIXER);
+    let gray = offset(P_GRAY_GRID);
+    let table = offset(P_RGB) >= 0 && p(P_RGB + 5u) != 0.0;
+    let graded = offset(P_GRADE) >= 0;
+    if grid < 0 && gray < 0 && !table && !graded {
+        return pro;
+    }
+    var rgb = PRO_TO_RGB * pro;
+    if grid >= 0 {
+        var mixed = mixer_hdr(rgb, grid, offset(P_HDR_MIXER), offset(P_HDR_MIXER + 2u), scene);
+        let fade = p(P_SATURATION_GRAY);
+        if fade != 0.0 {
+            var source = rgb;
+            if offset(P_GRAY_SOURCE) >= 0 {
+                source = mixer_hdr(rgb, offset(P_GRAY_SOURCE), offset(P_HDR_MIXER + 1u), offset(P_HDR_MIXER + 3u), scene);
+            }
+            let y = dot(source, vec3(0.2126, 0.7152, 0.0722));
+            mixed = mixed + fade * (y - mixed);
+        }
+        rgb = mixed;
+    }
+    // Black & white: the gray first, then a look's table and grading tone it, as in
+    // SDR (#1187).
+    if gray >= 0 {
+        let scaled = mixer_hdr(max(rgb, vec3(0.0)), gray, -1, -1, vec3(0.0));
+        rgb = vec3(max(dot(scaled, vec3(0.2126, 0.7152, 0.0722)), 0.0));
+    }
+    if table {
+        rgb = rgb_table_hdr(rgb);
+    }
+    // Color grading follows the color mixer and a look's RGB table, as in SDR.
+    if graded {
+        rgb = PRO_TO_RGB * grade_hdr(RGB_TO_PRO * rgb);
+    }
+    return max(RGB_TO_PRO * rgb, vec3(0.0));
+}
+// The HDR tone curve (`HdrTone::evaluate`) from its samples over log2 scene value
+// (`pixel_params::hdr_tone_table`): log2–log2 interpolation, linear below the first
+// sample, and the last samples' slope above the last.
+fn hdr_curve(x: f32) -> f32 {
+    if !(x > 0.0) {
+        return 0.0;
+    }
+    let base = offset(P_HDR + 1u);
+    let n = HDR_TONE.z;
+    let f = (log2(x) - HDR_TONE.x) / HDR_TONE.y;
+    if f <= 0.0 {
+        return x * exp2(table(base) - HDR_TONE.x);
+    }
+    if f >= n - 1.0 {
+        let a = table(base + i32(n) - 2);
+        let b = table(base + i32(n) - 1);
+        return exp2(b + (b - a) * (f - (n - 1.0)));
+    }
+    let i = floor(f);
+    return exp2(mix(table(base + i32(i)), table(base + i32(i) + 1), f - i));
+}
+// CameraProfile::finish_hdr, then `HdrFinish::finish` without what follows the
+// profile: the profile's look table (on overrange-encoded values for an HDR profile),
+// a look's table (always so), the HDR tone curve DNG RGBTone fashion (an HDR profile's
+// own on encoded values, else the measured extension), then the look's curve; linear
+// ProPhoto in and out, not negative.
+fn hdr_finish(pro: vec3<f32>) -> vec3<f32> {
+    let hdr_profile = p(P_HDR_PROFILE) != 0.0;
+    var q = max(pro, vec3(0.0));
+    if offset(P_LOOK) >= 0 {
+        if hdr_profile {
+            q = table_apply_overrange(table_at(P_LOOK), q, -1, 0.0);
+        } else {
+            q = table_apply(table_at(P_LOOK), q, -1, 0.0);
+        }
+    }
+    if offset(P_ENH) >= 0 {
+        q = table_apply_overrange(table_at(P_ENH), q, -1, 0.0);
+    }
+    q = max(q, vec3(0.0));
+    if hdr_profile {
+        q = vec3(overrange_encode(q.x), overrange_encode(q.y), overrange_encode(q.z));
+    }
+    let low = min(min(q.x, q.y), q.z);
+    let high = max(max(q.x, q.y), q.z);
+    var a: f32;
+    var b: f32;
+    if hdr_profile {
+        a = overrange_tone(low);
+        b = overrange_tone(high);
+    } else {
+        a = hdr_curve(low);
+        b = hdr_curve(high);
+    }
+    var out = vec3(b);
+    if high - low > 1e-8 {
+        out = a + (b - a) * (q - low) / (high - low);
+    }
+    if hdr_profile {
+        out = vec3(overrange_decode(out.x), overrange_decode(out.y), overrange_decode(out.z));
+    }
+    if p(P_HDR_LOOK) != 0.0 {
+        out = look_apply(out);
+    }
+    // Contrast and the tone curves follow the profile and its look, and the color
+    // stage follows them.
+    return hdr_colour_stage(max(hdr_tone_controls(max(out, vec3(0.0))), vec3(0.0)), pro);
+}
 // CameraProfile::finish: linear ProPhoto in, linear sRGB primaries out.
+// color_mixer::apply_raw_saturation: Camera Raw 18.7's RAW SDR Saturation in linear
+// ProPhoto RGB, before the profile's look tables and tone curve.
+fn raw_saturation(pro: vec3<f32>, saturation: f32) -> vec3<f32> {
+    if saturation == 0.0 {
+        return pro;
+    }
+    let w = vec3(0.2880402, 0.7118741, 0.0000857);
+    let p = max(pro, vec3(0.0));
+    let y = dot(p, w);
+    let scale = max(max(p.x, max(p.y, p.z)), 1.0);
+    let k = 1.0 + clamp(saturation, -1.0, 1.0);
+    let lim = scale * (vec3(1.0) - w);
+    return max(vec3(y) + clamp(k * (p - vec3(y)), -lim, lim), vec3(0.0));
+}
+// color_mixer::RawVibrance::apply: RAW SDR Vibrance in linear ProPhoto HSV, after the
+// profile's look tables and before its tone curve (36 × 12 × 11 grid of [sf, vf]).
+fn raw_vibrance(pro: vec3<f32>, base: i32) -> vec3<f32> {
+    let q = max(pro, vec3(0.0));
+    let mx = max(q.x, max(q.y, q.z));
+    if mx <= 1e-6 {
+        return pro;
+    }
+    let mn = min(q.x, min(q.y, q.z));
+    let d = mx - mn;
+    var h = 0.0;
+    if d >= 1e-9 {
+        if mx == q.x {
+            h = (q.y - q.z) / d;
+        } else if mx == q.y {
+            h = (q.z - q.x) / d + 2.0;
+        } else {
+            h = (q.x - q.y) / d + 4.0;
+        }
+        h = rem_euclid(h / 6.0, 1.0);
+    }
+    let s = d / mx;
+    var sat_axis = array<f32, 12>(0.0, 0.02, 0.06, 0.12, 0.20, 0.32, 0.45, 0.58, 0.70, 0.82, 0.91, 1.0);
+    var val_axis = array<f32, 11>(0.0, 0.004, 0.015, 0.04, 0.08, 0.16, 0.30, 0.50, 0.75, 0.95, 1.0);
+    let fh = rem_euclid(h, 1.0) * 36.0;
+    let h0 = i32(floor(fh)) % 36;
+    let h1 = (h0 + 1) % 36;
+    let wh = fh - floor(fh);
+
+    let sc = clamp(s, 0.0, 1.0);
+    var s1 = 11;
+    for (var i = 1; i < 12; i++) {
+        if sat_axis[i] >= sc {
+            s1 = i;
+            break;
+        }
+    }
+    let s0 = s1 - 1;
+    let ws = clamp((sc - sat_axis[s0]) / max(sat_axis[s1] - sat_axis[s0], 1e-12), 0.0, 1.0);
+
+    let vc = clamp(mx, 0.0, 1.0);
+    var v1 = 10;
+    for (var i = 1; i < 11; i++) {
+        if val_axis[i] >= vc {
+            v1 = i;
+            break;
+        }
+    }
+    let v0 = v1 - 1;
+    let wv = clamp((vc - val_axis[v0]) / max(val_axis[v1] - val_axis[v0], 1e-12), 0.0, 1.0);
+
+    var out = vec2(0.0);
+    for (var dh = 0; dh < 2; dh++) {
+        let a = select(1.0 - wh, wh, dh == 1);
+        let hi = select(h0, h1, dh == 1);
+        for (var ds = 0; ds < 2; ds++) {
+            let b = select(1.0 - ws, ws, ds == 1);
+            let si = select(s0, s1, ds == 1);
+            for (var dv = 0; dv < 2; dv++) {
+                let c = select(1.0 - wv, wv, dv == 1);
+                let vi = select(v0, v1, dv == 1);
+                let idx = base + ((hi * 12 + si) * 11 + vi) * 2;
+                out += a * b * c * vec2(table(idx), table(idx + 1));
+            }
+        }
+    }
+    let h6 = rem_euclid(h, 1.0) * 6.0;
+    let s_out = clamp(s * out.x, 0.0, 1.0);
+    let v_out = max(mx * out.y, 0.0);
+    let c = v_out * s_out;
+    let x = c * (1.0 - abs(rem_euclid(h6, 2.0) - 1.0));
+    let sector = u32(h6);
+    var rgb: vec3<f32>;
+    switch sector {
+        case 0u: { rgb = vec3(c, x, 0.0); }
+        case 1u: { rgb = vec3(x, c, 0.0); }
+        case 2u: { rgb = vec3(0.0, c, x); }
+        case 3u: { rgb = vec3(0.0, x, c); }
+        case 4u: { rgb = vec3(x, 0.0, c); }
+        default: { rgb = vec3(c, 0.0, x); }
+    }
+    return rgb + vec3(v_out - c);
+}
 fn profile_finish(pro: vec3<f32>) -> vec3<f32> {
-    var q = pro;
+    var q = raw_saturation(pro, p(P_RAW_SATURATION));
     if offset(P_LOOK) >= 0 {
         q = table_apply(table_at(P_LOOK), q, -1, 0.0);
     }
     if offset(P_ENH) >= 0 {
         q = table_apply(table_at(P_ENH), clamp(q, vec3(0.0), vec3(1.0)), -1, 0.0);
     }
+    let vib = offset(P_RAW_VIBRANCE);
+    if vib >= 0 {
+        q = raw_vibrance(q, vib);
+    }
     q = clamp(q, vec3(0.0), vec3(1.0));
-    let low = min(min(q.x, q.y), q.z);
-    let high = max(max(max(q.x, q.y), q.z), 0.0);
-    q = rgb_tone_values(q, tone_eval(low), tone_eval(high), low, high);
+    // A print has no tone curve (`CameraProfile::finish_without_tone`).
+    if p(P_PROFILE_TONE) != 0.0 {
+        if p(P_RENDERED_TONE) != 0.0 {
+            q = pv2012_tone_eval(q);
+        } else {
+            let low = min(min(q.x, q.y), q.z);
+            let high = max(max(max(q.x, q.y), q.z), 0.0);
+            q = rgb_tone_values(q, tone_eval(low), tone_eval(high), low, high);
+        }
+    }
     if offset(P_ENH_CURVE) >= 0 {
         q = enhanced_curve(q);
     }
@@ -339,6 +910,26 @@ fn white_curve(whites: f32, x_in: f32) -> f32 {
     }
     return y;
 }
+// hdr_whites::gain: an HDR render's Whites gain (log2) at scene value `x`.
+fn hdr_gain(x: f32) -> f32 {
+    let base = offset(P_HDR);
+    let n = SCENE_H.z;
+    if !(x > 0.0) {
+        return table(base);
+    }
+    let f = clamp((log2(x) - SCENE_H.x) / SCENE_H.y, 0.0, n - 1.0);
+    let i = min(floor(f), n - 2.0);
+    return mix(table(base + i32(i)), table(base + i32(i) + 1), f - i);
+}
+// GlobalTone::white_at in an HDR render: the identity from HDR_IDENTITY_FROM up, the
+// default black point's toe below it (the white curve at Whites 0, which `hdr` builds
+// the rows at), each times the Whites gain.
+fn hdr_white(x: f32) -> f32 {
+    return hdr_toe(x) * exp2(hdr_gain(x));
+}
+fn hdr_toe(x: f32) -> f32 {
+    return select(white_curve(0.0, x), x, x >= HDR_IDENTITY_FROM);
+}
 // global::mask_curve: a mask's Whites (`kind` 0) or Blacks (1) at `s` on output `y`.
 fn mask_row(kind: u32, row: u32, y: f32) -> f32 {
     let n = u32(SCENE_Y.z);
@@ -379,23 +970,104 @@ fn default_black(base: i32, y: f32) -> f32 {
     }
     return log_curve(base, SCENE_Y, y);
 }
-// GlobalTone::apply: the white curve (RGBTone), then the default black and Blacks per
-// channel.
-fn scene_global(q: vec3<f32>) -> vec3<f32> {
-    let whites = p(P_SCENE_KEYS + 3u);
+// `scene_tone::global::apply_luma_curve`: SDR scalar gain on L255 = 0.25 R + 0.50 G + 0.25 B.
+// At or above white (`l >= 1.0`), gain stays 1.0 so SDR positive-Whites overshoot does
+// not darken unclipped channels by `1 / l`.
+fn apply_luma_curve(q: vec3<f32>, base: i32) -> vec3<f32> {
+    let l = dot(q, vec3(0.25, 0.50, 0.25));
+    let gain = select(
+        select(
+            table(base) / exp2(SCENE_Y.x),
+            log_curve(base, SCENE_Y, l) / l,
+            l > 1e-12,
+        ),
+        1.0,
+        l >= 1.0,
+    );
+    return min(q * gain, vec3(1.0));
+}
+// `scene_tone::global::apply_luma_linear_curve`: scalar gain on L255 over a uniform [0, 1]
+// LUT of 129 samples (`Y_SAMPLES`), used by SDR negative Whites.
+fn apply_luma_linear_curve(q: vec3<f32>, base: i32) -> vec3<f32> {
+    let l = dot(q, vec3(0.25, 0.50, 0.25));
+    let gain = select(
+        table(base + 1) * 128.0,
+        lut(base, 128u, l) / l,
+        l > 1e-12,
+    );
+    return min(q * gain, vec3(1.0));
+}
+// print::Shoulder::apply on one value: `knee` and up rolled off by `curvature`.
+fn shoulder(x: f32, knee: f32, curvature: f32) -> f32 {
+    if x <= knee || curvature == 0.0 {
+        return x;
+    }
+    return knee + 1.0 / (1.0 / (x - knee) + curvature);
+}
+// print::Shoulder::render (`P_SCENE_PRINT`) on non-negative values: the shoulder DNG
+// RGBTone fashion, and above white towards neutral white; without a print (knee 0),
+// `q` as it is.
+fn print_shoulder(q: vec3<f32>) -> vec3<f32> {
+    let knee = p(P_SCENE_PRINT);
+    let curvature = p(P_SCENE_PRINT + 1u);
+    if knee == 0.0 {
+        return q;
+    }
     let lo = min(min(q.x, q.y), q.z);
     let hi = max(max(q.x, q.y), q.z);
-    let ya = white_curve(whites, lo);
-    let yb = white_curve(whites, hi);
+    let a = shoulder(lo, knee, curvature);
+    let b = shoulder(hi, knee, curvature);
+    var toned = vec3(a);
+    if hi - lo > 1e-12 {
+        toned = a + (b - a) * (q - lo) / (hi - lo);
+    }
+    if !(hi > 1.0) {
+        return toned;
+    }
+    return toned + (vec3(b) - toned) * (1.0 - 1.0 / (hi * hi));
+}
+// GlobalTone::apply: the white curve (RGBTone, with SDR negative Whites as an L255
+// scalar gain after the default curve), then the default black (per channel) and Blacks
+// (L255 scalar gain when GlobalTone::blacks_is_luma sets P_SCENE_KEYS + 4, else per
+// channel).
+fn scene_global(q_in: vec3<f32>) -> vec3<f32> {
+    let whites = p(P_SCENE_KEYS + 3u);
+    let neg_whites = offset(P_SCENE_NEG_WHITES);
+    let q = print_shoulder(max(q_in, vec3(0.0)));
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(q.x, q.y), q.z);
+    var ya: f32;
+    var yb: f32;
+    // Positive Whites in HDR: the toe RGBTone, times the gain of the color's luminance.
+    let lum_gain = V_HDR && whites > 0.0;
+    if lum_gain {
+        ya = hdr_toe(lo);
+        yb = hdr_toe(hi);
+    } else if V_HDR {
+        ya = hdr_white(lo);
+        yb = hdr_white(hi);
+    } else if neg_whites >= 0 {
+        ya = white_curve(0.0, lo);
+        yb = white_curve(0.0, hi);
+    } else {
+        ya = white_curve(whites, lo);
+        yb = white_curve(whites, hi);
+    }
     var out = vec3(ya);
     if hi - lo > 1e-12 {
         out = ya + (yb - ya) * (q - lo) / (hi - lo);
     }
+    if lum_gain {
+        out = out * exp2(hdr_gain(dot(q_in, vec3(0.2880402, 0.7118741, 0.0000857))));
+    } else if !V_HDR && neg_whites >= 0 {
+        out = apply_luma_linear_curve(out, neg_whites);
+    }
     let black = offset(P_SCENE_DEFAULT_BLACK);
     let shadow_black = offset(P_SCENE_SHADOW_BLACK);
     if shadow_black >= 0 && (V_MASKS && masked) && delta[L_SHADOWS] != 0.0 {
-        let f = clamp(p(P_SCENE_SHADOW_BLACK + 1u) + delta[L_SHADOWS], 0.0, 1.0) * 10.0;
-        let i = min(i32(f), 9);
+        // One row for each tenth of the total Shadows from -1 to 1 (`SHADOW_BLACK_ROWS`).
+        let f = (clamp(p(P_SCENE_SHADOW_BLACK + 1u) + delta[L_SHADOWS], -1.0, 1.0) + 1.0) * 10.0;
+        let i = min(i32(f), 19);
         let a = shadow_black + i * i32(SCENE_Y.z);
         let b = a + i32(SCENE_Y.z);
         out = mix(vec3(default_black(a, out.x), default_black(a, out.y), default_black(a, out.z)),
@@ -405,15 +1077,27 @@ fn scene_global(q: vec3<f32>) -> vec3<f32> {
     }
     let blacks = offset(P_SCENE_BLACKS);
     if blacks >= 0 {
-        out = vec3(log_curve(blacks, SCENE_Y, out.x), log_curve(blacks, SCENE_Y, out.y), log_curve(blacks, SCENE_Y, out.z));
+        let blacks_luma = p(P_SCENE_KEYS + 4u) != 0.0;
+        if blacks_luma {
+            out = apply_luma_curve(out, blacks);
+        } else {
+            let curved = vec3(log_curve(blacks, SCENE_Y, out.x), log_curve(blacks, SCENE_Y, out.y), log_curve(blacks, SCENE_Y, out.z));
+            // In HDR, Blacks leaves values above white alone (`GlobalTone::apply`).
+            if V_HDR {
+                out = select(curved, out, out >= vec3(1.0));
+            } else {
+                out = curved;
+            }
+        }
     }
     return out;
 }
 // GlobalTone::apply_at: a mask's Whites (RGBTone) and Blacks (per channel) after the
 // global curves.
-fn scene_mask(q: vec3<f32>, whites: f32, blacks: f32) -> vec3<f32> {
-    var out = q;
+fn scene_mask(q_in: vec3<f32>, whites: f32, blacks: f32) -> vec3<f32> {
+    var out = q_in;
     if whites != 0.0 {
+        let q = max(q_in, vec3(0.0));
         let lo = min(min(q.x, q.y), q.z);
         let hi = max(max(q.x, q.y), q.z);
         let ya = mask_curve(0u, whites, lo);
@@ -429,20 +1113,17 @@ fn scene_mask(q: vec3<f32>, whites: f32, blacks: f32) -> vec3<f32> {
     return out;
 }
 // local_tone::LocalToneMap::gain
-fn local_curve(i: u32, base: f32, tail_base: f32) -> f32 {
+fn local_curve(i: u32, base: f32) -> f32 {
     let t = offset(i);
     if t < 0 {
         return 0.0;
     }
-    let key = p(i + 1u);
-    let lo = p(i + 2u);
-    let hi = p(i + 3u);
-    let f = clamp((base - key - lo) / (hi - lo) * 48.0 - 0.5, 0.0, 47.0);
+    let lo = p(i + 1u);
+    let hi = p(i + 2u);
+    let f = clamp((base - lo) / (hi - lo) * 48.0 - 0.5, 0.0, 47.0);
     let j = min(u32(f), 46u);
     let a = table(t + i32(j));
-    // The tail per stop past the last column follows the table (`Curve::tail`).
-    let past = max(tail_base - key - (hi - (hi - lo) / 96.0), 0.0);
-    return a + (table(t + i32(j) + 1) - a) * (f - f32(j)) + table(t + 48) * past;
+    return a + (table(t + i32(j) + 1) - a) * (f - f32(j));
 }
 // Slider position `k` of the 7 around a measured family, with 0 inserted at index 3,
 // and its table index (-1 for the identity).
@@ -470,32 +1151,6 @@ fn bracket(values: i32, s: f32) -> vec2<f32> {
     let s0 = slider_point(values, j);
     let s1 = slider_point(values, j + 1u);
     return vec2(f32(j), (s - s0) / (s1 - s0));
-}
-// local_tone::family: a Shadows (0), Highlights (1), Dehaze (2), Shadows detail (3) or
-// Shadows region (4) gain at slider `s`
-// (layout: `local_tone::gpu_families`).
-fn family(f: u32, s_in: f32, key: f32, base: f32, tail_base: f32) -> f32 {
-    if s_in == 0.0 {
-        return 0.0;
-    }
-    let s = clamp(s_in, -1.0, 1.0);
-    let t = offset(P_LOCAL_FAMILIES) + i32(f * 302u);
-    let lo = table(t + 288);
-    let hi = table(t + 289);
-    let b = bracket(t + 290, s);
-    let j = u32(b.x);
-    let x = clamp((base - key - lo) / (hi - lo) * 48.0 - 0.5, 0.0, 47.0);
-    let i = min(u32(x), 46u);
-    let past = max(tail_base - key - (hi - (hi - lo) / 96.0), 0.0);
-    var y = vec2(0.0);
-    for (var k = 0u; k < 2u; k++) {
-        let row = slider_table(j + k);
-        if row >= 0 {
-            let a = table(t + row * 48 + i32(i));
-            y[k] = a + (table(t + row * 48 + i32(i) + 1) - a) * (x - f32(i)) + table(t + 296 + row) * past;
-        }
-    }
-    return y.x + (y.y - y.x) * b.y;
 }
 // basic_tone::slider over a 6 × 64 table at `t`, with positions at `values`.
 fn measured(t: i32, values: i32, s_in: f32, x: f32) -> f32 {
@@ -541,7 +1196,16 @@ fn gamma22(v: f32) -> f32 {
 fn from_gamma22(w: f32) -> f32 {
     return srgb_encode(powf(clamp(w, 0.0, 1.0), 2.2));
 }
-fn local_gain(pos: vec2<f32>, lum: f32, clarity_lum: f32) -> f32 {
+// `local_tone_rule::ramp`: how much of a slider's fraction applies when the other
+// slider is `ratio` of it.
+fn pair_ramp(ratio: f32, same: bool) -> f32 {
+    let r = clamp(ratio, 0.0, 1.0);
+    if same {
+        return powf(r, PAIR_SAME_POWER);
+    }
+    return (1.0 - exp(-PAIR_OPPOSITE_RATE * r)) / (1.0 - exp(-PAIR_OPPOSITE_RATE));
+}
+fn local_gain(pos: vec2<f32>, clarity_lum: f32) -> f32 {
     let w = u32(p(P_LOCAL_SIZE));
     let h = u32(p(P_LOCAL_SIZE + 1u));
     let fx = clamp((pos.x + 0.5) * p(P_LOCAL_SCALE) - 0.5, 0.0, f32(w - 1u));
@@ -552,20 +1216,30 @@ fn local_gain(pos: vec2<f32>, lum: f32, clarity_lum: f32) -> f32 {
     let jy = min(iy + 1u, h - 1u);
     let tx = fx - f32(ix);
     let ty = fy - f32(iy);
-    var coef = vec2(0.0);
-    for (var k = 0u; k < 2u; k++) {
-        let base = u32(offset(P_LOCAL_A + k));
-        let top = grid[base + iy * w + ix] * (1.0 - tx) + grid[base + iy * w + jx] * tx;
-        let bottom = grid[base + jy * w + ix] * (1.0 - tx) + grid[base + jy * w + jx] * tx;
-        coef[k] = top * (1.0 - ty) + bottom * ty;
+    // `LocalToneMap::base`: per-corner local linear guided upsampling (`a·l + b`,
+    // `a ∈ [0, 1]`) with `LAPLACIAN_SIGMA` remapping, blended bilinearly by spatial
+    // weight on the same pre-mask basis as the map.
+    let logs_base = u32(offset(P_LOCAL_A));
+    let guided_off = offset(P_LOCAL_A + 1u);
+    let own = log2(min(max(clarity_lum, LOCAL_FLOOR), 1e12));
+    var base = own;
+    if guided_off >= 0 {
+        let cells = w * h;
+        let a_base = u32(guided_off);
+        let b_base = a_base + cells;
+        let sg_base = b_base + cells;
+        let og_base = sg_base + cells;
+        let b_indices = vec4(iy * w + ix, iy * w + jx, jy * w + ix, jy * w + jx);
+        let b_spatial = vec4((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
+        var sum = 0.0;
+        for (var k = 0u; k < 4u; k++) {
+            let idx = b_indices[k];
+            let lap_hat = grid[a_base + idx] * own + grid[b_base + idx];
+            let off = grid[sg_base + idx] * own + grid[og_base + idx];
+            sum += b_spatial[k] * (own + exp(-0.5 * off * off) * (lap_hat - own));
+        }
+        base = sum;
     }
-    let base = coef.x * log2(max(lum, LOCAL_FLOOR)) + coef.y;
-    // Highlights' tail reads the base, but no more than 0.5 stops above the fine mean
-    // (`LocalToneMap::tail_base`).
-    let f = u32(offset(P_LOCAL_FINE));
-    let fine_top = grid[f + iy * w + ix] * (1.0 - tx) + grid[f + iy * w + jx] * tx;
-    let fine_bottom = grid[f + jy * w + ix] * (1.0 - tx) + grid[f + jy * w + jx] * tx;
-    let tail_base = min(base, fine_top * (1.0 - ty) + fine_bottom * ty + 0.5);
     // Joint bilateral upsampling of the calibrated Clarity gains. Fine luminance
     // selects neighbouring gains without extrapolating new contrast.
     var clarity = 0.0;
@@ -573,7 +1247,7 @@ fn local_gain(pos: vec2<f32>, lum: f32, clarity_lum: f32) -> f32 {
     if c >= 0 {
         let indices = vec4(iy * w + ix, iy * w + jx, jy * w + ix, jy * w + jx);
         let spatial = vec4((1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty);
-        let log_lum = log2(max(clarity_lum, LOCAL_FLOOR));
+        let log_lum = log2(min(max(clarity_lum, LOCAL_FLOOR), 1e12));
         var gains = vec4(0.0);
         var weights = vec4(0.0);
         for (var k = 0u; k < 4u; k++) {
@@ -586,57 +1260,136 @@ fn local_gain(pos: vec2<f32>, lum: f32, clarity_lum: f32) -> f32 {
         }
         clarity = dot(gains, weights) / dot(weights, vec4(1.0));
     }
-    // Positive Shadows' regional level (local_tone::LocalToneMap::lift), on the same grid.
-    var region = 0.0;
-    let r = offset(P_LOCAL_REGION);
-    if r >= 0 {
-        let g = u32(r);
-        let top = grid[g + iy * w + ix] * (1.0 - tx) + grid[g + iy * w + jx] * tx;
-        let bottom = grid[g + jy * w + ix] * (1.0 - tx) + grid[g + jy * w + jx] * tx;
-        region = top * (1.0 - ty) + bottom * ty;
+    var cbase = base;
+    let cm = offset(P_CLARITY_MAP);
+    if cm >= 0 {
+        // `LocalToneMap::clarity_base`: bilinear-remapped full-depth (`1×1`) base.
+        let l_top = grid[logs_base + iy * w + ix] * (1.0 - tx) + grid[logs_base + iy * w + jx] * tx;
+        let l_bot = grid[logs_base + jy * w + ix] * (1.0 - tx) + grid[logs_base + jy * w + jx] * tx;
+        let b_logs = l_top * (1.0 - ty) + l_bot * ty;
+        let c_off = (own - b_logs) / LAPLACIAN_SIGMA;
+        let g = u32(cm);
+        let c_top = grid[g + iy * w + ix] * (1.0 - tx) + grid[g + iy * w + jx] * tx;
+        let c_bot = grid[g + jy * w + ix] * (1.0 - tx) + grid[g + jy * w + jx] * tx;
+        let clap = c_top * (1.0 - ty) + c_bot * ty;
+        cbase = own + exp(-0.5 * c_off * c_off) * (clap - own);
     }
+    clarity += local_curve(P_CLARITY_BASE, cbase) + local_curve(P_CLARITY_PIX, own);
     if (V_MASKS && masked) && (delta[L_SHADOWS] != 0.0 || delta[L_HIGHLIGHTS] != 0.0) {
         let s = p(P_GLOBAL_SH) + delta[L_SHADOWS];
         let h = p(P_GLOBAL_SH + 1u) + delta[L_HIGHLIGHTS];
-        var lift = 0.0;
-        if r >= 0 {
-            lift = family(3u, s, 0.0, base - region, base - region) + family(4u, s, p(P_LOCAL_KEYS + 2u), region, region);
+        // Shadows and Highlights follow the photo's global rule (`local_tone_rule`),
+        // scaled by the slider: the curves of Shadows +100, Highlights −100, Shadows
+        // −100 and Highlights +100.
+        // With both set, each curve is blended toward a uniform gain at its extreme
+        // (`local_tone_rule::Pair::at`): its fraction for the sliders' signs, ramped in
+        // over the other slider's share of it.
+        var blend = vec4(0.0);
+        var pair_shift = 0.0;
+        if s != 0.0 && h != 0.0 {
+            let same = (s > 0.0) == (h > 0.0);
+            let c = select(select(3u, 1u, h < 0.0), select(2u, 0u, h > 0.0), s > 0.0);
+            let a = min(abs(s), 1.0);
+            let b = min(abs(h), 1.0);
+            let lo = min(a, b);
+            let hi = max(a, b);
+            blend = vec4(
+                p(P_PAIR + 4u + 2u * c) * pair_ramp(b / a, same),
+                p(P_PAIR + select(2u, 0u, s > 0.0)),
+                p(P_PAIR + 5u + 2u * c) * pair_ramp(a / b, same),
+                p(P_PAIR + select(1u, 3u, h > 0.0)),
+            );
+            pair_shift = p(P_PAIR + 12u + c) * lo * pair_ramp(lo / hi, same);
         }
-        // Positive Shadows and negative Highlights follow the photo's global rule
-        // (`local_tone_rule`), scaled by the slider; the other signs their families.
-        var sg = family(0u, s, p(P_LOCAL_KEYS), base, base);
+        var sg = 0.0;
         if s > 0.0 && offset(P_RULE) >= 0 {
-            sg = local_curve(P_RULE, base, base) * min(s, 1.0);
+            let g = local_curve(P_RULE, base);
+            let pg = local_curve(P_RULE_PIX, own);
+            sg = (g + blend.x * (blend.y - g) + pg) * min(s, 1.0);
+        } else if s < 0.0 && offset(P_RULE + 6u) >= 0 {
+            let g = local_curve(P_RULE + 6u, base);
+            let pg = local_curve(P_RULE_PIX + 6u, own);
+            sg = (g + blend.x * (blend.y - g) + pg) * min(-s, 1.0);
         }
-        var hg = family(1u, h, p(P_LOCAL_KEYS + 1u), base, tail_base);
-        if h < 0.0 && offset(P_RULE + 4u) >= 0 {
-            hg = local_curve(P_RULE + 4u, base, base) * min(-h, 1.0);
+        var hg = 0.0;
+        if h < 0.0 && offset(P_RULE + 3u) >= 0 {
+            let g = local_curve(P_RULE + 3u, base);
+            let pg = local_curve(P_RULE_PIX + 3u, own);
+            hg = (g + blend.z * (blend.w - g) + pg) * min(-h, 1.0);
+        } else if h > 0.0 && offset(P_RULE + 9u) >= 0 {
+            let g = local_curve(P_RULE + 9u, base);
+            let pg = local_curve(P_RULE_PIX + 9u, own);
+            hg = (g + blend.z * (blend.w - g) + pg) * min(h, 1.0);
         }
-        return exp2(sg + hg + lift + clarity);
+        return exp2(sg + hg + pair_shift + clarity);
     }
-    var lift = 0.0;
-    if r >= 0 {
-        lift = local_curve(P_LIFT, base - region, base - region) + local_curve(P_LIFT + 4u, region, region);
-    }
-    return exp2(local_curve(P_SHADOWS, base, base) + local_curve(P_HIGHLIGHTS, base, tail_base) + lift + clarity);
+    let sg = local_curve(P_SHADOWS, base);
+    let hg = local_curve(P_HIGHLIGHTS, base);
+    let pg = local_curve(P_PIX, own);
+    return exp2(sg + hg + pg + clarity);
 }
 // scene_tone::haze: the fraction of the haze positive Dehaze `s` removes.
 fn haze_omega(s_in: f32) -> f32 {
     let s = clamp(s_in, 0.0, 1.0);
     if s <= 0.2 {
-        return 1.5 * s;
+        return 1.15 * s;
     }
-    if s <= 0.4 {
-        return 0.3 + 0.75 * (s - 0.2);
+    if s <= 0.5 {
+        return 0.23 + (0.46 - 0.23) * (s - 0.2) / 0.3;
     }
-    return 0.45 + 0.75 * (s - 0.4);
+    return 0.46 + (0.88 - 0.46) * (s - 0.5) / 0.5;
 }
-// Dehazing::apply: the photo's haze removed at Dehaze `s` > 0.
-fn dehaze_positive(pro: vec3<f32>, s: f32, pos: vec2<f32>, tone_gain: f32) -> vec3<f32> {
-    let base = offset(P_HAZE);
-    if base < 0 {
-        return pro;
+fn haze_omega_rendered(s_in: f32) -> f32 {
+    let s = clamp(s_in, 0.0, 1.0);
+    if s <= 0.25 {
+        return 0.26 * s / 0.25;
     }
+    if s <= 0.50 {
+        return 0.26 + (0.50 - 0.26) * (s - 0.25) / 0.25;
+    }
+    if s <= 0.75 {
+        return 0.50 + (0.72 - 0.50) * (s - 0.50) / 0.25;
+    }
+    return 0.72 + (0.88 - 0.72) * (s - 0.75) / 0.25;
+}
+// scene_tone::haze: optical-depth multiplier for negative Dehaze `mag = -s`.
+fn haze_neg_strength(mag_in: f32) -> f32 {
+    let s = clamp(mag_in, 0.0, 1.0);
+    if s <= 0.25 {
+        return 0.50 * s / 0.25;
+    }
+    if s <= 0.50 {
+        return 0.50 + (1.25 - 0.50) * (s - 0.25) / 0.25;
+    }
+    if s <= 0.75 {
+        return 1.25 + (2.30 - 1.25) * (s - 0.50) / 0.25;
+    }
+    return 2.30 + (4.30 - 2.30) * (s - 0.75) / 0.25;
+}
+fn haze_neg_strength_rendered(mag_in: f32) -> f32 {
+    let s = clamp(mag_in, 0.0, 1.0);
+    if s <= 0.25 {
+        return 0.55 * s / 0.25;
+    }
+    if s <= 0.50 {
+        return 0.55 + (1.45 - 0.55) * (s - 0.25) / 0.25;
+    }
+    if s <= 0.75 {
+        return 1.45 + (3.00 - 1.45) * (s - 0.50) / 0.25;
+    }
+    return 3.00 + (6.50 - 3.00) * (s - 0.75) / 0.25;
+}
+fn haze_dark_weight(y: f32) -> f32 {
+    let u = clamp((y - 0.0005) / (0.003 - 0.0005), 0.0, 1.0);
+    return u * u * (3.0 - 2.0 * u);
+}
+fn haze_grid_sample(base: i32, w: u32, ix: u32, iy: u32, jx: u32, jy: u32, tx: f32, ty: f32) -> f32 {
+    let top = table(base + i32(iy * w + ix)) * (1.0 - tx) + table(base + i32(iy * w + jx)) * tx;
+    let bottom = table(base + i32(jy * w + ix)) * (1.0 - tx) + table(base + i32(jy * w + jx)) * tx;
+    return top * (1.0 - ty) + bottom * ty;
+}
+fn haze_density(pos: vec2<f32>, y_rel: f32) -> f32 {
+    let base = offset(P_HAZE);
     let w = u32(p(P_HAZE + 1u));
     let h = u32(p(P_HAZE + 2u));
     let fx = clamp((pos.x + 0.5) * p(P_HAZE + 3u) - 0.5, 0.0, f32(w - 1u));
@@ -647,18 +1400,56 @@ fn dehaze_positive(pro: vec3<f32>, s: f32, pos: vec2<f32>, tone_gain: f32) -> ve
     let jy = min(iy + 1u, h - 1u);
     let tx = fx - f32(ix);
     let ty = fy - f32(iy);
-    let top = table(base + i32(iy * w + ix)) * (1.0 - tx) + table(base + i32(iy * w + jx)) * tx;
-    let bottom = table(base + i32(jy * w + ix)) * (1.0 - tx) + table(base + i32(jy * w + jx)) * tx;
-    let density = top * (1.0 - ty) + bottom * ty;
-    let t = max(1.0 - haze_omega(s) * density, 0.3);
+    let first = haze_grid_sample(base, w, ix, iy, jx, jy, tx, ty);
+    if p(P_HAZE_RENDERED) != 0.0 {
+        let second = haze_grid_sample(base + i32(w * h), w, ix, iy, jx, jy, tx, ty);
+        return clamp(first * clamp(y_rel, 0.0, 2.0) + second, 0.0, 1.0);
+    }
+    return first;
+}
+// Dehazing::apply: the photo's haze removed at Dehaze `s` > 0.
+fn dehaze_positive(pro: vec3<f32>, s: f32, pos: vec2<f32>, tone_gain: f32) -> vec3<f32> {
+    if offset(P_HAZE) < 0 {
+        return pro;
+    }
+    var gain = tone_gain;
+    if (V_MASKS && masked) { gain *= exp2(delta[L_EXPOSURE]); }
+    let air = max(vec3(p(P_HAZE_AIR), p(P_HAZE_AIR + 1u), p(P_HAZE_AIR + 2u)) * gain, vec3(1e-9));
+    let lw = vec3(0.2880402, 0.7118741, 0.0000857);
+    let y = max(dot(pro, lw), 0.0);
+    let y_rel = select(0.0, y / max(dot(air, lw), 1e-9), p(P_HAZE_RENDERED) != 0.0);
+    let density = haze_density(pos, y_rel);
+    let pixel_dc = max(min(min(pro.x / air.x, pro.y / air.y), pro.z / air.z), 0.0);
+    let d = min(density, pixel_dc) * haze_dark_weight(y);
+    let omega = select(haze_omega(s), haze_omega_rendered(s), p(P_HAZE_RENDERED) != 0.0);
+    let drop = min(omega * d, 1.0 - 0.28);
+    let t = 1.0 - drop;
+    let j = (pro - drop * air) / t;
+    // haze.rs: no channel below half the color scaled by the luminance's change.
+    let ratio = max(dot(j, lw), 0.0) / max(y, 1e-9);
+    return max(j, 0.5 * pro * ratio);
+}
+// Dehazing::apply_negative: atmospheric haze added at Dehaze `s` < 0.
+fn dehaze_negative(pro: vec3<f32>, s: f32, pos: vec2<f32>, tone_gain: f32) -> vec3<f32> {
+    if offset(P_HAZE) < 0 {
+        return pro;
+    }
     var gain = tone_gain;
     if (V_MASKS && masked) { gain *= exp2(delta[L_EXPOSURE]); }
     let air = vec3(p(P_HAZE_AIR), p(P_HAZE_AIR + 1u), p(P_HAZE_AIR + 2u)) * gain;
-    let j = (pro - air) / t + air;
-    // haze.rs: no channel below half the colour scaled by the luminance's change.
     let lw = vec3(0.2880402, 0.7118741, 0.0000857);
-    let ratio = max(dot(j, lw), 0.0) / max(dot(pro, lw), 1e-9);
-    return max(j, 0.5 * pro * ratio);
+    let y = max(dot(pro, lw), 0.0);
+    let ya = max(dot(air, lw), 1e-9);
+    let y_rel = y / ya;
+    let density = haze_density(pos, y_rel);
+    let d = min(density, y_rel) * haze_dark_weight(y);
+    var t: f32;
+    if p(P_HAZE_RENDERED) != 0.0 {
+        t = 1.0 / (1.0 + haze_neg_strength_rendered(-s) * d);
+    } else {
+        t = exp(-haze_neg_strength(-s) * d);
+    }
+    return t * pro + (1.0 - t) * air;
 }
 fn level(v: f32) -> f32 {
     let bp = p(P_LEVELS);
@@ -672,15 +1463,16 @@ fn level(v: f32) -> f32 {
     let low = x;
     return low / max(low + (1.0 - x), 1e-8);
 }
-// curve::refine_saturation: Refine Saturation below 100 keeps the colour's channel
-// differences from before the point curve, with the curved colour's luma.
-fn refine_saturation(input: vec3<f32>, curved: vec3<f32>) -> vec3<f32> {
-    let amount = p(P_REFINE_SATURATION);
+// curve::apply_master's Refine Saturation below 100 keeps the color's channel
+// differences from before the point curve, with Photoshop luma (`0.30 R + 0.59 G + 0.11 B`)
+// from the per-channel curved color.
+fn refine_saturation(input: vec3<f32>, curved: vec3<f32>, per_channel: vec3<f32>) -> vec3<f32> {
+    let amount = clamp(p(P_REFINE_SATURATION), 0.0, 1.0);
     if amount >= 1.0 {
         return curved;
     }
-    let luma = vec3(0.299, 0.587, 0.114);
-    let goal = dot(curved, luma);
+    let luma = vec3(0.30, 0.59, 0.11);
+    let goal = dot(per_channel, luma);
     let offset = input - vec3(dot(input, luma));
     let high = max(max(max(offset.x, offset.y), offset.z), 0.0);
     let low = min(min(min(offset.x, offset.y), offset.z), 0.0);
@@ -694,6 +1486,60 @@ fn refine_saturation(input: vec3<f32>, curved: vec3<f32>) -> vec3<f32> {
     let kept = goal + offset * max(scale, 0.0);
     return kept + (curved - kept) * amount;
 }
+// hdr_curve::apply_master's Refine Saturation without its bound at white.
+fn refine_saturation_hdr(input: vec3<f32>, curved: vec3<f32>, per_channel: vec3<f32>) -> vec3<f32> {
+    let amount = clamp(p(P_REFINE_SATURATION), 0.0, 1.0);
+    if amount >= 1.0 {
+        return curved;
+    }
+    let luma = vec3(0.30, 0.59, 0.11);
+    let goal = dot(per_channel, luma);
+    let offset = input - vec3(dot(input, luma));
+    let low = min(min(min(offset.x, offset.y), offset.z), 0.0);
+    var scale = 1.0;
+    if low < -1e-6 {
+        scale = min(scale, goal / -low);
+    }
+    let kept = goal + offset * max(scale, 0.0);
+    return kept + (curved - kept) * amount;
+}
+// curve::apply_master's C1-smooth hue-preserving curve operator in SDR, used for both
+// global Contrast (`P_BASIC`, 1024 samples) and the master tone curve (`P_MASTER`, 4096).
+fn smooth_curve_sdr(q: vec3<f32>, table_base: i32, size: u32) -> vec3<f32> {
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(q.x, q.y), q.z);
+    let diff = hi - lo;
+    if diff <= 1e-8 {
+        return vec3(clamp(lut(table_base, size, lo), 0.0, 1.0));
+    }
+    let mid = clamp(q.x + q.y + q.z - lo - hi, lo, hi);
+    let h = (mid - lo) / diff;
+    let u = 0.5 * h * (1.0 - h);
+    let fa = lut(table_base, size, lo + u * (hi - mid));
+    let fb = lut(table_base, size, hi - u * (mid - lo));
+    let span = (fb - fa) / (1.0 - u);
+    let a = clamp(fa - span * u * (1.0 - h), 0.0, 1.0);
+    let b = clamp(fb + span * u * h, 0.0, 1.0);
+    return a + (b - a) * ((q - lo) / diff);
+}
+// curve::apply_master's C1-smooth hue-preserving curve operator for local mask Contrast.
+fn smooth_local_contrast_sdr(q: vec3<f32>) -> vec3<f32> {
+    let lo = min(min(q.x, q.y), q.z);
+    let hi = max(max(q.x, q.y), q.z);
+    let diff = hi - lo;
+    if diff <= 1e-8 {
+        return vec3(clamp(local_tone_curve(lo), 0.0, 1.0));
+    }
+    let mid = clamp(q.x + q.y + q.z - lo - hi, lo, hi);
+    let h = (mid - lo) / diff;
+    let u = 0.5 * h * (1.0 - h);
+    let fa = local_tone_curve(lo + u * (hi - mid));
+    let fb = local_tone_curve(hi - u * (mid - lo));
+    let span = (fb - fa) / (1.0 - u);
+    let a = clamp(fa - span * u * (1.0 - h), 0.0, 1.0);
+    let b = clamp(fb + span * u * h, 0.0, 1.0);
+    return a + (b - a) * ((q - lo) / diff);
+}
 fn reference_curves(rgb: vec3<f32>) -> vec3<f32> {
     let pro = RGB_TO_PRO * rgb;
     var q = vec3(
@@ -703,16 +1549,10 @@ fn reference_curves(rgb: vec3<f32>) -> vec3<f32> {
     );
     let basic = offset(P_BASIC);
     if basic >= 0 {
-        q = clamp(q, vec3(0.0), vec3(1.0));
-        let lo = min(min(q.x, q.y), q.z);
-        let hi = max(max(max(q.x, q.y), q.z), 0.0);
-        q = rgb_tone_values(q, lut(basic, 1024u, lo), lut(basic, 1024u, hi), lo, hi);
+        q = smooth_curve_sdr(clamp(q, vec3(0.0), vec3(1.0)), basic, 1024u);
     }
     if (V_MASKS && masked) && delta[L_CONTRAST] != 0.0 {
-        q = clamp(q, vec3(0.0), vec3(1.0));
-        let lo = min(min(q.x, q.y), q.z);
-        let hi = max(max(max(q.x, q.y), q.z), 0.0);
-        q = rgb_tone_values(q, local_tone_curve(lo), local_tone_curve(hi), lo, hi);
+        q = smooth_local_contrast_sdr(clamp(q, vec3(0.0), vec3(1.0)));
     }
     q = vec3(level(q.x), level(q.y), level(q.z));
     let parametric = offset(P_PARAMETRIC_LUT);
@@ -721,16 +1561,19 @@ fn reference_curves(rgb: vec3<f32>) -> vec3<f32> {
         let hi = max(max(max(q.x, q.y), q.z), 0.0);
         q = rgb_tone_values(q, lut(parametric, 1024u, lo), lut(parametric, 1024u, hi), lo, hi);
     }
-    let lo = min(min(q.x, q.y), q.z);
-    let hi = max(max(max(q.x, q.y), q.z), 0.0);
-    let master = offset(P_MASTER);
-    let a = lut(master, 4096u, lo);
-    let b = lut(master, 4096u, hi);
-    var m = vec3(a);
-    if hi - lo > 1e-8 {
-        m = a + (b - a) * (q - lo) / (hi - lo);
+    var m = q;
+    if offset(P_MASTER) >= 0 {
+        m = smooth_curve_sdr(q, offset(P_MASTER), 4096u);
+        if p(P_REFINE_SATURATION) < 1.0 {
+            let master = offset(P_MASTER);
+            let per = vec3(
+                clamp(lut(master, 4096u, q.x), 0.0, 1.0),
+                clamp(lut(master, 4096u, q.y), 0.0, 1.0),
+                clamp(lut(master, 4096u, q.z), 0.0, 1.0),
+            );
+            m = refine_saturation(q, m, per);
+        }
     }
-    m = refine_saturation(q, m);
     let channels = vec3(
         srgb_decode(lut(offset(P_CHANNELS), 4096u, m.x)),
         srgb_decode(lut(offset(P_CHANNELS + 1u), 4096u, m.y)),
@@ -953,11 +1796,30 @@ fn rgb_lookup_1d(base: i32, n: u32, q: vec3<f32>) -> vec3<f32> {
     return out;
 }
 fn rgb_table(rgb: vec3<f32>) -> vec3<f32> {
+    return matrix(P_RGB_BACK) * rgb_table_in_space(matrix(P_RGB_INTO) * rgb);
+}
+// RgbTable::apply_hdr: each channel overrange-encoded for the table, what encodes
+// above 1 added back to its output in that encoding.
+fn rgb_table_hdr(rgb: vec3<f32>) -> vec3<f32> {
+    let linear = matrix(P_RGB_INTO) * rgb;
+    var e: vec3<f32>;
+    for (var k = 0; k < 3; k++) {
+        e[k] = sign(linear[k]) * overrange_encode(abs(linear[k]));
+    }
+    let over = max(e - vec3(1.0), vec3(0.0));
+    let out = rgb_table_in_space(e - over) + over;
+    var back: vec3<f32>;
+    for (var k = 0; k < 3; k++) {
+        back[k] = sign(out[k]) * overrange_decode(abs(out[k]));
+    }
+    return matrix(P_RGB_BACK) * back;
+}
+// The table on linear values in its own primaries (`RgbTable::apply_in_space`).
+fn rgb_table_in_space(linear: vec3<f32>) -> vec3<f32> {
     let base = offset(P_RGB);
     let n = u32(p(P_RGB + 2u));
     let gamma = u32(p(P_RGB + 3u));
     let amount = p(P_RGB + 5u);
-    let linear = matrix(P_RGB_INTO) * rgb;
     var full: vec3<f32>;
     for (var k = 0; k < 3; k++) {
         full[k] = sign(linear[k]) * rgb_encode(abs(linear[k]), gamma);
@@ -978,7 +1840,42 @@ fn rgb_table(rgb: vec3<f32>) -> vec3<f32> {
     for (var k = 0; k < 3; k++) {
         out[k] = sign(out[k]) * rgb_decode(abs(out[k]), gamma);
     }
-    return matrix(P_RGB_BACK) * out;
+    return out;
+}
+// color_grade_curves::ChannelCurves::channel: channel `c` of linear ProPhoto RGB
+// through its gain curve.
+fn grade_channel(c: i32, v: f32) -> f32 {
+    let bins = u32(p(P_GRADE + 1u));
+    let base = offset(P_GRADE);
+    let f = powf(clamp(v, 0.0, 1.0), 1.0 / 2.2) * f32(bins - 1u);
+    let i = min(u32(f), bins - 2u);
+    let t = f - f32(i);
+    let g = table(base + i32(i) * 3 + c) * (1.0 - t) + table(base + i32(i + 1u) * 3 + c) * t;
+    return v * g;
+}
+// ChannelCurves::apply_hdr: each channel graded in `to_hdr_domain`, whose 1 is
+// HDR_GRADE_TOP; above it the gain at it. Linear ProPhoto, not negative, in and out.
+const HDR_GRADE_TOP: f32 = 16.0;
+const HDR_GRADE_BOOST: f32 = 0.1;
+fn grade_hdr_channel(c: i32, v: f32) -> f32 {
+    let k = (HDR_GRADE_TOP - 1.0) / HDR_GRADE_TOP;
+    let x = min(v, HDR_GRADE_TOP);
+    let u = clamp(grade_channel(c, x / (1.0 + x * k)), 0.0, 1.0);
+    var graded = u / (1.0 - u * k);
+    // color_grade_curves::hdr_boost: above white the change's log grows by up to
+    // HDR_GRADE_BOOST, by stops above white up to three.
+    if x > 1.0 && graded > 0.0 {
+        let w = 1.0 + HDR_GRADE_BOOST * min(log2(x) / 3.0, 1.0);
+        graded = x * pow(graded / x, w);
+    }
+    if v <= HDR_GRADE_TOP {
+        return graded;
+    }
+    return v * graded / HDR_GRADE_TOP;
+}
+fn grade_hdr(pro: vec3<f32>) -> vec3<f32> {
+    let q = max(pro, vec3(0.0));
+    return vec3(grade_hdr_channel(0, q.x), grade_hdr_channel(1, q.y), grade_hdr_channel(2, q.z));
 }
 // color_grade_curves::ChannelCurves: a gain curve per channel of linear ProPhoto RGB.
 fn grade(rgb: vec3<f32>) -> vec3<f32> {
@@ -1066,8 +1963,40 @@ fn adjust(lab_in: vec3<f32>) -> vec3<f32> {
     }
     return lab;
 }
+// pixel::toning: a look's RGB table, then color grading, on linear display RGB.
+fn toning(rgb_in: vec3<f32>) -> vec3<f32> {
+    var rgb = rgb_in;
+    if V_COLOR && offset(P_RGB) >= 0 && p(P_RGB + 5u) != 0.0 {
+        rgb = rgb_table(rgb);
+    }
+    if V_COLOR && offset(P_GRADE) >= 0 {
+        rgb = grade(rgb);
+    }
+    return rgb;
+}
+// negative::Inversion::apply: a scanned negative's positive, 0 at the black point.
+fn negative(sample: vec3<f32>) -> vec3<f32> {
+    let log_base = vec3(p(P_NEGATIVE + 2u), p(P_NEGATIVE + 3u), p(P_NEGATIVE + 4u));
+    let black = vec3(p(P_NEGATIVE + 5u), p(P_NEGATIVE + 6u), p(P_NEGATIVE + 7u));
+    let stretch = vec3(p(P_NEGATIVE + 8u), p(P_NEGATIVE + 9u), p(P_NEGATIVE + 10u));
+    let white = vec3(p(P_NEGATIVE + 11u), p(P_NEGATIVE + 12u), p(P_NEGATIVE + 13u));
+    let scale = vec3(p(P_NEGATIVE + 14u), p(P_NEGATIVE + 15u), p(P_NEGATIVE + 16u));
+    // Not `max`, which may keep a NaN: one is the densest film, as on the CPU.
+    let v = select(vec3(1e-6), sample, sample > vec3(1e-6));
+    var d = log_base - log2(v);
+    if p(P_NEGATIVE + 1u) != 0.0 {
+        d = vec3((d.x + d.y + d.z) / 3.0);
+    }
+    // Relative to the white, so the bound applies to the output as rendered.
+    let x = clamp((d - black) * stretch, vec3(-30.0), white + vec3(16.0));
+    return max(exp2(x - white) - exp2(-white), vec3(0.0)) * scale;
+}
 // S1: scene_color.
-fn scene_color(sample: vec3<f32>, apply_local: bool) -> vec3<f32> {
+fn scene_color(sample_in: vec3<f32>, apply_local: bool) -> vec3<f32> {
+    var sample = sample_in;
+    if p(P_NEGATIVE) != 0.0 {
+        sample = negative(sample);
+    }
     var wb = vec3(1.0);
     if (V_MASKS && masked && apply_local) {
         let temp = vec3(p(P_LOCAL_WB), p(P_LOCAL_WB + 1u), p(P_LOCAL_WB + 2u));
@@ -1082,7 +2011,12 @@ fn scene_color(sample: vec3<f32>, apply_local: bool) -> vec3<f32> {
     var pro = matrix(P_CAMERA) * c;
     let hue = offset(P_HUE);
     if hue >= 0 {
-        pro = table_apply(table_at(P_HUE), pro, offset(P_HUE2), p(P_HUE_WEIGHT));
+        // An HDR profile's tables look up overrange-encoded values (`camera_color`).
+        if p(P_HDR_PROFILE) != 0.0 {
+            pro = table_apply_overrange(table_at(P_HUE), pro, offset(P_HUE2), p(P_HUE_WEIGHT));
+        } else {
+            pro = table_apply(table_at(P_HUE), pro, offset(P_HUE2), p(P_HUE_WEIGHT));
+        }
     }
     return calibrate(PRO_TO_RGB * pro * p(P_PROFILE_SCALE));
 }
@@ -1103,7 +2037,7 @@ fn scene_stage(pro_in: vec3<f32>, pos: vec2<f32>, clarity_lum: f32) -> vec3<f32>
     var pro = pro_in;
     var tone_gain = 1.0;
     if V_LOCAL && p(P_LOCAL) != 0.0 {
-        tone_gain = local_gain(pos, dot(pro, vec3(0.2880402, 0.7118741, 0.0000857)), clarity_lum);
+        tone_gain = local_gain(pos, clarity_lum);
         pro *= tone_gain;
     }
     var dehaze = p(P_DEHAZE);
@@ -1116,12 +2050,7 @@ fn scene_stage(pro_in: vec3<f32>, pos: vec2<f32>, clarity_lum: f32) -> vec3<f32>
     if dehaze > 0.0 {
         pro = dehaze_positive(pro, dehaze, pos, tone_gain);
     } else if dehaze < 0.0 {
-        let key = p(P_DEHAZE + 1u);
-        for (var c = 0u; c < 3u; c++) {
-            if pro[c] > 0.0 {
-                pro[c] *= exp2(family(2u, dehaze, key, log2(max(pro[c], LOCAL_FLOOR)), log2(max(pro[c], LOCAL_FLOOR))));
-            }
-        }
+        pro = dehaze_negative(pro, dehaze, pos, tone_gain);
     }
     let toned = scene_global(pro);
     if (V_MASKS && masked) && (delta[L_WHITES] != 0.0 || delta[L_BLACKS] != 0.0) {
@@ -1144,8 +2073,9 @@ fn process_pixel(i: u32, pos: vec2<f32>) -> vec3<f32> {
     }
     let scene_in = exposure_stage(color, true);
     var clarity_scene = scene_in;
-    // Clarity reads fine detail on the same pre-mask basis as its measured blur.
-    if (V_LOCAL && V_MASKS && masked) && offset(P_LOCAL_A + 2u) >= 0 {
+    // Local tone (Shadows/Highlights base and Clarity) reads fine detail on the same
+    // pre-mask basis as its measured map.
+    if V_LOCAL && V_MASKS && masked {
         if delta[L_TEMPERATURE] != 0.0 || delta[L_TINT] != 0.0 || delta[L_EXPOSURE] != 0.0
             || delta[L_COLOR] != 0.0 || delta[L_COLOR + 1u] != 0.0 || delta[L_COLOR + 2u] != 0.0 {
             var original = color;
@@ -1157,6 +2087,10 @@ fn process_pixel(i: u32, pos: vec2<f32>) -> vec3<f32> {
     }
     let clarity_lum = dot(clarity_scene, vec3(0.2880402, 0.7118741, 0.0000857));
     let scene = scene_stage(scene_in, pos, clarity_lum);
+    // An HDR master is written as it is after the profile, unclipped.
+    if V_HDR {
+        return hdr_finish(scene);
+    }
     // S4: profile_stage.
     var rgb = profile_finish(scene);
     // color_stage
@@ -1175,11 +2109,11 @@ fn process_pixel(i: u32, pos: vec2<f32>) -> vec3<f32> {
     if V_COLOR && offset(P_POINT) >= 0 {
         rgb = point_colors(rgb);
     }
-    if V_COLOR && offset(P_RGB) >= 0 && p(P_RGB + 5u) != 0.0 {
-        rgb = rgb_table(rgb);
-    }
-    if V_COLOR && offset(P_GRADE) >= 0 {
-        rgb = grade(rgb);
+    // Black & white: the gray first, then a look's table and grading tone it, as
+    // `black_white_stage` (#1187).
+    let black_white = V_COLOR && offset(P_GRAY_GRID) >= 0;
+    if !black_white {
+        rgb = toning(rgb);
     }
     var lab = srgb_to_lab(rgb);
     if (V_MASKS && masked) && (delta[L_HUE] != 0.0 || delta[L_SATURATION] != 0.0) {
@@ -1196,10 +2130,29 @@ fn process_pixel(i: u32, pos: vec2<f32>) -> vec3<f32> {
         lab.x = clamp(lab.x, 0.0, 1.0);
     }
     rgb = lab_to_srgb(lab);
-    // Each channel clipped on its own, as Camera Raw does.
+    if black_white && (offset(P_GRADE) >= 0 || (offset(P_RGB) >= 0 && p(P_RGB + 5u) != 0.0)) {
+        lab = srgb_to_lab(toning(rgb));
+        lab.x = clamp(lab.x, 0.0, 1.0);
+        rgb = lab_to_srgb(lab);
+    }
+    // Each channel clipped on its own, as Camera Raw does (`OutputSpace::from_srgb_linear`).
     var out: vec3<f32>;
-    for (var k = 0; k < 3; k++) {
-        out[k] = clamp(srgb_encode(clamp(rgb[k], 0.0, 1.0)), 0.0, 1.0);
+    if V_OUTPUT_SPACE == 0u {
+        for (var k = 0; k < 3; k++) {
+            out[k] = clamp(srgb_encode(clamp(rgb[k], 0.0, 1.0)), 0.0, 1.0);
+        }
+    } else if V_OUTPUT_SPACE == 1u {
+        let linear = SRGB_TO_ADOBE * rgb;
+        for (var k = 0; k < 3; k++) {
+            out[k] = clamp(powf(clamp(linear[k], 0.0, 1.0), 1.0 / ADOBE_GAMMA), 0.0, 1.0);
+        }
+    } else {
+        let linear = SRGB_TO_PROPHOTO * rgb;
+        for (var k = 0; k < 3; k++) {
+            let v = clamp(linear[k], 0.0, 1.0);
+            let encoded = select(powf(v, 1.0 / 1.8), 16.0 * v, v < ROMM_LINEAR);
+            out[k] = clamp(encoded, 0.0, 1.0);
+        }
     }
     if V_COLOR && point_selection >= 0.0 {
         out = visualize(out);

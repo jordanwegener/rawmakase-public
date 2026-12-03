@@ -7,6 +7,7 @@
 //! shape, and per-channel coefficients p that hue and saturation set; regions
 //! multiply. Luminance is one curve for all channels, applied before the tint.
 use super::parametric::bracket;
+use crate::model::color_grading::Region;
 use crate::model::recipe::Recipe;
 
 /// Samples of each curve over E = x^(1/2.2), 0–1.
@@ -40,20 +41,16 @@ fn value(i: usize) -> f32 {
     f32::from_le_bytes([DATA[at], DATA[at + 1], DATA[at + 2], DATA[at + 3]])
 }
 
-/// Shadows, Midtones, Highlights and Global, as `Recipe` orders them.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Region {
-    Shadows,
-    Midtones,
-    Highlights,
-    Global,
+/// The region's block in the measured tables: the script writes Shadows, Midtones
+/// and Highlights in that order, then Global in the tables that have it.
+fn table(region: Region) -> usize {
+    match region {
+        Region::Shadows => 0,
+        Region::Midtones => 1,
+        Region::Highlights => 2,
+        Region::Global => 3,
+    }
 }
-const REGIONS: [Region; 4] = [
-    Region::Shadows,
-    Region::Midtones,
-    Region::Highlights,
-    Region::Global,
-];
 
 /// Where Blending and Balance put a region's tint: its profiles at every sample.
 type Profiles = [[f32; TERMS]; SAMPLES];
@@ -69,7 +66,7 @@ fn profiles(region: Region, blending: f32, balance: f32) -> Profiles {
     let (i, u) = bracket(&BLENDS, blending);
     let (j, v) = bracket(&BALANCES, balance);
     let at = |b: usize, a: usize, k: usize, t: usize| {
-        let cell = ((region as usize * BLENDS.len() + b) * BALANCES.len() + a) * SAMPLES + k;
+        let cell = ((table(region) * BLENDS.len() + b) * BALANCES.len() + a) * SAMPLES + k;
         value(GRID + cell * SHAPED_TERMS + t)
     };
     for (k, p) in out.iter_mut().enumerate() {
@@ -92,7 +89,7 @@ fn coefficients(region: Region, hue: f32, saturation: f32) -> [[f32; TERMS]; 3] 
     let at = |h: usize, s: usize, c: usize, t: usize| match s {
         0 => 0.,
         s => {
-            let i = (((region as usize * HUES + h) * (SATURATIONS.len() - 1) + s - 1) * 3 + c)
+            let i = (((table(region) * HUES + h) * (SATURATIONS.len() - 1) + s - 1) * 3 + c)
                 * TERMS
                 + t;
             value(COEF + i)
@@ -118,7 +115,7 @@ fn luminance_log(region: Region, amount: f32) -> [f32; SAMPLES] {
                 } else {
                     i - 1
                 };
-                let at = LUM + (region as usize * (LUMINANCES.len() - 1) + row) * SAMPLES;
+                let at = LUM + (table(region) * (LUMINANCES.len() - 1) + row) * SAMPLES;
                 std::array::from_fn(|k| value(at + k).log2())
             }
         }
@@ -209,7 +206,7 @@ fn gains(settings: [[f32; 3]; 4], blending: f32, balance: f32) -> Option<Gains> 
     }
     let mut lum = [1f32; SAMPLES];
     let mut tint = [[1f32; 3]; SAMPLES];
-    for (region, [hue, saturation, amount]) in REGIONS.into_iter().zip(settings) {
+    for (region, [hue, saturation, amount]) in Region::ALL.into_iter().zip(settings) {
         if amount != 0. {
             let l = luminance(region, amount, blending, balance);
             lum.iter_mut().zip(l).for_each(|(a, b)| *a *= b);
@@ -254,12 +251,7 @@ impl ChannelCurves {
     /// `None` when no region has a tint or a Luminance change, and the profile's look
     /// has no split toning.
     pub(crate) fn new(r: &Recipe) -> Option<Self> {
-        let settings = [
-            r.grading[0],
-            r.grading[1],
-            r.grading[2],
-            r.effects.global_grade,
-        ];
+        let settings = Region::ALL.map(|region| *region.grade(r));
         let user = gains(settings, r.effects.blending, r.effects.balance);
         // A look's split toning is a grading pass of its own, after the user's, at
         // Blending 100 as legacy split toning: on the chart, merging it with the user's
@@ -283,14 +275,65 @@ impl ChannelCurves {
     }
     /// `p` is linear ProPhoto RGB.
     pub(crate) fn apply(&self, p: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|c| self.channel(c, p[c]))
+    }
+    /// Channel `c` of linear ProPhoto RGB through its curve.
+    fn channel(&self, c: usize, v: f32) -> f32 {
+        let at = v.clamp(0., 1.).powf(1. / 2.2) * (SAMPLES - 1) as f32;
+        let i = (at as usize).min(SAMPLES - 2);
+        let t = at - i as f32;
+        v * (self.gain[i][c] * (1. - t) + self.gain[i + 1][c] * t)
+    }
+    /// `p` is an HDR master's linear ProPhoto RGB (1 = graphics white, not negative).
+    ///
+    /// Camera Raw 18.7 grades an HDR master with the SDR curves, each channel taken
+    /// into [`to_hdr_domain`] first and back after, whatever the HDR limit
+    /// (docs/hdr.md#color-grading). There the regions spread over the HDR range: the
+    /// shadows grade as in SDR, Highlights peak near three times white, and every
+    /// region fades by 16 times white, where its gain then stays.
+    pub(crate) fn apply_hdr(&self, p: [f32; 3]) -> [f32; 3] {
+        let graded = |c: usize, v: f32| {
+            let u = self.channel(c, to_hdr_domain(v)).clamp(0., 1.);
+            hdr_boost(v, from_hdr_domain(u))
+        };
         std::array::from_fn(|c| {
-            let v = p[c];
-            let at = v.clamp(0., 1.).powf(1. / 2.2) * (SAMPLES - 1) as f32;
-            let i = (at as usize).min(SAMPLES - 2);
-            let t = at - i as f32;
-            v * (self.gain[i][c] * (1. - t) + self.gain[i + 1][c] * t)
+            let v = p[c].max(0.);
+            if v <= HDR_TOP {
+                graded(c, v)
+            } else {
+                v * graded(c, HDR_TOP) / HDR_TOP
+            }
         })
     }
+}
+
+/// How much more of its change a graded channel `v` (above white) takes in an HDR
+/// master than the domain alone gives `graded`: the change's log grows by up to
+/// [`HDR_BOOST`], in proportion to `v`'s stops above white up to three. Camera Raw 18.7's
+/// tint above white is that much stronger than the domain's (ours was 0.95 of its log
+/// at white, about 0.9 from twice to four times white, down to 0.73 at eight times, on
+/// the gray ramp's 24 settings; docs/records/hdr-stage1-results.md#color-grading).
+pub(crate) fn hdr_boost(v: f32, graded: f32) -> f32 {
+    if v <= 1. || graded <= 0. {
+        return graded;
+    }
+    let w = 1. + HDR_BOOST * (v.log2() / 3.).min(1.);
+    v * (graded / v).powf(w)
+}
+/// The largest strengthening [`hdr_boost`] gives, three stops above white and over.
+pub(crate) const HDR_BOOST: f32 = 0.1;
+/// The HDR master's value that grades as SDR's graphics white.
+pub(crate) const HDR_TOP: f32 = 16.;
+/// An HDR master's channel in the domain its grading works in: itself in the deep
+/// shadows, compressed above, and 1 at [`HDR_TOP`]. Fitted on Camera Raw 18.7's HDR
+/// renders of a gray ramp from 2^-8 to 16 times white under 24 grading settings: the
+/// SDR curves in this domain render them to a mean 0.012 stop.
+pub(crate) fn to_hdr_domain(v: f32) -> f32 {
+    v / (1. + v * (HDR_TOP - 1.) / HDR_TOP)
+}
+/// The inverse of [`to_hdr_domain`], for `u` from 0 to 1.
+pub(crate) fn from_hdr_domain(u: f32) -> f32 {
+    u / (1. - u * (HDR_TOP - 1.) / HDR_TOP)
 }
 
 #[cfg(test)]
@@ -298,6 +341,20 @@ mod tests {
     use super::*;
     fn graded(r: &Recipe, p: [f32; 3]) -> [f32; 3] {
         ChannelCurves::new(r).unwrap().apply(p)
+    }
+    /// Above white the grade's change is strengthened by stops above white, up to
+    /// [`HDR_BOOST`] from three stops on; at white and below it is the domain's alone.
+    #[test]
+    fn the_hdr_grade_is_stronger_above_white() {
+        assert_eq!(hdr_boost(0.5, 0.4), 0.4);
+        assert_eq!(hdr_boost(1., 1.2), 1.2);
+        let ratio = |v: f32, gain: f32| hdr_boost(v, v * gain) / v;
+        let half = ratio(2f32.powf(1.5), 0.8).ln() / 0.8f32.ln();
+        assert!((half - (1. + HDR_BOOST / 2.)).abs() < 1e-4, "{half}");
+        for v in [8., 16., 64.] {
+            let w = ratio(v, 1.25).ln() / 1.25f32.ln();
+            assert!((w - (1. + HDR_BOOST)).abs() < 1e-4, "{v}: {w}");
+        }
     }
     #[test]
     fn table_has_the_expected_size() {
@@ -308,7 +365,7 @@ mod tests {
         // Camera Raw's grading is a curve per channel: a channel's output doesn't depend
         // on the others.
         let mut r = Recipe::default();
-        r.grading[0] = [30. / 360., 0.5, 0.];
+        *Region::Shadows.grade_mut(&mut r) = [30. / 360., 0.5, 0.];
         let a = graded(&r, [0.02, 0.3, 0.6]);
         let b = graded(&r, [0.02, 0.05, 0.9]);
         assert_eq!(a[0], b[0]);
@@ -317,7 +374,7 @@ mod tests {
     #[test]
     fn balance_moves_shadows_up_the_range() {
         let mut r = Recipe::default();
-        r.grading[0] = [210. / 360., 0.5, 0.];
+        *Region::Shadows.grade_mut(&mut r) = [210. / 360., 0.5, 0.];
         let blue = |r: &Recipe| graded(r, [0.1; 3])[2] / 0.1;
         let at_default = blue(&r);
         r.effects.balance = -1.;
@@ -328,7 +385,7 @@ mod tests {
     #[test]
     fn blending_widens_the_regions() {
         let mut r = Recipe::default();
-        r.grading[2] = [40. / 360., 0.5, 0.];
+        *Region::Highlights.grade_mut(&mut r) = [40. / 360., 0.5, 0.];
         let red = |r: &Recipe| graded(r, [0.05; 3])[0] / 0.05;
         r.effects.blending = 0.;
         let narrow = red(&r);
@@ -338,13 +395,13 @@ mod tests {
     #[test]
     fn luminance_darkens_and_lifts_shadows() {
         let mut r = Recipe::default();
-        r.grading[0] = [0., 0., -0.5];
+        *Region::Shadows.grade_mut(&mut r) = [0., 0., -0.5];
         let dark = graded(&r, [0.01; 3]);
         assert!(
             dark.iter().all(|v| (v / 0.01 - 0.5).abs() < 0.1),
             "{dark:?}"
         );
-        r.grading[0][2] = 0.5;
+        Region::Shadows.grade_mut(&mut r)[2] = 0.5;
         assert!(graded(&r, [0.01; 3])[1] > 0.02);
         // Unchanged near white.
         assert!((graded(&r, [0.95; 3])[1] - 0.95).abs() < 0.01);
@@ -352,7 +409,7 @@ mod tests {
     #[test]
     fn luminance_follows_blending_and_balance() {
         let mut r = Recipe::default();
-        r.grading[0] = [0., 0., -0.5];
+        *Region::Shadows.grade_mut(&mut r) = [0., 0., -0.5];
         let at = |r: &Recipe| graded(r, [0.04; 3])[1] / 0.04;
         let default = at(&r);
         r.effects.balance = 1.;

@@ -13,7 +13,7 @@ add a camera or a variant.
 
 - `crates/rawmakase-tiff` reads TIFF directories (bounded, no RAW knowledge);
   the model's DNG reader and `rawmakase-raw` use it.
-- `crates/rawmakase-raw` depends only on `rawmakase-tiff` and pure-Rust
+- `crates/rawmakase-raw` depends only on `rawmakase-tiff`, `rawmakase-cancel` and pure-Rust
   crates (Deflate, JPEG XL through jxl-oxide, rayon, the TOML tables' parser). It has no unsafe code (`#![forbid(unsafe_code)]`), no build script,
   and never panics on malformed input; every allocation is checked against
   header limits (`io::samples`). Metadata records are read in place or up to
@@ -36,7 +36,11 @@ Three operations on the file's bytes, read into memory once:
 - `preview(&RawInfo, bytes)`: the embedded preview thumbnails use, the
   largest JPEG or JPEG XL (Lightroom's DNGs of HDR and panorama merges embed
   a 1024-pixel JPEG XL beside a 256-pixel JPEG); `rawmakase-decode`'s
-  `raw::thumbnail` decodes either;
+  `raw::thumbnail` decodes either. `preview_reaching(&RawInfo, bytes, edge)`
+  is the one the Library's thumbnails use: the JPEG with the fewest pixels
+  that is at least `edge` pixels on its long side and has the largest one's
+  shape (not letterboxed or turned), else the largest, so a full-size JPEG
+  is decoded for a 640-pixel thumbnail only when nothing smaller will do;
 - `decode(&RawInfo, bytes, &cancel) -> Sensor`: the sensor data, with the
   levels read after unpacking. Decoders check `cancel` inside their loops.
 
@@ -73,6 +77,83 @@ property list, which the SD9 and SD10 write instead. It is none when a section
 holding them can't be read, so what a file still being copied hides is read
 again later, and only the properties asked for are decoded.
 
+`is_rendered(file)` says whether a file is a JPEG or a PNG, which `open`
+says is not RAW, whatever the file is named. A JPEG followed by a
+Raspberry Pi's raw block is still a RAW. Only the first 8 bytes of any
+other file are read; a JPEG or a PNG is read whole, because the raw block
+follows the JPEG's end. `rawmakase-decode`'s `photo::source` uses it so
+that a JPEG saved under a RAW's name (some photo tools write an edited
+JPEG back over the RAW's name) opens as the JPEG it is.
+
+`may_be_raw_tiff(file)` and `is_raspberry_pi_raw(file)` go the other way,
+for a RAW saved under a rendered file's name (`saved_as_rendered.rs`).
+`may_be_raw_tiff` reads a TIFF's header, its first directory and, for a
+Canon, its maker note, for a mark of a container some cameras save as a
+TIFF: Phase One's directory block, a DNG's version, Kodak's private
+directory, Leaf's packets, an older DCS's curve under Kodak's make, or
+Canon's raw data offset. A mark only says that `open` should be asked; a
+rendered TIFF rarely has one, and `open` settles it. In debug builds `open`
+checks that every file it opens as one of those containers has the mark;
+the containers are listed by their plan (`saved_as_tiff`), so a new variant
+of one is checked by its own tests, and a new container saved as a TIFF has
+to be added to the list with its mark.
+`is_raspberry_pi_raw` reads a JPEG whole for Broadcom's block after its
+end. `rawmakase-decode`'s `photo::open_by_content`, the embedding library's
+opening, uses both.
+
+`preview_from_file(file, edge)` reads a RAW's preview for a thumbnail `edge`
+pixels on its long side without the rest of the file, for Library thumbnails
+on every volume. Unlike the reads above, it gives the existing readers a
+buffer the file's size, filled only where read: the file's start and end, the
+parts its container keeps its header in beyond those, each preview
+candidate's start up to its JPEG frame header, at which the file is opened
+again (NEF's reader sizes its previews from their frames, and a RAF's takes
+the EXIF from its embedded JPEG), then the preview chosen.
+
+The container's parts are asked for until it names nothing new
+(`variant::header_parts`), as one part read shows where the next is:
+
+- a RAF's records and raw data directory, which follow its embedded JPEG
+  (`raf::header_parts`);
+- a TIFF's directories with the links after them and their values of up to
+  64 KiB, wherever the file keeps them (`tiff::parts`): an older CR2, PEF or
+  SRW and a Nikon 1 write directories megabytes in, after an image;
+- for a CR2 every value, its maker note's too, and the start of its sensor
+  data, whose lossless JPEG headers say the image's size
+  (`cr2::header_parts`);
+- the first sample of a CR3's timed metadata, which holds its white balance
+  and levels (`cr3::header_parts`);
+- the first bytes of a NEF's sensor data, which say whether it is High
+  Efficiency (`nef::header_parts`);
+- the first bytes of the JPEG some Olympus compacts store after their sensor
+  data, listed by no directory (`orf::header_parts`).
+
+A reader can't tell zeros not read from the file's own, so reading in pieces
+is used only for the variants whose previews and header facts read this way
+matched the whole-file ones (`partial::checked`), and a preview smaller than
+`edge` is none. In either case, and whenever a part needed isn't found, the
+caller reads the whole file. A Phase One IIQ is read whole: its block's
+directory is about 1 MB before the file's end.
+The ignored test `real_files_give_the_same_preview_read_in_pieces` compares
+the two reads on a folder of RAWs, the preview and every header fact; it is
+how a variant is added.
+`header_from_file(file)` reads the header the same way, stopping before
+the preview, for the photo info of RAWs on every volume (`rawmakase-decode`'s
+`photo::header_metadata`), by the same list of variants; its comparison with
+whole-file reads is `photo_info_from_the_header_is_the_whole_file_s`, as photo
+info can come from parts a preview doesn't need.
+`largest_preview_from_file(file)` reads the largest preview, as `preview`
+chooses it, the same way. Develop's placeholder on network volumes reads its
+previews through `placeholder_previews_from_file(file)`, from one read of the
+header: first the smaller one it shows before the largest
+(`smaller_preview_reaching`: `preview_reaching`'s choice when it isn't the
+largest, as a Canon's 1620 × 1080 preview beside its full-size JPEG), then the
+largest, so a camera without a smaller preview waits no longer for it.
+Thumbnails and photo info were read this way on network volumes only until
+2026-11-18, when a 100,000-photo catalog on a local disk was measured reading
+3.2 TB in fifteen minutes for its photo info, and a folder of 60 RAWs taking
+2 GB as its thumbnails were made (`platform::preview_reads`).
+
 Modules, each with a small `pub(crate)` surface:
 
 | Module | Owns |
@@ -80,6 +161,7 @@ Modules, each with a small `pub(crate)` surface:
 | `io` | Bounded byte reads, in memory or in pieces of the file, and the allocation limits |
 | `exif_tiffs` | Where a CR3, MRW or X3F keeps its camera's EXIF, read from the file's pieces (`exif_tiffs`) |
 | `captured` | Capture dates read from a file's pieces, by container (`capture_dates`) |
+| `partial` | A thumbnail's embedded preview read in pieces, for the variants checked against whole-file reads (`preview_from_file`) |
 | `codec/` | Decoders from bytes to samples, knowing no container or camera: bit pumps, JPEG Huffman codes, the parallel decoding of one stream of prefix codes (`speculative`), lossless JPEG, DNG's JPEG XL tiles, Nikon's Huffman-coded data and small RAWs, Nikon High Efficiency (JPEG XS), Panasonic's blocks and strips, Sony's codings, Fujifilm's compressed stripes, Canon's CRX, Olympus's coding, packed samples, Pentax's Huffman-coded differences, Samsung's codings, Canon's CRW blocks, Phase One's IIQ rows, Hasselblad's pairs |
 | `container/` | Probing and structure per container family: where the sensor data, previews and maker notes are (`tiff`, `dng`, `nef`, `rw2`, `arw`, `raf`, `cr3`, `orf`, `pef`, `srw`, `erf`, `cr2`, `headerless`, `ciff`, `iiq`, `fff`, `mos`, `sti`, `brcm`, `mrw`, `dcs`, `kdc`; `x3f` for its EXIF, capture dates and property list alone) |
 | `vendor/` | Per-maker rules: what a maker's own tags and maker notes mean (white balance, presets, lens, crops, levels) and their decryption (`nikon`, `panasonic`, `sony`, `fujifilm`, `canon_cr3`, `olympus`, `pentax`, `samsung`, `epson`, `canon`, `phase_one`, `hasselblad`, `leaf`) |
@@ -97,8 +179,9 @@ A file of a recognised container in a variant this crate does not decode is
 | --- | --- | --- |
 | `DngUncompressed` | DNG, uncompressed 8 to 16-bit samples | DNG 1.7, TIFF 6 |
 | `DngLosslessJpeg` | DNG, lossless JPEG tiles or strips; DCT JPEG ones some writers store under the same code | DNG 1.7, ITU T.81 |
-| `DngDeflate` | DNG, Deflate tiles, integer (horizontal differences) or floating point (byte planes) | DNG 1.7, Adobe TIFF Technical Note 3 |
+| `DngDeflate` | DNG, Deflate tiles, integer (horizontal differences) or floating point (byte planes; predictors 3, 34894 and 34895 on mosaics and linear raw) | DNG 1.7, Adobe TIFF Technical Note 3 |
 | `DngUncompressedFloat` | DNG, uncompressed 16, 24 or 32-bit floating point | DNG 1.7, IEEE 754 |
+| `DngLossyJpeg` | DNG, lossy JPEG tiles (compression 34892): 8-bit DCT JPEG of linear raw, three components, YCbCr converted to RGB and subsampled chroma upsampled as libjpeg does. Adobe DNG Converter writes tiles at full resolution in one sequential scan (its lossy DNGs before JPEG XL, and still for DNG 1.4 compatibility), with a MapPolynomial per plane in OpcodeList2 to linear; Lightroom Classic's DNGs of JPEGs write one tile, 4:4:4, 4:2:2 or 4:2:0, sequential or (Lightroom Classic 13) progressive, with a LinearizationTable | DNG 1.4, ITU T.81, libjpeg's color space rules and libjpeg-turbo's upsampling; checked against libjpeg-turbo and the same photos' JPEG XL DNGs |
 | `DngJpegXl` | DNG, JPEG XL tiles (compression 52546), integer or floating point, lossless or lossy: Lightroom's HDR and panorama merges | DNG 1.7, ISO/IEC 18181, jxl-oxide, checked against libjxl's djxl |
 | `DngVc5` | DNG of VC5-coded tiles (compression 9, GoPro's GPR): opened for its header facts, its sensor data `Unsupported` | DNG 1.7 |
 | `Rw2Delta` | Panasonic RW2/RWL raw formats 3 and 4: delta-coded 16-byte blocks | TIFF 6, ExifTool's PanasonicRaw tag names, our own measurements |
@@ -110,7 +193,7 @@ A file of a recognised container in a variant this crate does not decode is
 | `ArwCurve` | Sony ARW2: 16-sample blocks of 11-bit codes on the SonyToneCurve | Dietz (IS&T EI 2016), ExifTool's Sony tags, our measurements |
 | `ArwUncompressed` | Sony ARW and SR2, uncompressed 16-bit words | TIFF 6, ExifTool's Sony tags |
 | `ArwPacked` | Sony ARW, packed 12-bit samples (DSLR-A850, A900) | Our measurements |
-| `ArwLosslessJpeg` | Sony ARW, lossless JPEG tiles of 2 × 2 colour cells | ITU T.81, our measurements |
+| `ArwLosslessJpeg` | Sony ARW, lossless JPEG tiles of 2 × 2 color cells | ITU T.81, our measurements |
 | `ArwYcbcr` | Sony ARW small RAWs: lossless JPEG luma and chroma tiles | ITU T.81, T.871, TIFF 6, our measurements |
 | `ArwV6` | Sony ARW "compressed RAW 2": LLVC tiles of wavelet planes, a curve to linear values | SMPTE RDD 34, Adobe DNG Converter, our measurements |
 | `ArwV1` | Sony's first ARW: Huffman-coded columns (DSLR-A100 to A390) | ITU T.81 (difference coding), ExifTool's Minolta tags, our measurements |
@@ -167,9 +250,18 @@ Notes from our own measurements: some action cameras' DNGs write 16 bits after
 a lossless JPEG difference of length 16, which T.81 codes with none; those bits
 hold the difference. A stream that fails to decode as T.81 says is decoded
 again reading them, and that reading is kept only when it consumes the stream
-exactly. Floating-point DNGs hold their levels on the integer scale; RAWmakase
-keeps a mosaic's sample's integer part. HDRMerge's floating-point mosaics (predictor
-34894) difference bytes two apart, the same colour's in a Bayer row. Blackmagic's
+exactly. Floating-point DNGs (SampleFormat 3: HDR merges) stay floating point
+through decoding (`SensorData::F32`): every sample becomes a linear reference value,
+(sample − black) / (white − black) clipped to 0–1 as the levels below describe,
+in floating point, whatever the levels' form, so a merge keeps its precision
+however many stops below white its shadows lie (16-bit levels ended about 16
+stops down). WhiteLevel defaults to 1.0 for them; a LinearizationTable, which maps
+16-bit stored values, does not apply to them, and OpcodeList1 and 2 work on the
+floats themselves. Adobe's floating-point predictor differences a pixel's bytes
+from the same bytes 1, 2 or 4 pixels before (predictors 3, 34894 FloatingPointX2
+and 34895 FloatingPointX4), whatever the samples a pixel: HDRMerge's mosaics
+(34894) difference bytes two apart, the same color's in a Bayer row, and linear
+raw's three samples six apart. Blackmagic's
 DCT-coded tiles decode with an exact inverse DCT; they differ from LibRaw's
 (libjpeg-turbo's) by one 12-bit level in under 0.03% of samples.
 
@@ -194,7 +286,7 @@ sample; a black the same at every position under one white stays the
 sensor's red, green and blue blacks, other levels (Samsung's 2 × 2 patterns,
 whites that differ) are applied to the samples as above, per sample, each
 over its own white less its largest black. Opcodes work on the planes their
-area names. A linear raw DNG's colour is its own: its RGB is whatever its
+area names. A linear raw DNG's color is its own: its RGB is whatever its
 writer made of the sensor's (a phone's processing; Lightroom stores rendered
 images as DNGs under the camera's name), so it takes the file's ColorMatrix,
 never the camera's row. AnalogBalance, gains the writer applied to the
@@ -205,9 +297,9 @@ development reads them, and a white set by temperature is the profile's
 camera neutral times it (XYZ to the samples is AnalogBalance ×
 ColorMatrix). Linear raw of one sample (monochrome sensors and film
 scanners: Leica's Monochroms, Pentax's K-3 Mark III Monochrome, Plustek's
-scans) is a monochrome image: it decodes as a mosaic of one colour would,
+scans) is a monochrome image: it decodes as a mosaic of one color would,
 levels and opcodes as such, and develops as grey, its sample every
-channel's, without white balance. Its colour is neutral whatever the file
+channel's, without white balance. Its color is neutral whatever the file
 or the camera table says (such files have no ColorMatrix, or one of a
 single row): camera RGB is linear sRGB, so the camera matrix maps grey to
 grey, there are no white balance multipliers, and `Metadata::monochrome`
@@ -215,9 +307,16 @@ tells the edit that Temp and Tint do not apply (`Recipe::update_wb` keeps
 the gains at 1, masks' Temp and Tint do nothing, rendering ignores gains a
 preset or another photo's edit brought, and Develop disables White
 Balance), as Lightroom does. Like small RAWs they develop at full size in
-both modes. Linear raw of floating-point samples (Lightroom's HDR merges,
-under a WhiteLevel of 32768) is scaled to 16 bits under its white, its
-levels with it, and rounded, so samples below one keep their precision.
+both modes, unless larger than 100 megapixels (`raw::HALF_BEYOND_PIXELS`,
+1.2 GB of developed floats: merged panoramas, and an HDR merge of a
+100-megapixel camera): those the reduced mode develops at half size, laid
+out as every draft is (`demosaic::half_block` and `demosaic::halve`), each
+pixel the mean of its 2 × 2 block of developed pixels. The developed
+full-size image is never made, and the draft kept is a quarter of it; the
+decoder's samples (and a monochrome DNG's grey) are still held, at their
+full size, while the draft develops from them. Linear raw of floating-point
+samples (Lightroom's HDR merges, under a WhiteLevel of 32768) keeps its
+floats, as linear values under its white (see above).
 
 JPEG XL tiles (compression 52546, Lightroom's HDR and panorama merges) are
 decoded by jxl-oxide (`codec::jxl`), with two departures from its defaults
@@ -226,24 +325,43 @@ decodes with 32-bit buffers, since Lightroom's tiles say 16-bit ones
 suffice and then hold larger coefficients (an HDR merge's sun), and a lossy
 tile, coded in XYB, is taken from jxl-oxide as linear sRGB and converted to
 the codestream's declared RGB (BT.2100 in Lightroom's) by matrix here,
-since jxl-oxide's own conversion gamut-maps values above one into 0–1.
-Integer samples are the codestream's 0–1 times 2^bits − 1. A tile larger
-than the DNG's tile, or a lossy one declared other than linear RGB with a D65
-white, is refused; a lossless one is taken as stored.
+since jxl-oxide's own conversion gamut-maps values above one into 0–1, and
+clips or gamut-maps colors outside sRGB. A tile declared on sRGB's curve
+(a panorama's, whose samples are integers) is then put back on that curve,
+so its samples are those it was made from. Integer samples are the
+codestream's 0–1 times 2^bits − 1. A tile larger than the DNG's tile, or a
+lossy one declared other than RGB with a D65 white, linear or on sRGB's
+curve, is refused; a lossless one is taken as stored.
 
-Linear raw in separate planes or of floating-point samples under Adobe's
-predictor (measured on HDRMerge's mosaics only), DNGs of interleaved rows or
-columns (RowInterleaveFactor or ColumnInterleaveFactor over 1) and Adobe's lossy linear DNGs
-(compression 34892, baseline JPEG of three components) are `Unsupported`;
+A DNG's transparency mask (DNG 1.4: the directory of NewSubFileType bit 2 and
+PhotometricInterpretation 4, which Lightroom writes for a panorama whose stitch
+leaves empty corners, as lossless JPEG XL tiles) is read beside the image when
+the file opens (`rawmakase_raw::transparency`), for a mask of one 8- or 16-bit
+sample a pixel at the image's size, stored in a way the image's decoders read;
+another is passed over and the image opens as before. Over the visible area it
+is the metadata's `coverage`, read again on open and not saved, so a decode
+cache hit has it too. Rendering shows white where the nearest mask pixel is
+less than half covered, as Lightroom does and as for an area a transform leaves
+uncovered (see [Transform](transform.md)): the empty corners hold whatever the
+writer filled them with, smeared edge pixels in Lightroom's.
+
+Linear raw in separate planes, DNGs of interleaved rows or
+columns (RowInterleaveFactor or ColumnInterleaveFactor over 1) and lossy JPEG
+tiles subsampled other than 4:2:2 or 4:2:0 are `Unsupported`;
 Apple's and Samsung's
 ProfileGainTableMap, a local tone map Camera Raw applies after the profile,
 is not applied.
 
-DNG colour: a camera Adobe knows has Adobe's matrix (`data/raw-matrices.toml`;
+Lossy JPEG tiles are decoded with an exact inverse DCT, where libjpeg's is in
+fixed point: on Adobe DNG Converter's and Lightroom Classic's files about 2 to
+3% of samples differ from libjpeg-turbo's by one 8-bit step, and a few by up to
+three after the YCbCr conversion.
+
+DNG color: a camera Adobe knows has Adobe's matrix (`data/raw-matrices.toml`;
 Adobe DNG Converter rewrites such DNGs with its own matrices, so its D65
 ColorMatrix for a DNG the camera wrote is the row). Otherwise the file's
 ColorMatrix at D65, as the DNG Specification interpolates two calibrations:
-the D65 one, else by inverse colour temperature between the two (Yuneec's A
+the D65 one, else by inverse color temperature between the two (Yuneec's A
 and D75), else the nearer (D50 of A and D50). LibRaw interpolates the same way
 (its Yuneec CGO3+ matrix is ours to 1e-7).
 
@@ -256,11 +374,12 @@ rounded inward to even rows and columns.
 DNG lens IDs come from the maker note DNGPrivateData keeps: Pentax's and
 Samsung's Pentax bodies' own ("PENTAX \0", `vendor::pentax`: LensType's
 series × 256 + number, as Adobe's aux:LensID "4 28" is 1052), or Nikon's in
-Adobe's "MakN" record (`vendor::nikon`, read as a NEF's note).
+Adobe's "MakN" record (`vendor::nikon`, read as a NEF's note), with its Lens
+tag (0x0084: focal range and maximum apertures, `RawInfo::lens_info`).
 
 A DNG whose white balance is AsShotWhiteXY (no AsShotNeutral) has the
 white's camera neutral: AnalogBalance × CameraCalibration × ColorMatrix,
-interpolated at the white's correlated colour temperature (Robertson's
+interpolated at the white's correlated color temperature (Robertson's
 method), times its XYZ; for a camera with an Adobe matrix row, through that
 D65 matrix.
 
@@ -273,12 +392,12 @@ DNG opcodes (`container/dng/opcodes.rs`, the specification's "Opcode List
 Processing"): OpcodeList1's apply to the stored image before the
 LinearizationTable, OpcodeList2's to the active area's linear values (so a
 file with any becomes linear values as above): FixBadPixelsConstant and
-FixBadPixelsList (each bad pixel the mean of its colour's nearest good
+FixBadPixelsList (each bad pixel the mean of its color's nearest good
 neighbours), MapTable, MapPolynomial, GainMap (phones' lens shading, gains up
 to 6 in our files), DeltaPerRow/Column, ScalePerRow/Column and, in
 OpcodeList1, FixVignetteRadial. OpcodeList2's FixVignetteRadial is left to
 development, which reads it as the file's lens correction with OpcodeList3's
-warps (`rawmakase-model`'s DNG reader). Warps, TrimBounds, later versions'
+warps, gain maps and vignetting (`rawmakase-model`'s DNG reader). Warps, TrimBounds, later versions'
 and unknown opcodes, and gain maps of gains 1 are skipped; a list that does
 not parse is not applied. A GainMap's point for a pixel is its row and column
 over the modified image's height and width. LibRaw applied none of them.
@@ -305,6 +424,12 @@ whose files RAWmakase has always read with other areas have
 
 Sony (from our own measurements unless said otherwise):
 
+- The default crop is SonyCropTopLeft and SonyCropSize. Along a side the crop
+  does not cut (its length is DefaultCropSize's), DefaultCropOrigin places it:
+  the a7R III's and a7R IV's own tag starts at column 0, 8 and 32 columns left of
+  their JPEGs and Camera Raw's frame. A crop running past the table's visible
+  area (crop modes of the a7 III and a7 IV) grows the area to as much past the
+  crop as before it.
 - An ARW2 code `c` is the point `2c` on Sony's 12-bit tone curve, whose slope
   starts at 1 and doubles at each SonyToneCurve threshold (in quarters).
 - The SR2SubIFD (white balance as shot and its presets, levels) is encrypted.
@@ -397,7 +522,7 @@ and on synthetic NEFs that probe one code word, key or tag at a time):
   levels).
 - Uncompressed data is told apart by its size, whatever the compression tag
   says. Little-endian bodies pack least significant bit first, except a
-  NEFCompression of 9 (Packed 12 bits); Coolpix NRWs (colour data "NRW ")
+  NEFCompression of 9 (Packed 12 bits); Coolpix NRWs (color data "NRW ")
   pack into little-endian 32-bit words and store unpacked samples in the top
   bits of big-endian words, which are shifted to 12 bits unless the camera's
   white level is the words' own; the Coolpix E-series (ColorBalanceA) store
@@ -415,8 +540,8 @@ and on synthetic NEFs that probe one code word, key or tag at a time):
   16163840), a departure from LibRaw accepted at the switch.
 
 Fujifilm (`container::raf`, `vendor::fujifilm`): the camera name is the RAF
-header's, without its "FinePix" series name. The colour filter is X-Trans's
-from the XTransLayout record (last colour first), a Super CCD's fixed
+header's, without its "FinePix" series name. The color filter is X-Trans's
+from the XTransLayout record (last color first), a Super CCD's fixed
 diagonal pattern (FujiLayout below 4, or 0x80 to 0x83), else RGGB moved by the
 raw image directory's phase (0xF009). The default crop is the header's
 recommended crop (records 0x110 and 0x111) starting on the filter's period (a
@@ -462,7 +587,7 @@ LibRaw's (0.761 and 0.857, rounded down to whole levels).
 Olympus and OM Digital (`vendor::olympus`): white balance (red and blue
 over the mean of the two greens' levels, as Adobe DNG Converter reads it),
 presets, black, bit depth, crop, aspect ratio and (for a camera with no
-matrix row, see *Colour matrices*) the colour matrix come from the maker note's
+matrix row, see *Color matrices*) the color matrix come from the maker note's
 ImageProcessing directory (RawInfo on older compacts; the main directory's red and blue
 balance first where it has them). The default crop and the aspect-ratio crop
 (centred in it, at the ratio the note names) start on even rows and columns.
@@ -557,7 +682,7 @@ SensorInfo (0x1031) gives the sensor and the default crop, DecoderTable
 (0x2005) holds, for the 12-bit bodies, two low bits per sample first, then a
 514-byte header and the byte-stuffed coded data: blocks of 64 differences, a
 DC code accumulated from block to block and AC codes of a zero run and a size,
-each sample the previous one of its colour plus its difference (the first two
+each sample the previous one of its color plus its difference (the first two
 of a row from 512). The tables, the layout and the low bits were measured by
 decoding synthetic files with the oracle. The visible area is a
 `compat-observed` row; black is measured as for CR2; white is the bit depth's
@@ -596,7 +721,7 @@ black ones stay pending where Adobe writes calibrated data with a black of
 0). Not applied: the per-row and per-column black offsets the block may
 carry (BlackLevelData, up to a few hundred levels on some backs), which
 `Sensor` cannot express, nor Phase One's sensor calibration (flat fields,
-defects), which Adobe applies. The older backs' colour filter is a
+defects), which Adobe applies. The older backs' color filter is a
 `compat-observed` row (Adobe's CFAPattern agrees). The scrambled RAW 1 and
 RAW 2 formats are `Unsupported`.
 
@@ -626,7 +751,7 @@ whose SubIFD holds 16-bit words or Hasselblad's coding (compression 7):
 lossless JPEG headers for the Huffman table and predictor (8, or 11, which
 adds half the change two rows up), then per pair of columns two difference
 lengths and the two differences read from little-endian 32-bit words, each
-sample its colour's neighbour two columns left plus its difference (0x8000
+sample its color's neighbour two columns left plus its difference (0x8000
 for the first). The coding was written from prior general knowledge of the
 format (no decoder source consulted) and verified by an exact match with
 LibRaw's output on every compressed file of the dataset but one, an H4D-60
@@ -636,7 +761,7 @@ file's BlackLevel and white 96% of its WhiteLevel, as Adobe DNG Converter
 takes them (fitted to RAWmakase's samples on every body measured). The
 camera is the model without what follows a "/", looked up with the sensor's
 megapixels appended for the older bodies' names (`[[name]]` rows); its
-colour is named from the maker note's sensor code (0x0011) and coating
+color is named from the maker note's sensor code (0x0011) and coating
 (0x0016), as RAWmakase has always named it ("50-15-Coated5-3FR"). Visible
 areas are `compat-observed` rows. Multi-shot files are `Unsupported`.
 
@@ -724,7 +849,7 @@ levels' green squared over each. SensorLeftBorder to SensorImageHeight
 EXIF gives none. Kodak's DCR files (the DCS760C and the DCS Pro bodies) are
 the same TIFFs, their strip in Kodak's coding (`codec::kodak`, compression
 65000: each row in blocks of up to 256 samples, a 4-bit length per sample
-then its difference in that many bits, summed per colour; a block of a
+then its difference in that many bits, summed per color; a block of a
 length over 12 stored as plain 12-bit samples) and their ImageExpansionTable
 up to 4096 entries (1024 of 10-bit codes on the 14N, 14nx and SLR/c). White
 is the camera table's (`adobe-dng`: 3500 for the DCS760C, 3700 for the 14N,
@@ -786,7 +911,11 @@ those levels, black is each channel's mean, rounded down, in the masked
 columns from the third to 26 short of the visible (or active, if earlier) area
 over the visible rows. Cameras whose visible area RAWmakase has always read
 otherwise have `compat-observed` rows (`visible`). Files with HEVC previews
-(HDR shots) have no JPEG preview.
+(HDR shots) have no JPEG preview. Beside the full-size JPEG, the mid-sized
+JPEG Canon keeps in a top-level `uuid` box after `moov` (its `PRVW` box,
+1620 × 1080 in the files measured; Laurent Clévy's CR3 description) is a
+candidate too, so a thumbnail needn't decode the full size; without the
+full-size JPEG it is not, so it is never taken for the largest.
 C-RAW tiles next to a tile on their right are coded one column wider at
 each level: the line is extended to an odd length, and below the coarsest
 level its low-pass band is coded at an odd length too, its last sample unused
@@ -802,7 +931,10 @@ on even rows and columns, in sensor coordinates) come from the maker note
 decoder source consulted, and verified by an exact match with LibRaw's output
 on every PEF of our dataset);
 Pentax DNGs' lens ID and ISO from the same note in DNGPrivateData. Samsung's
-GX PEFs read the note too, but not its crop. White is the camera table's
+GX PEFs read the note too, but not its crop. The K-3 Mark III's, K-70's and
+KF's note crop is not where their JPEGs are: their frames are `measured` rows,
+aligned with those JPEGs (Camera Raw frames the K-3 Mark III and KF the same
+way). White is the camera table's
 where Adobe DNG Converter's WhiteLevel is not the file's (a fixed 16315 on
 most 14-bit bodies, where WhiteLevel 0x007E reads a few codes higher), else
 WhiteLevel, else the data's full range: the 645D, 645Z, K-5 II, K-5 II s,
@@ -824,7 +956,7 @@ little-endian 3-byte words, earlier bodies plainly. Visible areas, the
 EX2F's white level (2047 of its 11-bit samples: Adobe's 4095 of 12 bits) and,
 for bodies whose CFAPattern is not the
 filter (the NX300 and NX3000 generations, the NX mini; Adobe DNG Converter
-agrees), the colour filter are `compat-observed` rows.
+agrees), the color filter are `compat-observed` rows.
 
 Epson (`vendor::epson`): black, the camera's image size (centred: the
 default crop), the embedded JPEG (whose first byte, 0xEE, is mended to
@@ -842,7 +974,7 @@ bit depth where a body writes two), as are the 14-bit Olympus bodies' black
 SP-510UZ and SP-550UZ, whose red and blue levels are over a green Adobe
 reads about 4% higher. An `adobe-dng` row may give
 decode facts only (black and white levels, the as-shot white balance scale),
-never geometry (visible area, default crop, orientation, colour filter), which
+never geometry (visible area, default crop, orientation, color filter), which
 stays the file's or `compat-observed`; the facts test enforces this.
 
 ## Frames
@@ -867,7 +999,7 @@ frames are Adobe's exactly (1,791 without the rule); where they differ, by a
 few pixels a side (Nikon's median 2, Sony's 8), more on Samsung's NX bodies
 (9). Lightroom edits of the other files land that much off.
 
-## Colour matrices
+## Color matrices
 
 A camera's XYZ (D65) to camera matrix is Adobe's, from `data/raw-matrices.toml`
 (written by `scripts/cameras/raw-matrices.py`, whose docstring has the
@@ -893,9 +1025,9 @@ which become the daylight multipliers.
 
 The Leaf Aptus 75, which the converter does not read, has no matrix: its
 MOS ColorMatrix is to Leaf's own working space, before an input profile,
-not a colour space RAWmakase can name. A camera without a matrix has
+not a color space RAWmakase can name. A camera without a matrix has
 neutral daylight multipliers and the identity camera-to-sRGB matrix, as
-LibRaw gives it: the camera's colours pass through unconverted.
+LibRaw gives it: the camera's colors pass through unconverted.
 
 Known: a DNG without a D65 matrix is read with its ColorMatrix1, which for
 GoPro's GPRs (illuminants Standard A and D50) and Leica's Q and SL DNGs is
@@ -906,9 +1038,9 @@ Where the matrix came from is kept as a fact of the file, never saved
 (`adobe-dng` or `compat-observed`), the DNG's own ColorMatrix (or one of a
 tungsten calibration alone), the Olympus maker note, a monochrome DNG's
 neutral, or none. `photo::open` adds whether a DNG's embedded profile is
-absent, unreadable, colour matrices alone, for another camera or usable
+absent, unreadable, color matrices alone, for another camera or usable
 (`Metadata::embedded_profile_status`), before it drops the parse error.
-Camera Look (fitted) decides from them which photos have no colour data.
+Camera Look (fitted) decides from them which photos have no color data.
 
 ## Checking decodes
 
@@ -920,7 +1052,7 @@ purpose. Since LibRaw was removed, the baselines are RAWmakase's own decoders'
 report every difference from them, and a difference is a regression or a
 change made on purpose, recorded as a new baseline in a commit that says why.
 `dataset-half.py` checks the half-size drafts against the full decode reduced
-to their size (colour, detail) and their time over the full develop's, each
+to their size (color, detail) and their time over the full develop's, each
 held to the file's reference, the one piece of LibRaw data kept: LibRaw's
 half-size decode of the same file, recorded once with the last build that
 linked it (`tests/corpus/dataset/pixls-half.json` and the dataset's local
@@ -945,7 +1077,7 @@ levels observed from LibRaw, `compat-observed` rows). By kind:
 | Full-size develop (`full.*`) | 4,848 | Follow the decode changes below |
 | White and black levels (`sensor.white`, `black`, `black_pattern`) | 2,218 | Adobe's levels |
 | Unpacked samples (`sensor.data_sha256`) | 273 | Adobe's conversion (sRAW, linearisation, lossy and other codecs) |
-| Colour (`cam_xyz`, `matrix`, `daylight_wb`, `wb`, presets) | 881 | Adobe's DNG matrices and the file's white balance |
+| Color (`cam_xyz`, `matrix`, `daylight_wb`, `wb`, presets) | 881 | Adobe's DNG matrices and the file's white balance |
 | Capture facts and names (ISO, lens, model, aperture) | 67 | The file's EXIF or Adobe's names |
 | DNG crops (`header.facts.frame`, `aspect`) | 6 | The DNG's DefaultCrop and DefaultUserCrop |
 

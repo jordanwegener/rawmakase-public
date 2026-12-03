@@ -76,6 +76,7 @@ fn an_exported_folder_keeps_everything_of_its_photos_and_nothing_of_others() -> 
     c.save_edit(
         s.a1,
         &a1_path,
+        &crate::storage::Identity::read(&a1_path)?,
         &edited(1.25),
         &ExportOptions::default(),
         HistoryUpdate::Keep,
@@ -83,6 +84,8 @@ fn an_exported_folder_keeps_everything_of_its_photos_and_nothing_of_others() -> 
     let copy = c.create_virtual_copy(s.a1)?;
     c.add_keywords(&[s.a1], &[vec!["Places".into(), "Paris".into()]])?;
     c.add_keywords(&[s.b1], &[vec!["Secret".into()]])?;
+    c.set_note(&[s.a1], "Hero shot")?;
+    c.set_note(&[s.b1], "Hidden note")?;
     let quick = c.quick_collection()?;
     c.change_collection(quick, &[s.a1, s.b1], &[])?;
     let destination = s.dir.join("out/Shoot A.rawmakase");
@@ -128,11 +131,33 @@ fn an_exported_folder_keeps_everything_of_its_photos_and_nothing_of_others() -> 
         count(&out, "SELECT count(*) FROM photos WHERE filename='b1.ARW'")?,
         0
     );
+    // A note is the catalog's, and goes with its photo.
+    assert_eq!(out.note(s.a1)?, "Hero shot");
     let bytes = std::fs::read(&destination)?;
     assert!(!bytes.windows(6).any(|w| w == b"Secret"));
+    assert!(!bytes.windows(11).any(|w| w == b"Hidden note"));
     // This catalog is as it was, and nothing else was left beside the export.
     assert_eq!(c.photos()?.len(), 4);
     assert_eq!(std::fs::read_dir(s.dir.join("out"))?.count(), 1);
+    Ok(())
+}
+
+/// Export as Catalog over a file that is there refuses as the destination
+/// existing, which a caller can tell from a failure, and leaves it as it was.
+#[test]
+fn an_export_over_an_existing_file_is_refused_as_existing() -> Result<()> {
+    let s = shoots()?;
+    let destination = s.dir.join("Taken.rawmakase");
+    std::fs::write(&destination, b"someone else's")?;
+    let refused = s
+        .catalog
+        .export_catalog(&ExportScope::Folders(vec![s.a]), &destination)
+        .unwrap_err();
+    assert!(
+        refused.is::<rawmakase_model::error::Exists>(),
+        "{refused:#}"
+    );
+    assert_eq!(std::fs::read(&destination)?, b"someone else's");
     Ok(())
 }
 
@@ -293,12 +318,12 @@ fn a_failed_export_writes_nothing() -> Result<()> {
 }
 
 #[test]
-fn an_exported_lightroom_catalog_leaves_the_archived_lrcat_behind() -> Result<()> {
+fn an_exported_lightroom_catalog_leaves_its_source_behind() -> Result<()> {
     let d = tempfile::tempdir()?;
     let source = d.path().join("trip.lrcat");
     super::tests::fixture(&source)?;
     let imported = d.path().join("trip.rawmakase");
-    super::lightroom::import_lightroom(&source, &imported)?;
+    super::lightroom::import_lightroom(&crate::catalog::Opener::for_tests(), &source, &imported)?;
     let catalog = Catalog::open(&imported)?;
     assert_eq!(count(&catalog, "SELECT count(*) FROM sources")?, 1);
     let destination = d.path().join("one.rawmakase");

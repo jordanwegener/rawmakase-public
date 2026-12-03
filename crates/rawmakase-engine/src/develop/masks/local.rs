@@ -9,7 +9,7 @@
 //! - Highlights, Shadows and Dehaze add to the global sliders in the scene tone stage,
 //!   Contrast runs the global curve after the profile, at the pixel's slider values.
 //! - Texture and Clarity scale the local-contrast detail of the camera image.
-//! - Hue and Saturation rotate and scale Oklab chroma after the colour mixer.
+//! - Hue and Saturation rotate and scale Oklab chroma after the color mixer.
 //! - Sharpness and Noise change the finishing sharpening and noise reduction.
 use crate::model::masks::LocalAdjust;
 use crate::{camera_data::Metadata, model::recipe::Recipe};
@@ -136,7 +136,8 @@ impl LocalMath {
     }
 }
 /// Local Contrast: the measured global curve at the pixel's slider value, applied to
-/// ProPhoto-encoded values as DNG RGBTone does.
+/// ProPhoto-encoded values with PV2012's C1-smooth hue-preserving secant, matching
+/// global Contrast.
 pub(crate) fn tone(
     d: &LocalDelta,
     p: [f32; 3],
@@ -144,16 +145,95 @@ pub(crate) fn tone(
 ) -> [f32; 3] {
     let curve =
         |x| crate::develop::basic_tone::contrast_at(d[slot::CONTRAST], photo.contrast_pivot, x);
-    let p = p.map(|v| v.clamp(0., 1.));
+    crate::color::curve::apply_master(p.map(|v| v.clamp(0., 1.)), curve, 1.)
+}
+/// Local Contrast in an HDR master, on linear ProPhoto RGB (1 = graphics white, not
+/// negative): [`tone`]'s curve on sRGB-encoded values up to white, and the identity
+/// above it, applied as DNG RGBTone does. Camera Raw 18.7's HDR render of a mask's
+/// Contrast is its SDR render's below white and changes nothing above it
+/// (docs/records/hdr-stage1-results.md#masks).
+pub(crate) fn tone_hdr(
+    d: &LocalDelta,
+    p: [f32; 3],
+    photo: &crate::develop::basic_tone::PhotoTone,
+) -> [f32; 3] {
+    use crate::color::{srgb_decode, srgb_encode};
+    let curve = |x: f32| {
+        if x < 1. {
+            crate::develop::basic_tone::contrast_at(d[slot::CONTRAST], photo.contrast_pivot, x)
+        } else {
+            x
+        }
+    };
+    let p = p.map(|v| srgb_encode(v.max(0.)));
     let lo = p.into_iter().fold(f32::INFINITY, f32::min);
     let hi = p.into_iter().fold(0f32, f32::max);
     let (a, b) = (curve(lo), curve(hi));
-    if hi - lo > 1e-8 {
+    let p = if hi - lo > 1e-8 {
         p.map(|v| a + (b - a) * (v - lo) / (hi - lo))
     } else {
-        [a; 3]
-    }
+        [b; 3]
+    };
+    p.map(|v| srgb_decode(v.max(0.)))
 }
+/// How much of a mask's Color tints a pixel of an HDR master whose exposed scene color
+/// is `rgb` (linear, 1 = graphics white): all of it up to a quarter of white, fading out
+/// by white on its brightest channel. Camera Raw 18.7's HDR render of a mask's Color
+/// tints less from about half of white and not at all above white, where its SDR
+/// render's tint fades only as it clips (docs/records/hdr-stage1-results.md#masks).
+pub(crate) fn color_hdr_strength(rgb: [f32; 3]) -> f32 {
+    let v = rgb.into_iter().fold(0f32, f32::max);
+    let t = ((v - COLOR_FADE[0]) / (COLOR_FADE[1] - COLOR_FADE[0])).clamp(0., 1.);
+    1. - t * t * (3. - 2. * t)
+}
+/// Where a mask's Color starts and ends fading out in an HDR master.
+const COLOR_FADE: [f32; 2] = [0.25, 1.];
+/// A mask's positive Saturation in the HDR master, on linear ProPhoto RGB `p`: Camera
+/// Raw 18.7's keeps each color's value (its largest channel) and hue and raises its
+/// HSV saturation as a power of itself, s^(1 − 0.74 k^1.4) at Saturation k, at every
+/// brightness (fitted on the synthetic patches at +50 and +100; on six photos at +50 it
+/// renders within the acceptance rule where SDR's Oklab operator doesn't:
+/// docs/records/hdr-stage1-results.md#masks). Other values are left to
+/// [`hue_saturation`].
+pub(crate) fn saturate_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
+    let k = d[slot::SATURATION];
+    if k <= 0. {
+        return p;
+    }
+    let max = p.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    let min = p.into_iter().fold(f32::INFINITY, f32::min);
+    if max <= 0. || min >= max {
+        return p;
+    }
+    let s = 1. - min.max(0.) / max;
+    if s <= 1e-6 {
+        return p;
+    }
+    let to = s.powf(1. - SATURATE_SCALE * k.min(1.).powf(SATURATE_POWER));
+    let scale = to / s;
+    p.map(|v| max - (max - v) * scale)
+}
+/// A mask's negative Saturation in the HDR master, on linear ProPhoto RGB `p`, not
+/// negative: Camera Raw 18.7's blends each channel toward the color's HSL lightness,
+/// the mean of its largest and smallest channels, by 1 + Saturation, at every
+/// brightness (on the synthetic patches at −50 within 0.001 stop median of Camera
+/// Raw's, and on six photos at −25, −50 and −100 within the acceptance rule where
+/// SDR's Oklab operator isn't: docs/records/hdr-stage1-results.md#masks). Other values
+/// are left to [`saturate_hdr`] and [`hue_saturation`].
+pub(crate) fn desaturate_hdr(d: &LocalDelta, p: [f32; 3]) -> [f32; 3] {
+    let k = d[slot::SATURATION];
+    if k >= 0. {
+        return p;
+    }
+    let max = p.into_iter().fold(0f32, f32::max);
+    let min = p.into_iter().fold(f32::INFINITY, f32::min);
+    let lightness = (max + min) / 2.;
+    let keep = (1. + k).max(0.);
+    p.map(|v| lightness + (v - lightness) * keep)
+}
+/// [`saturate_hdr`]'s exponent's scale and power in the Saturation slider (0 to 1).
+const SATURATE_SCALE: f32 = 0.74;
+const SATURATE_POWER: f32 = 1.4;
 /// Local Hue (degrees) and Saturation on Oklab.
 pub(crate) fn hue_saturation(d: &LocalDelta, mut lab: [f32; 3]) -> [f32; 3] {
     let (hue, saturation) = (d[slot::HUE], d[slot::SATURATION]);
@@ -171,6 +251,53 @@ pub(crate) fn hue_saturation(d: &LocalDelta, mut lab: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// The master's mask Saturation keeps a color's value and hue: its largest
+    /// channel stays, and the others move away from it in proportion. A gray and
+    /// negative Saturation are left alone.
+    #[test]
+    fn hdr_saturation_keeps_a_colours_value_and_hue() {
+        let mut d = [0.; LEN];
+        d[slot::SATURATION] = 0.5;
+        // Value 3 (above white), saturation 0.5, the middle channel halfway.
+        let p = [3., 2.25, 1.5];
+        let q = saturate_hdr(&d, p);
+        assert_eq!(q[0], 3.);
+        let s = 1. - q[2] / q[0];
+        let expected = 0.5f32.powf(1. - 0.74 * 0.5f32.powf(1.4));
+        assert!((s - expected).abs() < 1e-5, "{s} {expected}");
+        assert!(((q[0] - q[1]) / (q[0] - q[2]) - 0.5).abs() < 1e-5);
+        assert_eq!(saturate_hdr(&d, [2.; 3]), [2.; 3]);
+        d[slot::SATURATION] = -0.5;
+        assert_eq!(saturate_hdr(&d, p), p);
+    }
+    /// The master's negative mask Saturation blends toward the HSL lightness,
+    /// (max + min) / 2, by 1 + Saturation, at any brightness: the lightness stays, the
+    /// channels' spread halves at −50, and −100 leaves the lightness's gray.
+    #[test]
+    fn hdr_desaturation_blends_toward_the_hsl_lightness() {
+        let mut d = [0.; LEN];
+        d[slot::SATURATION] = -0.5;
+        let p = [0.6, 0.45, 0.3];
+        let q = desaturate_hdr(&d, p);
+        let mid = |c: [f32; 3]| {
+            (c.into_iter().fold(0f32, f32::max) + c.into_iter().fold(f32::INFINITY, f32::min)) / 2.
+        };
+        assert!((mid(q) - mid(p)).abs() < 1e-6, "{q:?}");
+        assert!(((q[0] - q[2]) / (p[0] - p[2]) - 0.5).abs() < 1e-6, "{q:?}");
+        let bright = desaturate_hdr(&d, p.map(|v| v * 8.));
+        assert!(
+            (0..3).all(|c| (bright[c] - q[c] * 8.).abs() < 1e-4),
+            "{bright:?}"
+        );
+        d[slot::SATURATION] = -1.;
+        assert!(
+            desaturate_hdr(&d, p)
+                .iter()
+                .all(|v| (v - mid(p)).abs() < 1e-6)
+        );
+        d[slot::SATURATION] = 0.5;
+        assert_eq!(desaturate_hdr(&d, p), p);
+    }
     #[test]
     fn deltas_scale_with_amount_and_neutral_color_adds_nothing() {
         let a = LocalAdjust {
@@ -194,7 +321,7 @@ mod tests {
         assert!((luma - 1.).abs() < 1e-4);
     }
     /// A mask's Temp and Tint leave a monochrome photo's grey, which has no
-    /// white balance; a colour photo's they change.
+    /// white balance; a color photo's they change.
     #[test]
     fn local_white_balance_leaves_monochrome_photos_grey() {
         let mut d = [0.; LEN];
@@ -208,7 +335,7 @@ mod tests {
     }
     #[test]
     fn local_tone_is_the_global_curve_and_hue_rotates() {
-        use crate::develop::basic_tone::{BasicTone, PhotoTone, TYPICAL_PIVOT};
+        use crate::develop::basic_tone::{PhotoTone, TYPICAL_PIVOT, contrast_curve};
         let mut d = [0.; LEN];
         let typical = PhotoTone {
             contrast_pivot: TYPICAL_PIVOT,
@@ -219,9 +346,9 @@ mod tests {
             contrast_pivot: 0.45,
         };
         for photo in [typical, adaptive] {
-            let global = BasicTone::new(0.5, &photo).unwrap();
+            let global = contrast_curve(0.5, &photo).unwrap();
             for p in [[0.2; 3], [0.1, 0.5, 0.9]] {
-                let (a, b) = (tone(&d, p, &photo), global.apply(p));
+                let (a, b) = (tone(&d, p, &photo), global.apply_smooth(p));
                 assert!(
                     a.iter().zip(b).all(|(x, y)| (x - y).abs() < 2e-3),
                     "{photo:?}: {a:?} {b:?}"

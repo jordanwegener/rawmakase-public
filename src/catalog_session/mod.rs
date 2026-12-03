@@ -3,36 +3,31 @@
 mod backfill;
 pub(crate) mod background;
 mod checksums;
+mod collections;
 mod descriptive;
+mod entries;
 mod import_stacks;
+pub(crate) mod smart;
 mod stacks;
 
 use crate::catalog::{
     Catalog, CatalogLocation, Collection, CollectionId, Folder, FolderId, Photo, PhotoId, RootId,
 };
 use anyhow::Result;
-pub(crate) use backfill::{
-    capture_time as file_capture_time, read_info as file_photo_info, read_sequence as file_sequence,
-};
-/// A file's photo info as the catalog reads it for photos added from
-/// folders; export names read a photo's without a catalog the same way.
+/// A file's sequence as the catalog reads it for photos added from folders;
+/// export names read a photo's without a catalog the same way.
+pub(crate) use backfill::read_sequence as file_sequence;
 pub(crate) use import_stacks::{BurstRead, BurstsRead};
 
-/// What photos added from folders get where their files have none: the
-/// Preferences' Creator and Copyright, giving way to the camera's own,
-/// which the RAW decoders also find in a CR3, MRW or X3F, and to a CR3's
-/// own XMP, which they find too; with the Preferences' other choices for
-/// photos added (Stack Camera Bursts), read once, when adding starts.
+/// What photos added from folders get where their files and their camera
+/// have none: the Preferences' Creator and Copyright, with their other
+/// choices for photos added (Stack Camera Bursts), read once, when adding
+/// starts. The camera's EXIF and a CR3's own XMP are read by the catalog's
+/// opener's readers ([`environment::catalogs`](crate::environment::catalogs)).
 pub(crate) fn new_photo_defaults() -> crate::catalog::NewPhotoDefaults {
-    photo_defaults(crate::catalog::MetadataDefaults::load())
-        .with_options(crate::catalog::ImportOptions::load())
-}
-fn photo_defaults(metadata: crate::catalog::MetadataDefaults) -> crate::catalog::NewPhotoDefaults {
-    crate::catalog::NewPhotoDefaults::new(
-        metadata,
-        crate::photo::camera_exif,
-        crate::photo::raw_xmp,
-    )
+    let data = crate::environment::data_dir();
+    crate::catalog::NewPhotoDefaults::new(crate::catalog::MetadataDefaults::load_in(&data))
+        .with_options(crate::catalog::ImportOptions::load_in(&data))
 }
 /// Read Metadata from Files' read of one photo: its sidecar and its own
 /// XMP, a CR3's found by the RAW decoders, as adding it reads them.
@@ -44,31 +39,89 @@ pub(crate) fn read_file_metadata(
 ) {
     crate::catalog::read_file_metadata(path, crate::photo::raw_xmp)
 }
+/// Where the camera's EXIF of the photo at `path` says it was taken
+/// ([`crate::exif::CameraExif::location`]), a CR3's, MRW's or X3F's found by
+/// the RAW decoders.
+pub(crate) fn exif_location(path: &Path) -> Option<crate::metadata::Location> {
+    crate::photo::camera_exif(path)?.location()
+}
+/// The location `camera` reads from a photo's EXIF, for a photo whose XMP,
+/// as [`read_file_metadata`] read it (`xmp`, with what reading it
+/// `found`), gives none: not when its sidecar or own XMP couldn't be read,
+/// as it may hold one. The one rule of
+/// when a camera's GPS counts, for the background read after adding and for
+/// Read Metadata from Files; the catalog then gives it only to a photo it
+/// has no location for.
+pub(crate) fn camera_location(
+    xmp: Option<&crate::catalog::FileMetadata>,
+    found: &crate::catalog::SidecarReport,
+    camera: impl FnOnce() -> Option<crate::metadata::Location>,
+) -> Option<crate::metadata::Location> {
+    (found.unreadable.is_empty() && xmp.is_none_or(|r| r.location.is_none()))
+        .then(camera)
+        .flatten()
+}
 pub(crate) use background::Wake;
-pub(crate) use descriptive::{Committed, DescriptiveChange, DescriptiveEdit};
+pub(crate) use descriptive::{Committed, DescriptiveChange, DescriptiveEdit, KeywordListEdit};
+pub(crate) use entries::entry;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// Its lists are read only from outside: they change only as the session reads
+/// the catalog again, or through its methods that keep them in step with the
+/// catalog and each other (and start a new generation when photos may have
+/// changed place, name, master or id). Writes through the session's catalog
+/// that leave the lists as they are (edits, History, snapshots, camera
+/// sequences, the computer's name) have methods of their own; nothing outside
+/// gets the catalog to change. Workflows that change the catalog through a
+/// connection of their own (adding folders, relinking, Synchronize, file
+/// operations) open it again or read it again after, as before.
 pub(crate) struct CatalogSession {
-    pub catalog: Catalog,
+    catalog: Catalog,
     /// The catalog's photos, without macOS "._" metadata files.
-    pub photos: Vec<Photo>,
+    photos: Vec<Photo>,
     /// Folders, each counting the photos in `photos` it holds.
-    pub folders: Vec<Folder>,
-    pub collections: Vec<Collection>,
+    folders: Vec<Folder>,
+    collections: Vec<Collection>,
     /// Each collection's photos, limited to the ones in `photos`.
-    pub collection_photos: HashMap<CollectionId, HashSet<PhotoId>>,
-    pub roots: Vec<(RootId, String, Option<String>)>,
+    collection_photos: HashMap<CollectionId, HashSet<PhotoId>>,
+    roots: Vec<(RootId, String, Option<String>)>,
     /// The folders located apart from their roots on this computer, by root.
-    pub overrides: HashMap<RootId, Vec<crate::catalog::Override>>,
+    overrides: HashMap<RootId, Vec<crate::catalog::Override>>,
     /// Previous Import: the photos the last Add Photo Folder or Synchronize
     /// added.
-    pub previous_import: HashSet<PhotoId>,
+    previous_import: HashSet<PhotoId>,
+    /// Every keyword of the catalog with its photo count, read again with the
+    /// photos' keywords.
+    keywords: Vec<crate::catalog::ListedKeyword>,
+    /// Recent Keywords, latest first, read with [`Self::keywords`].
+    recent_keywords: Vec<i64>,
+    /// The name the Library gives each keyword ([`crate::catalog::keyword_labels`]).
+    keyword_labels: HashMap<i64, String>,
+    /// Each name a keyword had while this catalog is open, to that keyword:
+    /// a filter chose keywords by name, and the place Undo returns to keeps
+    /// the name it had then.
+    relabeled: HashMap<String, i64>,
     backfill: backfill::Backfill,
+    /// The imported lens profiles photo info is read with: a lens a photo
+    /// names only by its id is named by the profile that fits it. None until
+    /// the app gives them ([`Self::set_lens_profiles`]).
+    lenses: crate::photo::LensProfiles,
     wake: Wake,
     /// Changes whenever photos may have changed place, name or master (see
     /// [`Self::reload`]), so a background result read before is dropped.
     generation: u64,
+    /// See [`Self::query_revision`].
+    query_revision: u64,
+    /// Smart collections' members and the job working them out.
+    smart: smart::Smart,
+    /// Each smart collection's rules, by collection.
+    smart_rules: HashMap<CollectionId, crate::catalog::SmartRules>,
+    /// Per-catalog XMP sidecar writing preferences cached from `meta`.
+    sidecar_settings: crate::catalog::SidecarSettings,
+    /// Set whenever a metadata mutation ran while automatic XMP sidecar writing
+    /// is enabled so [`crate::app::library::Library`] nudges its writer.
+    sidecar_dirty: bool,
 }
 
 /// The last structural generation given out, by any session: unique across
@@ -78,30 +131,232 @@ static GENERATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// A catalog just opened, with what opening it could not finish.
 pub(crate) struct Opened {
     pub session: CatalogSession,
-    /// Lightroom's keyword export options could not be read; tried again on
-    /// the next open.
-    pub keyword_export: Option<anyhow::Error>,
+    /// Why the catalog could not be made smaller as it opened (removing its
+    /// archived Lightroom catalog or the rasters nothing names, or compacting
+    /// it after); tried again on the next open.
+    pub not_compacted: Option<String>,
+    /// What upgrading the catalog as it opened did, when it was of an earlier format.
+    pub upgraded: Option<crate::catalog::Upgraded>,
 }
 
 impl CatalogSession {
+    /// The catalog, to read. No method of [`Catalog`] that takes `&self` writes
+    /// it (`export_catalog` writes another catalog), except the test-support
+    /// ones (`db_for_tests`, `fail_metadata_writes`).
+    pub(crate) fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+    /// The catalog's photos, without macOS "._" metadata files.
+    pub(crate) fn photos(&self) -> &[Photo] {
+        &self.photos
+    }
+    /// Every keyword of the catalog, Lightroom's hidden root left out.
+    pub(crate) fn keywords(&self) -> &[crate::catalog::ListedKeyword] {
+        &self.keywords
+    }
+    /// Lightroom's Recent Keywords: the keywords latest given to a photo.
+    pub(crate) fn recent_keywords(&self) -> &[i64] {
+        &self.recent_keywords
+    }
+    /// The name the Library gives each keyword, by id.
+    pub(crate) fn keyword_labels(&self) -> &HashMap<i64, String> {
+        &self.keyword_labels
+    }
+    /// The name the keyword named `name` has now: `name` while a keyword
+    /// has it, else the name the keyword that had it was given since; none
+    /// when that keyword is gone.
+    pub(crate) fn current_keyword_label<'a>(&'a self, name: &'a str) -> Option<&'a str> {
+        if self.keyword_labels.values().any(|l| l == name) {
+            return Some(name);
+        }
+        let id = self.relabeled.get(name)?;
+        self.keyword_labels.get(id).map(String::as_str)
+    }
+    /// Keeps `keywords` as the catalog's, with their names, noting the
+    /// names that changed.
+    fn set_keywords(&mut self, keywords: Vec<crate::catalog::ListedKeyword>) {
+        let labels = crate::catalog::keyword_labels(&keywords);
+        for (id, new) in &labels {
+            if let Some(old) = self.keyword_labels.get(id)
+                && old != new
+            {
+                self.relabeled.insert(old.clone(), *id);
+            }
+        }
+        self.keywords = keywords;
+        self.keyword_labels = labels;
+    }
+    /// Folders, each counting the photos in [`Self::photos`] it holds.
+    pub(crate) fn folders(&self) -> &[Folder] {
+        &self.folders
+    }
+    pub(crate) fn collections(&self) -> &[Collection] {
+        &self.collections
+    }
+    /// Each collection's photos, limited to the ones in [`Self::photos`].
+    pub(crate) fn collection_photos(&self) -> &HashMap<CollectionId, HashSet<PhotoId>> {
+        &self.collection_photos
+    }
+    /// Each root: its id, the path it was added under and where it is found on
+    /// this computer, when elsewhere.
+    pub(crate) fn roots(&self) -> &[(RootId, String, Option<String>)] {
+        &self.roots
+    }
+    /// The folders located apart from their roots on this computer, by root.
+    pub(crate) fn overrides(&self) -> &HashMap<RootId, Vec<crate::catalog::Override>> {
+        &self.overrides
+    }
+    /// Previous Import: the photos the last Add Photo Folder or Synchronize
+    /// added.
+    pub(crate) fn previous_import(&self) -> &HashSet<PhotoId> {
+        &self.previous_import
+    }
+    /// Saves photo `id`'s edit ([`Catalog::save_edit`]). Changes no list.
+    pub(crate) fn save_edit<'a>(
+        &mut self,
+        id: PhotoId,
+        original: impl Into<crate::edits::Original<'a>>,
+        source: &crate::storage::Identity,
+        recipe: &crate::model::recipe::Recipe,
+        export: &crate::export_settings::ExportOptions,
+        history: crate::catalog::HistoryUpdate<'_>,
+    ) -> Result<()> {
+        self.changed();
+        self.catalog
+            .save_edit(id, original, source, recipe, export, history)
+    }
+    /// Saves and clears edits in one transaction ([`Catalog::change_edits`]).
+    /// Changes no list.
+    pub(crate) fn change_edits(
+        &mut self,
+        changes: &[crate::catalog::EditChange<'_, '_>],
+    ) -> Result<()> {
+        self.changed();
+        self.catalog.change_edits(changes)
+    }
+    /// Binds photo `id`'s edit, made for the version `was` names, to the
+    /// version `now` names, which another program saved
+    /// ([`Catalog::follow_rewritten_file`]). Changes no list.
+    pub(crate) fn follow_rewritten_file(
+        &mut self,
+        id: PhotoId,
+        was: &crate::storage::Identity,
+        now: &crate::storage::Identity,
+    ) -> Result<bool> {
+        self.changed();
+        self.catalog.follow_rewritten_file(id, was, now)
+    }
+    /// Notes photo `id`'s original as the file `now` names, marking its
+    /// editable preview out of date when that is another photo
+    /// ([`Catalog::note_original`]). Changes no list.
+    pub(crate) fn note_original(
+        &mut self,
+        id: PhotoId,
+        now: &crate::storage::Identity,
+    ) -> Result<Option<crate::catalog::EditablePreview>> {
+        self.catalog.note_original(id, now)
+    }
+    /// Records master photo `id`'s editable preview of the file `original`
+    /// names ([`Catalog::record_editable_preview`]), returning the file it
+    /// replaced. Changes no list.
+    pub(crate) fn record_editable_preview(
+        &mut self,
+        id: PhotoId,
+        original: &crate::storage::Identity,
+    ) -> Result<Option<String>> {
+        self.catalog.record_editable_preview(id, original)
+    }
+    /// Forgets the editable previews of `ids` ([`Catalog::discard_editable_previews`]),
+    /// returning their files. Changes no list.
+    pub(crate) fn discard_editable_previews(&mut self, ids: &[PhotoId]) -> Result<Vec<String>> {
+        self.catalog.discard_editable_previews(ids)
+    }
+    /// Adds a snapshot of `photo` ([`Catalog::add_snapshot`]). Changes no list.
+    pub(crate) fn add_snapshot(
+        &mut self,
+        photo: PhotoId,
+        name: &str,
+        recipe: &crate::model::recipe::Recipe,
+    ) -> Result<i64> {
+        self.catalog.add_snapshot(photo, name, recipe)
+    }
+    /// Changes no list.
+    pub(crate) fn update_snapshot(
+        &mut self,
+        id: i64,
+        recipe: &crate::model::recipe::Recipe,
+    ) -> Result<()> {
+        self.catalog.update_snapshot(id, recipe)
+    }
+    /// Changes no list.
+    pub(crate) fn rename_snapshot(&mut self, id: i64, name: &str) -> Result<()> {
+        self.catalog.rename_snapshot(id, name)
+    }
+    /// Changes no list.
+    pub(crate) fn delete_snapshot(&mut self, id: i64) -> Result<()> {
+        self.catalog.delete_snapshot(id)
+    }
+    /// Saves camera sequences read from the files ([`Catalog::save_sequences`]).
+    /// Changes no list.
+    pub(crate) fn save_sequences(
+        &mut self,
+        read: &[(PhotoId, crate::catalog::SavedSequence)],
+    ) -> Result<()> {
+        self.catalog.save_sequences(read)
+    }
+    /// Renames this computer for the folder locations
+    /// ([`Catalog::rename_computer`]). Changes no list.
+    pub(crate) fn rename_computer(&mut self, name: &str) -> Result<()> {
+        self.catalog.rename_computer(name)
+    }
+    /// Orders the photos by capture time, then file name and id, as the
+    /// catalog lists them, after capture times were filled in or read again.
+    pub(crate) fn sort_photos_by_capture_time(&mut self) {
+        self.photos.sort_by(crate::catalog::sort::capture_order);
+    }
+    /// Forgets the photos, folders, roots, collection members and Previous
+    /// Import when the catalog could not be read again after a change made
+    /// through another connection: a folder removed may have given its id to a
+    /// new one, so none is offered to be changed. The collections and overrides
+    /// stay as listed; the failed read started a new generation already.
+    pub(crate) fn forget_lists(&mut self) {
+        self.changed();
+        self.photos.clear();
+        self.folders.clear();
+        self.roots.clear();
+        self.collection_photos.clear();
+        self.previous_import.clear();
+    }
+    /// The catalog, for a test to change before reading it again.
+    #[cfg(test)]
+    pub(crate) fn catalog_mut_for_tests(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+    /// The photos as listed, for a test to set up flags or capture times.
+    #[cfg(test)]
+    pub(crate) fn photos_mut_for_tests(&mut self) -> &mut Vec<Photo> {
+        &mut self.photos
+    }
     pub(crate) fn open(location: &CatalogLocation) -> Result<Opened> {
+        Self::open_reporting(location, &mut |_| {})
+    }
+    /// [`Self::open`], telling `progress` how far upgrading a catalog of an earlier
+    /// format has got.
+    pub(crate) fn open_reporting(
+        location: &CatalogLocation,
+        progress: &mut dyn FnMut(crate::catalog::OpeningProgress),
+    ) -> Result<Opened> {
         crate::platform::network::prepare_filesystem_bridge();
-        let mut catalog = Catalog::open(location)?;
+        let mut catalog =
+            crate::environment::catalogs().open_reporting(location.clone(), progress)?;
+        let upgraded = catalog.upgraded().cloned();
         // Masks made from a selection are read back from this catalog wherever they
         // are rendered: Develop, the Library's thumbnails, previews and exports.
         crate::storage::mask_assets::add_loader(catalog.mask_asset_loader());
-        // Catalogs imported before history was kept: recover it from the
-        // stored Lightroom catalog. Best effort; a failure only hides history.
-        let _ = catalog.backfill_lightroom_history();
-        let _ = catalog.backfill_lightroom_snapshots();
-        let _ = catalog.backfill_lightroom_info();
-        let _ = catalog.backfill_lightroom_metadata();
+        let not_compacted = catalog.remove_unused_data(progress);
         // PNGs whose info earlier releases stored without their EXIF; read by
         // the photo info backfill.
         let _ = catalog.reread_png_info_once();
-        // Unlike those, a failure here could export keywords Lightroom keeps
-        // out, so it is said; it is tried again on the next open.
-        let keyword_export = catalog.backfill_keyword_export().err();
         let mut session = Self {
             catalog,
             photos: Vec::new(),
@@ -111,14 +366,25 @@ impl CatalogSession {
             roots: Vec::new(),
             overrides: HashMap::new(),
             previous_import: HashSet::new(),
+            keywords: Vec::new(),
+            recent_keywords: Vec::new(),
+            keyword_labels: HashMap::new(),
+            relabeled: HashMap::new(),
             backfill: Default::default(),
+            lenses: Default::default(),
             wake: std::sync::Arc::new(|| {}),
             generation: 0,
+            query_revision: 0,
+            smart: Default::default(),
+            smart_rules: HashMap::new(),
+            sidecar_settings: Default::default(),
+            sidecar_dirty: false,
         };
         session.reload()?;
         Ok(Opened {
             session,
-            keyword_export,
+            not_compacted,
+            upgraded,
         })
     }
     /// The structural generation (see [`Self::reload`]): a plan scanned
@@ -130,17 +396,71 @@ impl CatalogSession {
     /// again: what background readers read before is dropped when it comes
     /// back, as before a change that may free photos' ids.
     pub(crate) fn bump_generation(&mut self) {
+        self.changed();
         self.generation = GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    }
+    /// Changes whenever what a smart collection's rules see may have changed:
+    /// every write through the session (metadata, keywords, collections,
+    /// edits, copies, stacks, photo info and capture times read in the
+    /// background, reading the catalog again) and every edit written on
+    /// another connection that [`Self::note_external_change`] is told of.
+    /// Membership worked out for an older revision is stale. Writes by other
+    /// processes are seen only once the catalog is read again.
+    pub(crate) fn query_revision(&self) -> u64 {
+        self.query_revision
+    }
+    /// Edits of `ids` were written on another connection (autosave, Sync and
+    /// its Undo, batch presets and Auto, extension proposals), whether or not
+    /// they all were: what rules see may have changed.
+    pub(crate) fn note_external_change(&mut self, ids: impl IntoIterator<Item = PhotoId>) {
+        if ids.into_iter().next().is_some() {
+            self.changed();
+        }
+    }
+    fn changed(&mut self) {
+        self.query_revision += 1;
     }
     /// Calls `wake` whenever a background read has something to save, for
     /// whoever shows the catalog to poll it.
     pub(crate) fn wake_with(&mut self, wake: Wake) {
         self.wake = wake;
     }
+    /// Per-catalog XMP sidecar writing settings.
+    pub(crate) fn sidecar_settings(&self) -> crate::catalog::SidecarSettings {
+        self.sidecar_settings
+    }
+    /// Updates per-catalog XMP sidecar writing settings in the catalog and cache.
+    pub(crate) fn set_sidecar_settings(
+        &mut self,
+        settings: crate::catalog::SidecarSettings,
+    ) -> Result<()> {
+        self.catalog.set_sidecar_settings(settings)?;
+        self.sidecar_settings = settings;
+        if !settings.auto_write {
+            self.sidecar_dirty = false;
+        }
+        Ok(())
+    }
+    /// Number of master photos queued in `sidecar_pending`.
+    pub(crate) fn pending_sidecar_count(&self) -> Result<usize> {
+        self.catalog.pending_sidecar_count()
+    }
+    /// Returns and clears whether a metadata mutation ran while automatic
+    /// sidecar writing is enabled.
+    pub(crate) fn take_sidecar_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.sidecar_dirty)
+    }
+    pub(super) fn note_sidecar_dirty(&mut self) {
+        if self.sidecar_settings.auto_write {
+            self.sidecar_dirty = true;
+        }
+    }
     /// Sets rating, flag and label in the catalog, in one transaction, then
     /// in `photos`.
     pub(crate) fn set_ratings(&mut self, values: &[(PhotoId, i32, i32, String)]) -> Result<()> {
+        self.changed();
         self.catalog.set_metadata_of(values)?;
+        self.note_sidecar_dirty();
         for (id, rating, flag, label) in values {
             if let Some(p) = self.photos.iter_mut().find(|p| p.id == *id) {
                 p.rating = *rating;
@@ -154,6 +474,7 @@ impl CatalogSession {
     /// from the catalog into `photos`, after the catalog changed them. The
     /// photos keep their order.
     pub(crate) fn refresh_photos(&mut self, ids: &[PhotoId]) -> Result<()> {
+        self.changed();
         let wanted: HashSet<PhotoId> = ids.iter().copied().collect();
         let fresh: HashMap<PhotoId, Photo> = self
             .catalog
@@ -174,20 +495,29 @@ impl CatalogSession {
     }
     /// Reads the keywords of `ids` again from the catalog into `photos`.
     pub(crate) fn refresh_keywords(&mut self, ids: &[PhotoId]) -> Result<()> {
-        let mut names = HashMap::new();
+        self.changed();
+        let mut tagged = HashMap::new();
         for id in ids {
-            let keywords: Vec<String> = self
+            let keywords: Vec<i64> = self
                 .catalog
                 .keywords(*id)?
                 .into_iter()
-                .map(|k| k.name)
+                .filter(|k| !k.name.is_empty())
+                .map(|k| k.id)
                 .collect();
-            names.insert(*id, keywords.join(", "));
+            tagged.insert(*id, keywords);
         }
+        let keywords = self.catalog.keyword_list()?;
+        let recent_keywords = self.catalog.recent_keywords()?;
+        self.set_keywords(keywords);
+        self.recent_keywords = recent_keywords;
+        // Every photo's names, not only these photos': a keyword made,
+        // renamed or deleted can change how another of its name is named.
         for p in &mut self.photos {
-            if let Some(n) = names.remove(&p.id) {
-                p.keywords = n;
+            if let Some(ids) = tagged.remove(&p.id) {
+                p.keyword_ids = ids;
             }
+            p.keywords = crate::catalog::labels_of(&p.keyword_ids, &self.keyword_labels);
         }
         Ok(())
     }
@@ -203,6 +533,7 @@ impl CatalogSession {
     }
     /// The Quick Collection, made if there is none yet.
     pub(crate) fn ensure_quick_collection(&mut self) -> Result<CollectionId> {
+        self.changed();
         if let Some(id) = self.quick_collection() {
             return Ok(id);
         }
@@ -214,6 +545,10 @@ impl CatalogSession {
     /// Reads the photos, folders, collections and roots again. All or nothing:
     /// when a read fails, the lists stay as they were, still matching each other.
     pub(crate) fn reload(&mut self) -> Result<()> {
+        self.changed();
+        // Read again after a change that may move, rename, promote or remove
+        // photos: what was read before no longer applies, even if this read fails.
+        self.generation = GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         // Earlier imports could pick up macOS "._" metadata files; never show them.
         let mut photos = self.catalog.photos()?;
         photos.retain(|p| !crate::storage::is_hidden(Path::new(&p.filename)));
@@ -235,24 +570,155 @@ impl CatalogSession {
         let roots = self.catalog.roots()?;
         let overrides = self.catalog.overrides()?;
         let previous_import = self.catalog.previous_import()?.into_iter().collect();
+        let keywords = self.catalog.keyword_list()?;
+        let recent_keywords = self.catalog.recent_keywords()?;
+        let smart_rules = self.catalog.smart_rules()?;
+        let sidecar_settings = self.catalog.sidecar_settings()?;
         self.photos = photos;
+        self.set_keywords(keywords);
+        self.recent_keywords = recent_keywords;
         self.previous_import = previous_import;
         self.folders = folders;
         self.collections = collections;
         self.collection_photos = collection_photos;
         self.roots = roots;
         self.overrides = overrides;
-        // Read again after a change that may move, rename, promote or
-        // remove photos: what was read before no longer applies.
-        self.generation = GENERATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.smart_rules = smart_rules;
+        self.sidecar_settings = sidecar_settings;
         self.count_checksums();
         Ok(())
     }
 }
 
 #[cfg(test)]
+mod revision_tests;
+#[cfg(test)]
+pub(crate) mod upgrade_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A catalog of two JPEGs, `a` with a virtual copy in a collection, and a session
+    /// whose next read of the catalog fails (its collections are gone).
+    fn session_that_cannot_read_again() -> Result<(tempfile::TempDir, CatalogSession, PhotoId)> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().join("photos");
+        std::fs::create_dir(&folder)?;
+        image::RgbImage::new(8, 8).save(folder.join("a.jpg"))?;
+        image::RgbImage::new(8, 8).save(folder.join("b.jpg"))?;
+        let path = directory.path().join("library.rawmakase");
+        let mut catalog = Catalog::create(&path)?;
+        catalog.add_folder(&folder)?;
+        let a = catalog.photos()?[0].id;
+        let copy = catalog.create_virtual_copy(a)?;
+        let collection = catalog.quick_collection()?;
+        catalog.change_collection(collection, &[copy], &[])?;
+        drop(catalog);
+        let Opened { session, .. } = CatalogSession::open(&CatalogLocation::from(&path))?;
+        session
+            .catalog
+            .db_for_tests()
+            .execute_batch("ALTER TABLE collections RENAME TO collections_gone")?;
+        Ok((directory, session, copy))
+    }
+
+    /// A catalog an earlier release imported from Lightroom, with its `.lrcat`
+    /// archived inside, opens without the archive and reports nothing failed.
+    #[test]
+    fn opening_removes_an_archived_lightroom_catalog() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("library.rawmakase");
+        Catalog::create(&path)?.db_for_tests().execute(
+            "INSERT INTO sources(path, original_size, original_catalog)
+             VALUES ('Lightroom.lrcat', 1000000, randomblob(1000000))",
+            [],
+        )?;
+        let mut steps = Vec::new();
+        let Opened {
+            session,
+            not_compacted,
+            ..
+        } = CatalogSession::open_reporting(&CatalogLocation::from(&path), &mut |p| {
+            steps.push(p.to_string())
+        })?;
+        assert_eq!(not_compacted, None);
+        assert_eq!(steps, ["Making the catalog smaller…"]);
+        let archive: i64 = session.catalog.db_for_tests().query_row(
+            "SELECT length(original_catalog) FROM sources",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(archive, 0);
+        drop(session);
+        assert!(std::fs::metadata(&path)?.len() < 500_000);
+        Ok(())
+    }
+
+    /// Issue 808 (M3, A2): a removed copy's id may be given to the next new photo, so
+    /// once it is removed the lists drop it and what background readers read before
+    /// is dropped, even when the catalog cannot be read again.
+    #[test]
+    fn a_removed_copy_leaves_the_lists_and_the_generation_when_reading_again_fails() -> Result<()> {
+        let (_directory, mut session, copy) = session_that_cannot_read_again()?;
+        let generation = session.generation();
+        let removed = session.remove_virtual_copy(copy)?;
+        assert!(removed.listed.is_err());
+        assert!(session.photos.iter().all(|p| p.id != copy));
+        assert!(
+            session
+                .collection_photos
+                .values()
+                .all(|m| !m.contains(&copy))
+        );
+        assert_eq!(session.folders[0].count, 2);
+        assert_ne!(session.generation(), generation);
+        Ok(())
+    }
+
+    /// Issue 808 (M3, review): a read of photo info or capture times under way when a
+    /// copy is removed, or a copy made the master, may hold an id given to another
+    /// photo next (or a master's file a copy now names): it stops, and is started
+    /// again by whoever shows the catalog, as when folders are removed.
+    #[test]
+    fn background_reads_stop_when_a_copy_is_removed_or_made_the_master() -> Result<()> {
+        for change in ["remove", "promote"] {
+            let directory = tempfile::tempdir()?;
+            let folder = directory.path().join("photos");
+            std::fs::create_dir(&folder)?;
+            image::RgbImage::new(8, 8).save(folder.join("a.jpg"))?;
+            let path = directory.path().join("library.rawmakase");
+            let mut catalog = Catalog::create(&path)?;
+            catalog.add_folder(&folder)?;
+            let a = catalog.photos()?[0].id;
+            let copy = catalog.create_virtual_copy(a)?;
+            drop(catalog);
+            let Opened { mut session, .. } = CatalogSession::open(&CatalogLocation::from(&path))?;
+            session.start_photo_info(|_| true);
+            session.start_capture_times(|_| true);
+            assert!(session.reading_photo_info(), "{change}");
+            match change {
+                "remove" => session.remove_virtual_copy(copy)?.listed?,
+                _ => session.set_copy_as_master(copy)?.listed?,
+            }
+            assert!(!session.reading_photo_info(), "{change}");
+            assert!(!session.reading_capture_times(), "{change}");
+        }
+        Ok(())
+    }
+
+    /// Removing folders, whose photos' ids may be reused, starts a new generation
+    /// even when the catalog cannot be read again.
+    #[test]
+    fn removed_folders_start_a_new_generation_when_reading_again_fails() -> Result<()> {
+        let (_directory, mut session, _) = session_that_cannot_read_again()?;
+        let generation = session.generation();
+        let folder = session.folders[0].id;
+        let removed = session.remove_folders(&[folder], None)?;
+        assert!(removed.listed.is_err());
+        assert!(session.photos.is_empty());
+        assert_ne!(session.generation(), generation);
+        Ok(())
+    }
 
     #[test]
     fn opening_reads_the_catalog_with_no_window() -> Result<()> {
@@ -277,12 +743,159 @@ mod tests {
         assert_eq!(session.collection_photos[&collection], HashSet::from([a]));
 
         // Changes made through the catalog show once it is read again.
-        session.catalog.create_virtual_copy(a)?;
+        // The copy joins the Quick Collection its photo is in, as Lightroom's does.
+        let copy = session.catalog.create_virtual_copy(a)?;
         session.catalog.change_collection(collection, &[], &[a])?;
         session.reload()?;
         assert_eq!(session.photos.len(), 3);
         assert_eq!(session.folders[0].count, 3);
-        assert!(!session.collection_photos.contains_key(&collection));
+        assert_eq!(
+            session.collection_photos[&collection],
+            HashSet::from([copy])
+        );
+        Ok(())
+    }
+
+    /// A photo added from a folder gets the location its camera's EXIF GPS
+    /// gives once its file is read in the background with its capture time,
+    /// not while it is added; its XMP's location, one removed meanwhile, or
+    /// an unreadable sidecar (which may hold one) keep it from it.
+    #[test]
+    fn the_cameras_gps_is_read_in_the_background_with_the_capture_time() -> Result<()> {
+        use crate::metadata::Location;
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().join("photos");
+        std::fs::create_dir(&folder)?;
+        let tiff = crate::exif::gps_fixture::tiff(&crate::exif::gps_fixture::coordinates(
+            "N",
+            [(40, 1), (42, 1), (5363, 100)],
+            "W",
+            [(73, 1), (59, 1), (5480, 100)],
+        ));
+        for name in ["a.tif", "xmp.tif", "removed.tif", "unread.tif"] {
+            std::fs::write(folder.join(name), &tiff)?;
+        }
+        std::fs::write(
+            folder.join("xmp.tif.xmp"),
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+            <rdf:Description rdf:about="" xmlns:exif="http://ns.adobe.com/exif/1.0/"
+              exif:GPSLatitude="50,3.7302N" exif:GPSLongitude="19,56.2140E"/></rdf:RDF></x:xmpmeta>"#,
+        )?;
+        std::fs::write(folder.join("unread.tif.xmp"), b"<x:xmpmeta><rdf:RDF>")?;
+        let path = directory.path().join("library.rawmakase");
+        crate::environment::catalogs()
+            .create(&path)?
+            .add_folder_with(&folder, &Default::default())?;
+        let Opened { mut session, .. } = CatalogSession::open(&CatalogLocation::from(&path))?;
+        let id = |session: &CatalogSession, name: &str| {
+            session
+                .photos
+                .iter()
+                .find(|p| p.filename == name)
+                .unwrap()
+                .id
+        };
+        let location = |session: &CatalogSession, name: &str| {
+            session
+                .catalog
+                .descriptive(id(session, name))
+                .unwrap()
+                .location
+        };
+        // Adding read no camera's GPS.
+        assert_eq!(location(&session, "a.tif"), None);
+        let removed = id(&session, "removed.tif");
+        session.catalog.clear_location(&[removed])?;
+        session.start_capture_times(|_| true);
+        let mut located = Vec::new();
+        let started = std::time::Instant::now();
+        while session.reading_capture_times() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            let capture = session.poll_capture_times();
+            assert!(capture.error.is_none());
+            located.extend(capture.saved.located);
+            std::thread::yield_now();
+        }
+        located.extend(session.poll_capture_times().saved.located);
+        assert!(
+            matches!(location(&session, "a.tif"), Some(Location::At { lat, lon, .. })
+                if (lat - 40.7148972).abs() < 1e-6 && (lon + 73.9985556).abs() < 1e-6)
+        );
+        assert_eq!(located, [id(&session, "a.tif")]);
+        assert!(
+            matches!(location(&session, "xmp.tif"), Some(Location::At { lat, .. }) if lat > 50.)
+        );
+        assert_eq!(location(&session, "removed.tif"), Some(Location::Cleared));
+        assert_eq!(location(&session, "unread.tif"), None);
+        Ok(())
+    }
+
+    /// A DNG whose own XMP ends with a NUL (a Leica's, an iPhone's) beside
+    /// a sidecar of exported Lightroom edits, as photos added from such a
+    /// folder are: its camera's GPS is read in the background and by Read
+    /// Metadata from Files.
+    #[test]
+    fn a_dng_with_its_own_xmp_and_an_exported_sidecar_gets_its_cameras_gps() -> Result<()> {
+        use crate::metadata::Location;
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().join("photos");
+        std::fs::create_dir(&folder)?;
+        let dng = crate::exif::gps_fixture::tiff_with_xmp(
+            &crate::exif::gps_fixture::coordinates(
+                "N",
+                [(40, 1), (42, 1), (873, 100)],
+                "W",
+                [(73, 1), (59, 1), (3525, 100)],
+            ),
+            Some(b"<x:xmpmeta xmlns:x=\"adobe:ns:meta/\"><rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"><rdf:Description rdf:about=\"Leica Camera AG\" xmlns:xmp=\"http://ns.adobe.com/xap/1.0/\"><xmp:Rating>0</xmp:Rating></rdf:Description></rdf:RDF></x:xmpmeta>\0"),
+        );
+        let sidecar = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+          <rdf:Description rdf:about="" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+            crs:Version="18.5" crs:ProcessVersion="15.4" crs:Exposure2012="+0.35" crs:HasSettings="True"/>
+          <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/"
+            xmlns:digiKam="http://www.digikam.org/ns/1.0/" xmp:Rating="3" digiKam:PickLabel="1"/>
+          </rdf:RDF></x:xmpmeta>"#;
+        for name in ["a", "b"] {
+            std::fs::write(folder.join(format!("{name}.DNG")), &dng)?;
+            std::fs::write(folder.join(format!("{name}.xmp")), sidecar)?;
+        }
+        let path = directory.path().join("library.rawmakase");
+        Catalog::create(&path)?.add_folder(&folder)?;
+        let Opened { mut session, .. } = CatalogSession::open(&CatalogLocation::from(&path))?;
+        let id = |session: &CatalogSession, name: &str| {
+            session
+                .photos
+                .iter()
+                .find(|p| p.filename == name)
+                .unwrap()
+                .id
+        };
+        let (a, b) = (id(&session, "a.DNG"), id(&session, "b.DNG"));
+        // b's file was read before: as photos added by an earlier release.
+        session
+            .catalog
+            .record_capture_reads(&[(b, Some("2026-03-24T04:03:02.000".into()))], &[])?;
+        session.reload()?;
+        session.start_capture_times(|_| true);
+        let started = std::time::Instant::now();
+        while session.reading_capture_times() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            assert!(session.poll_capture_times().error.is_none());
+            std::thread::yield_now();
+        }
+        let near = |l: Option<Location>| {
+            matches!(l, Some(Location::At { lat, lon, .. })
+                if (lat - 40.702425).abs() < 1e-6 && (lon + 73.993125).abs() < 1e-6)
+        };
+        assert!(near(session.catalog.descriptive(a)?.location));
+        assert_eq!(session.catalog.descriptive(b)?.location, None);
+        // Read Metadata from Files' read of b gives the camera's.
+        let file = folder.canonicalize()?.join("b.DNG");
+        let (xmp, found) = read_file_metadata(&file);
+        assert_eq!(found, Default::default());
+        assert!(near(camera_location(xmp.as_ref(), &found, || {
+            exif_location(&file)
+        })));
         Ok(())
     }
 
@@ -325,7 +938,7 @@ mod tests {
             assert!(started.elapsed() < std::time::Duration::from_secs(10));
             let capture = session.poll_capture_times();
             assert!(capture.error.is_none());
-            dated.extend(capture.saved);
+            dated.extend(capture.saved.times);
             let info = session.poll_photo_info();
             assert!(info.error.is_none());
             infos += info.saved;
@@ -361,6 +974,112 @@ mod tests {
         // Tried once: not read again until asked to retry.
         session.start_capture_times(|_| true);
         assert!(!session.reading_capture_times());
+        Ok(())
+    }
+
+    #[test]
+    fn import_facts_get_the_exif_date_whatever_date_the_photo_has() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().join("photos");
+        std::fs::create_dir(&folder)?;
+        let dated = crate::export::exif::dated_file(true, "2024:03:02 10:00:01", "");
+        let size = dated.len() as i64;
+        std::fs::write(folder.join("a.jpg"), dated)?;
+        image::RgbImage::new(6, 4).save(folder.join("b.png"))?;
+        let path = directory.path().join("library.rawmakase");
+        Catalog::create(&path)?.add_folder(&folder)?;
+        let Opened { mut session, .. } = CatalogSession::open(&CatalogLocation::from(&path))?;
+        let id = |session: &CatalogSession, name: &str| {
+            session
+                .photos
+                .iter()
+                .find(|p| p.filename == name)
+                .unwrap()
+                .id
+        };
+        let (a, b) = (id(&session, "a.jpg"), id(&session, "b.png"));
+        // Added from a folder: its name and size, its EXIF still to read.
+        assert_eq!(
+            session.catalog.import_facts(a)?,
+            Some(("a.jpg".into(), None, Some(size), false))
+        );
+        // A date from elsewhere (XMP, the user) is not the file's EXIF.
+        session
+            .catalog
+            .fill_capture_times(&[(a, "2020-01-01T00:00:00.000".into())])?;
+        session.reload()?;
+        session.start_capture_times(|_| true);
+        let mut saved = Vec::new();
+        let started = std::time::Instant::now();
+        while session.reading_capture_times() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            let capture = session.poll_capture_times();
+            assert!(capture.error.is_none());
+            saved.extend(capture.saved.times);
+            std::thread::yield_now();
+        }
+        assert!(saved.is_empty(), "{saved:?}");
+        let photo = session.photos.iter().find(|p| p.id == a).unwrap();
+        assert_eq!(photo.captured, "2020-01-01T00:00:00.000");
+        assert_eq!(
+            session.catalog.import_facts(a)?,
+            Some((
+                "a.jpg".into(),
+                Some("2024-03-02T10:00:01.000".into()),
+                Some(size),
+                true
+            ))
+        );
+        // A file with no date is read once: it has none.
+        let (_, captured, _, read) = session.catalog.import_facts(b)?.unwrap();
+        assert_eq!((captured, read), (None, true));
+        assert!(session.catalog.photos_to_read_exif_capture()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_undated_copy_of_a_dated_master_shows_the_date_its_file_gives() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let folder = directory.path().join("photos");
+        std::fs::create_dir(&folder)?;
+        std::fs::write(
+            folder.join("a.jpg"),
+            crate::export::exif::dated_file(true, "2024:03:02 10:00:01", ""),
+        )?;
+        let path = directory.path().join("library.rawmakase");
+        Catalog::create(&path)?.add_folder(&folder)?;
+        let Opened { mut session, .. } = CatalogSession::open(&CatalogLocation::from(&path))?;
+        let a = session.photos[0].id;
+        let copy = session.catalog.create_virtual_copy(a)?;
+        // The master dated since (by its XMP), its copy not.
+        session.catalog_mut_for_tests().db_for_tests().execute(
+            "UPDATE photos SET captured='2020-01-01T00:00:00.000' WHERE id=?",
+            [a.0],
+        )?;
+        session.reload()?;
+        session.start_capture_times(|_| true);
+        let mut saved = Vec::new();
+        let started = std::time::Instant::now();
+        while session.reading_capture_times() {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10));
+            saved.extend(session.poll_capture_times().saved.times);
+            std::thread::yield_now();
+        }
+        let captured = |session: &CatalogSession, id| {
+            session
+                .photos
+                .iter()
+                .find(|p| p.id == id)
+                .unwrap()
+                .captured
+                .clone()
+        };
+        // As the catalog has them, so the Library sorts them again.
+        assert_eq!(captured(&session, a), "2020-01-01T00:00:00.000");
+        assert_eq!(captured(&session, copy), "2024-03-02T10:00:01.000");
+        assert!(!saved.is_empty());
+        session.reload()?;
+        assert_eq!(captured(&session, copy), "2024-03-02T10:00:01.000");
         Ok(())
     }
 
@@ -500,11 +1219,11 @@ mod tests {
         std::fs::write(&cr3, dated_cr3("2024:03:02 10:00:01", "12"))?;
         std::fs::write(&crw, dated_crw(1_083_408_238))?;
         assert_eq!(
-            file_capture_time(&cr3).as_deref(),
+            crate::file_info::capture_time(&cr3).as_deref(),
             Some("2024-03-02T10:00:01.120")
         );
         assert_eq!(
-            file_capture_time(&crw).as_deref(),
+            crate::file_info::capture_time(&crw).as_deref(),
             Some("2004-05-01T10:43:58.000")
         );
         Ok(())
@@ -531,8 +1250,9 @@ mod tests {
         std::fs::write(folder.join("own.CR3"), camera_raw(Container::Cr3, own))?;
         let none = camera(vec![Field::ascii(tag::MAKE, "Canon")]);
         std::fs::write(folder.join("none.CR3"), camera_raw(Container::Cr3, none))?;
-        let mut catalog = Catalog::create(&directory.path().join("Photos.rawmakase"))?;
-        let defaults = photo_defaults(crate::catalog::MetadataDefaults {
+        let mut catalog =
+            crate::environment::catalogs().create(&directory.path().join("Photos.rawmakase"))?;
+        let defaults = crate::catalog::NewPhotoDefaults::new(crate::catalog::MetadataDefaults {
             creator: "Default Creator".into(),
             copyright: "© Default".into(),
         });
@@ -571,8 +1291,9 @@ mod tests {
         cr3.extend(body);
         let file = folder.join("rated.CR3");
         std::fs::write(&file, cr3)?;
-        let mut catalog = Catalog::create(&directory.path().join("Photos.rawmakase"))?;
-        catalog.add_folder_with(&folder, &photo_defaults(Default::default()))?;
+        let mut catalog =
+            crate::environment::catalogs().create(&directory.path().join("Photos.rawmakase"))?;
+        catalog.add_folder_with(&folder, &Default::default())?;
         let photo = catalog.photos()?.into_iter().next().expect("added");
         assert_eq!(photo.rating, 3);
         let title = crate::metadata::Value::Set(crate::metadata::LangAlt::new("Rated in camera"));
@@ -695,12 +1416,13 @@ mod tests {
         assert_eq!(session.ensure_quick_collection()?, quick);
         assert!(session.collection_photos[&quick].is_empty());
         let members = session.change_collection(quick, &[a], &[])?;
-        assert!(members.contains(&a));
+        assert_eq!(members.added.len(), 1);
+        assert!(session.collection_photos[&quick].contains(&a));
         assert!(session.catalog.collection_photos()?[&quick].contains(&a));
         session.change_collection(quick, &[], &[a])?;
         assert!(session.collection_photos[&quick].is_empty());
 
-        let copy = session.create_virtual_copy(a)?.value;
+        let copy = session.create_virtual_copy(a, None)?.value;
         session.rename_copy(copy, " B&W ")?;
         let named = |photos: &[Photo]| {
             photos
@@ -732,15 +1454,15 @@ mod tests {
         )?;
         assert!(change.listed.is_ok());
         assert_ne!(change.before, change.after);
-        assert_eq!(session.photos[0].keywords, "Kraków");
+        assert_eq!(session.photos[0].keywords, ["Kraków < Places"]);
         // Undone: the lists follow the catalog back.
-        session.restore_descriptive(&change.before, &[(a, 3, -1, "Blue".into())])?;
-        assert_eq!(session.photos[0].keywords, "");
+        session.restore_descriptive(&change.before, &change.after, &[(a, 3, -1, "Blue".into())])?;
+        assert!(session.photos[0].keywords.is_empty());
         assert_eq!(session.photos[0].rating, 3);
         assert_eq!(session.catalog.photos()?[0].label, "Blue");
         assert_eq!(session.catalog.metadata_snapshot(&[a])?, change.before);
 
-        let copy = session.create_virtual_copy(a)?.value;
+        let copy = session.create_virtual_copy(a, None)?.value;
         assert!(session.photos.iter().any(|p| p.id == copy));
         session.set_copy_as_master(copy)?;
         assert_eq!(

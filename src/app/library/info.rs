@@ -1,9 +1,9 @@
 //! The Library's right panel: Quick Develop and the selected photo's metadata.
 use super::rows::{ROW, caption_at, paint_truncated, value_at};
 use super::{Action, Library};
-use crate::app::design::{Tone, space};
-use crate::app::theme;
-use crate::app::widgets::section;
+use crate::app::ui::design::{Tone, space};
+use crate::app::ui::theme;
+use crate::app::ui::widgets::{HeaderButton, section, section_with};
 use crate::catalog::{Photo, PhotoId};
 use crate::metadata::PhotoInfo;
 use eframe::egui::{self, Vec2};
@@ -21,11 +21,15 @@ impl Library {
         ui.spacing_mut().item_spacing.y = 0.;
         let photo = self.selected().and_then(|id| self.photo(id)).cloned();
         let info = self.active_info();
+        let copy = photo
+            .as_ref()
+            .and_then(|p| self.editable_preview(p.id))
+            .map(super::cell::CopyState::of);
         egui::ScrollArea::vertical()
             .id_salt("library-info")
             .auto_shrink(false)
             .show(ui, |ui| {
-                section(ui, "Quick Develop", false, |ui| {
+                section(ui, "Quick Develop", |ui| {
                     let refusal = photo.as_ref().and_then(|p| self.shown_refusal(p));
                     let open = ui
                         .add_enabled(
@@ -51,6 +55,15 @@ impl Library {
                         Some(super::Refusal::Offline) => {
                             "Offline: relink its folder to edit".into()
                         }
+                        Some(super::Refusal::Copy(super::Unusable::OutOfDate)) => {
+                            "Offline: its editable preview is out of date".into()
+                        }
+                        Some(super::Refusal::Copy(_)) => {
+                            "Offline: its editable preview can't be used".into()
+                        }
+                        None if photo.as_ref().is_some_and(|p| !self.is_available(&p.path)) => {
+                            "Offline: edits its editable preview".into()
+                        }
                         Some(super::Refusal::Unsupported { reason, .. }) => {
                             format!("{reason} images can't be edited in Develop")
                         }
@@ -63,7 +76,7 @@ impl Library {
                     quick(ui);
                     ui.add_space(space::XS);
                 });
-                section(ui, "Metadata", false, |ui| {
+                section(ui, "Metadata", |ui| {
                     match &photo {
                         Some(p) => {
                             // In Loupe and Compare, as for their keys, only the
@@ -101,6 +114,7 @@ impl Library {
                         }
                     }
                     self.metadata_fields(ui);
+                    let mut edit_time = false;
                     for (key, value, hover) in [
                         (
                             "Folder",
@@ -119,18 +133,47 @@ impl Library {
                         ("ISO Speed", text(PhotoInfo::iso_text), None),
                         ("Camera", text(|i| i.camera.clone()), None),
                         ("Lens", text(|i| i.lens.clone()), None),
+                        (
+                            "Editable Preview",
+                            copy.map(|copy| match copy {
+                                super::cell::CopyState::UpToDate => "Up to date",
+                                super::cell::CopyState::OutOfDate => "Out of date",
+                            })
+                            .unwrap_or_default()
+                            .to_string(),
+                            copy.map(|copy| copy.text().to_string()),
+                        ),
                     ] {
-                        let response = metadata_row(ui, key, &value);
+                        let response = if key == "Capture Time" && photo.is_some() {
+                            let (response, edit) = capture_time_row(ui, &value);
+                            edit_time |= edit;
+                            response
+                        } else {
+                            metadata_row(ui, key, &value)
+                        };
                         if let Some(hover) = hover {
                             response.on_hover_text(hover);
                         } else if !value.is_empty() {
                             response.on_hover_text(value);
                         }
                     }
+                    if edit_time {
+                        self.edit_capture_time(self.selected_ids());
+                    }
                 });
-                section(ui, "Keywording", false, |ui| {
+                section(ui, "Keywording", |ui| {
                     self.keyword_fields(ui);
+                    self.keyword_set_section(ui);
                 });
+                let create = section_with(
+                    ui,
+                    "Keyword List",
+                    HeaderButton::Add("Create Keyword Tag…"),
+                    |ui| self.keyword_list(ui),
+                );
+                if create {
+                    self.ask_to_create_keyword(None);
+                }
             });
         action
     }
@@ -143,7 +186,8 @@ impl Library {
         whole_selection: bool,
     ) -> bool {
         if let Some(photo) = self.photo(id).cloned()
-            && let Some(edit) = crate::app::photo_metadata::controls(ui, &photo, &self.labels())
+            && let Some(edit) =
+                crate::app::library::photo_metadata::controls(ui, &photo, &self.labels())
         {
             let ids = if whole_selection && self.selection.selected.contains(&id) {
                 self.selected_ids()
@@ -179,6 +223,51 @@ fn metadata_row(ui: &mut egui::Ui, key: &str, value: &str) -> egui::Response {
         !value.is_empty(),
     );
     response
+}
+/// The Capture Time row, with Lightroom's button beside the value that opens
+/// Edit Capture Time for the selection; whether it was clicked.
+fn capture_time_row(ui: &mut egui::Ui, value: &str) -> (egui::Response, bool) {
+    const BUTTON: f32 = 16.;
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW), egui::Sense::hover());
+    caption_at(ui, rect, "Capture Time");
+    let mut text = rect;
+    text.max.x -= BUTTON + space::XS;
+    value_at(
+        ui,
+        text,
+        if value.is_empty() { "—" } else { value },
+        !value.is_empty(),
+    );
+    let button = egui::Rect::from_center_size(
+        egui::pos2(rect.right() - BUTTON / 2., rect.center().y),
+        Vec2::splat(BUTTON),
+    );
+    let click = ui
+        .interact(
+            button,
+            ui.id().with("edit-capture-time"),
+            egui::Sense::click(),
+        )
+        .on_hover_text("Edit Capture Time…")
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    click.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Edit Capture Time…")
+    });
+    let palette = theme::palette(ui.ctx());
+    let tone = if click.hovered() || click.has_focus() {
+        Tone::STRONG
+    } else {
+        Tone::MUTED
+    };
+    crate::app::ui::icons::paint_at(
+        ui.painter(),
+        crate::app::ui::icons::Icon::Edit,
+        button.center(),
+        12.,
+        palette.tone(tone),
+    );
+    (response, click.clicked())
 }
 /// One truncated line of secondary text at a fixed height.
 fn info_text(ui: &mut egui::Ui, text: &str) {

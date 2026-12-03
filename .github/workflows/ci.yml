@@ -6,8 +6,6 @@ on:
     paths-ignore:
       - 'website/**'
       - '.github/workflows/website.yml'
-      - 'stats/**'
-      - '.github/workflows/stats.yml'
       - '.github/workflows/codeql.yml'
       - '.github/triage.yml'
       - '.github/workflows/triage.yml'
@@ -17,8 +15,6 @@ on:
     paths-ignore:
       - 'website/**'
       - '.github/workflows/website.yml'
-      - 'stats/**'
-      - '.github/workflows/stats.yml'
       - '.github/workflows/codeql.yml'
       - '.github/triage.yml'
       - '.github/workflows/triage.yml'
@@ -58,11 +54,13 @@ jobs:
     steps:
       # rustup replaces Arch's rolling rust package: the lints a clippy release
       # adds would otherwise break the lint job on an ordinary day. rustup
-      # conflicts with the rust package, so it takes its place here.
+      # conflicts with the rust package, so it takes its place here. libheif
+      # (with its built-in HEVC decoder) lets the HEIC pixel tests run here;
+      # the Ubuntu jobs have none and skip them.
       - name: Install dependencies
         run: >-
           pacman -Syu --noconfirm --needed
-          rustup git pkgconf desktop-file-utils perl-image-exiftool
+          rustup git pkgconf desktop-file-utils perl-image-exiftool libheif
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source-ref || github.sha }}
@@ -87,22 +85,54 @@ jobs:
           rustup toolchain install "$msrv" --profile minimal
           cargo +"$msrv" check --locked --all-targets
       - run: cargo fmt --check
-      # The model, file formats, the catalog, the protocol crate and the standalone
-      # client build without the RAW decoders, wgpu or GUI, and the renderer
-      # without the RAW decoders or GUI; fmt above covers the whole workspace.
-      - name: Check the model, file formats, catalog, renderer, control protocol, remote worker and client
+      # The model, file formats, the catalog, the protocol crate, the standalone
+      # client and the extension protocol, SDK, host and cargo-rawmakase build
+      # without the RAW decoders, wgpu or GUI, and the renderer without the RAW
+      # decoders or GUI; fmt above covers the whole workspace.
+      # The tests build every target but the examples, which only link the app
+      # again (clippy --all-targets checks them); the doctests run after them.
+      - name: Check the model, file formats, catalog, renderer, control protocol, remote worker, client and extension crates
         run: |
-          cargo clippy --locked --all-targets -p rawmakase-tiff -p rawmakase-raw -p rawmakase-model -p rawmakase-interop -p rawmakase-catalog -p rawmakase-engine -p rawmakase-protocol -p rawmakase-remote -p rawmakase-ctl -- -D warnings
-          cargo test --locked -p rawmakase-model --all-features
-          cargo test --locked -p rawmakase-tiff -p rawmakase-raw -p rawmakase-interop -p rawmakase-catalog -p rawmakase-engine
-          cargo test --locked -p rawmakase-protocol -p rawmakase-remote -p rawmakase-ctl
+          cargo clippy --locked --all-targets -p rawmakase-cancel -p rawmakase-pack -p rawmakase-core -p rawmakase-fs -p rawmakase-tiff -p rawmakase-raw -p rawmakase-model -p rawmakase-interop -p rawmakase-editing -p rawmakase-catalog -p rawmakase-engine -p rawmakase-protocol -p rawmakase-remote -p rawmakase-ctl -p rawmakase-mcp -p rawmakase-extension-protocol -p rawmakase-extension -p rawmakase-extensions -p cargo-rawmakase -p rawmakase-example -p rawmakase-midi -- -D warnings
+          cargo test --locked --lib --bins --tests -p rawmakase-model --all-features
+          cargo test --locked --doc -p rawmakase-model --all-features
+          cargo test --locked --lib --bins --tests -p rawmakase-cancel -p rawmakase-pack -p rawmakase-core -p rawmakase-fs -p rawmakase-tiff -p rawmakase-raw -p rawmakase-interop -p rawmakase-editing -p rawmakase-catalog -p rawmakase-engine
+          cargo test --locked --doc -p rawmakase-cancel -p rawmakase-pack -p rawmakase-core -p rawmakase-fs -p rawmakase-tiff -p rawmakase-raw -p rawmakase-interop -p rawmakase-editing -p rawmakase-catalog -p rawmakase-engine
+          # The library without its optional parts, which neither reference app
+          # builds, and with each of them alone.
+          cargo clippy --locked --all-targets -p rawmakase-core --no-default-features -- -D warnings
+          cargo test --locked --lib --tests -p rawmakase-core --no-default-features
+          for part in edit export ai-denoise; do
+            cargo check --locked --all-targets -p rawmakase-core --no-default-features --features "$part"
+          done
+          cargo clippy --locked --all-targets -p rawmakase-core --features ai-denoise -- -D warnings
+          cargo test --locked --lib --tests -p rawmakase-core --features ai-denoise
+          # The library with each GPU backend alone and with all three. The
+          # runner has no GPU: its renderers fall back to the CPU, and the GPU's
+          # own tests are ignored.
+          for gpu in gpu-metal gpu-vulkan gpu-dx12; do
+            cargo check --locked --all-targets -p rawmakase-core --features "$gpu"
+          done
+          cargo clippy --locked --all-targets -p rawmakase-core --features gpu-metal,gpu-vulkan,gpu-dx12 -- -D warnings
+          cargo test --locked --lib --tests -p rawmakase-core --features gpu-metal,gpu-vulkan,gpu-dx12
+          cargo test --locked --lib --bins --tests -p rawmakase-protocol -p rawmakase-remote -p rawmakase-ctl -p rawmakase-mcp -p rawmakase-extension-protocol -p rawmakase-extension -p rawmakase-extensions -p cargo-rawmakase -p rawmakase-example -p rawmakase-midi
+          cargo test --locked --doc -p rawmakase-protocol -p rawmakase-remote -p rawmakase-ctl -p rawmakase-mcp -p rawmakase-extension-protocol -p rawmakase-extension -p rawmakase-extensions -p cargo-rawmakase -p rawmakase-example -p rawmakase-midi
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # The app's tests run `rawmakase mcp`, which runs this program from
+      # beside it in target/debug, and the MIDI and AI masks programs found
+      # there.
+      - run: cargo build --locked -p rawmakase-mcp -p rawmakase-midi -p rawmakase-ai-masks
       # Tests that need private RAW files, camera profiles or a GPU are #[ignore]d.
       # exiftool reads exported metadata back as an independent reader; Arch
       # installs it in vendor_perl, outside PATH.
-      - run: PATH="/usr/bin/vendor_perl:$PATH" cargo test --locked -p rawmakase -p rawmakase-decode -p rawmakase-export
+      # libheif, installed above, decodes the HEIC pixel tests, which fail
+      # here rather than skip without it.
+      - run: |
+          PATH="/usr/bin/vendor_perl:$PATH" cargo test --locked --lib --bins --tests -p rawmakase -p rawmakase-decode -p rawmakase-denoise -p rawmakase-export -p rawmakase-hdr-merge -p rawmakase-install -p rawmakase-selection -p rawmakase-ai-masks
+          cargo test --locked --doc -p rawmakase -p rawmakase-decode -p rawmakase-denoise -p rawmakase-export -p rawmakase-hdr-merge -p rawmakase-install -p rawmakase-selection -p rawmakase-ai-masks
         env:
           RAWMAKASE_REQUIRE_EXIFTOOL: "1"
+          RAWMAKASE_REQUIRE_HEIF: "1"
       - name: Validate desktop entry
         run: desktop-file-validate packaging/applications/rawmakase.desktop
 
@@ -125,8 +155,15 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.source-ref }}
+      # The app's tests run `rawmakase mcp`, which runs this program from
+      # beside it in target/debug, and the MIDI and AI masks programs found
+      # there.
+      # Every target but the examples, as in the lint job, then the doctests.
       - name: Test
-        run: cargo test --locked --workspace
+        run: |
+          cargo build --locked -p rawmakase-mcp -p rawmakase-midi -p rawmakase-ai-masks
+          cargo test --locked --workspace --lib --bins --tests
+          cargo test --locked --workspace --doc
 
   check-windows:
     name: Test on Windows
@@ -166,8 +203,20 @@ jobs:
           "TMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
           "TEMP=$env:RUNNER_TEMP" >> $env:GITHUB_ENV
       # Tests that need private RAW files, camera profiles or a GPU are #[ignore]d.
+      # The app's tests run `rawmakase mcp`, which runs rawmakase-mcp from
+      # beside it in target/debug, and the MIDI program found there.
+      # Every target but the examples, as in the lint job, then the doctests.
+      # PowerShell goes on after a program fails, so each exit code is checked.
+      # Not Git's bash: the extension programs the app's tests start (the test
+      # binary itself) exited at once when the tests ran from it.
       - if: steps.source.outputs.windows == 'true'
-        run: cargo test --locked --workspace
+        run: |
+          cargo build --locked -p rawmakase-mcp -p rawmakase-midi -p rawmakase-ai-masks
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --lib --bins --tests
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked --workspace --doc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
   # Without this job the macOS-only code is compiled for the first time by
   # release.yml, after the release commit is already on main, so a macOS-only
@@ -191,7 +240,30 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && !inputs.source-ref }}
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Tests that need private RAW files, camera profiles or a GPU are #[ignore]d.
-      - run: cargo test --locked --workspace
+      # The app's tests run `rawmakase mcp`, which runs rawmakase-mcp from
+      # beside it in target/debug, and the MIDI program found there.
+      # Every target but the examples, as in the lint job, then the doctests.
+      - run: |
+          cargo build --locked -p rawmakase-mcp -p rawmakase-midi -p rawmakase-ai-masks
+          cargo test --locked --workspace --lib --bins --tests
+          cargo test --locked --workspace --doc
+      # The library compiles for iPadOS and iOS (docs/embedding-plan.md, steps
+      # 6 and 8): with its default features, none, and Metal, the GPU backend
+      # Apple's systems have, with AI Denoise; AI Denoise's crate; and the
+      # crates an iPad app uses beside the library, by path until the library's
+      # `catalog` and `install` features come: the catalog, the selection
+      # models and the installer, whose `ring` has C that needs Xcode's
+      # compilers.
+      - name: The library for iOS
+        run: |
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+          for target in aarch64-apple-ios aarch64-apple-ios-sim; do
+            cargo check --locked --target "$target" -p rawmakase-core --all-targets
+            cargo check --locked --target "$target" -p rawmakase-core --all-targets --no-default-features
+            cargo check --locked --target "$target" -p rawmakase-core --all-targets --features gpu-metal,ai-denoise
+            cargo check --locked --target "$target" -p rawmakase-denoise
+            cargo check --locked --target "$target" -p rawmakase-catalog -p rawmakase-selection -p rawmakase-install
+          done
 
   package:
     name: Build, install and run Arch package
@@ -222,7 +294,7 @@ jobs:
           # Build the -git recipe from this checkout rather than the published repository.
           sed -i "s|git+https://github.com/jordanwegener/rawmakase-public.git|git+file://$GITHUB_WORKSPACE|" packaging/arch/rawmakase-git/PKGBUILD
           sed -i "s|export CARGO_TARGET_DIR=target|export CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target-arch|" packaging/arch/rawmakase-git/PKGBUILD
-          sed -i "s|make install DESTDIR|make install BIN=$GITHUB_WORKSPACE/target-arch/release/rawmakase DESTDIR|" packaging/arch/rawmakase-git/PKGBUILD
+          sed -i "s|make install DESTDIR|make install BIN=$GITHUB_WORKSPACE/target-arch/release/rawmakase MCP_BIN=$GITHUB_WORKSPACE/target-arch/release/rawmakase-mcp MIDI_BIN=$GITHUB_WORKSPACE/target-arch/release/rawmakase-midi AI_MASKS_BIN=$GITHUB_WORKSPACE/target-arch/release/rawmakase-ai-masks DESTDIR|" packaging/arch/rawmakase-git/PKGBUILD
           # The tests already run in the lint job; --nocheck skips a second full build.
           su builder -c "export CARGO_HOME='$HOME/.cargo' && git config --global --add safe.directory '*' && cd packaging/arch/rawmakase-git && makepkg --noconfirm --nocheck"
           namcap packaging/arch/rawmakase-git/PKGBUILD packaging/arch/rawmakase-git/*.pkg.tar.zst
@@ -236,12 +308,90 @@ jobs:
           if grep -q '^_ortver=' packaging/arch/rawmakase-git/PKGBUILD; then
             python -c "import ctypes; ctypes.CDLL('/usr/lib/rawmakase/libonnxruntime.so')"
           fi
+          # The bundled extensions' programs, in sources that ship them:
+          # installed by the package and by `make install`, MCP's found by
+          # `rawmakase mcp`, which completes an MCP initialize, in the folder
+          # where the app looks for MIDI's and AI masks' too, and removed by
+          # `make uninstall`.
+          if [ -f extensions/mcp/rawmakase-extension.toml ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+            programs=(rawmakase-mcp)
+            make_programs=(MCP_BIN=target-arch/release/rawmakase-mcp)
+            if [ -f extensions/midi/rawmakase-extension.toml ]; then
+              programs+=(rawmakase-midi)
+              make_programs+=(MIDI_BIN=target-arch/release/rawmakase-midi)
+            fi
+            if [ -f extensions/ai-masks/rawmakase-extension.toml ]; then
+              programs+=(rawmakase-ai-masks)
+              make_programs+=(AI_MASKS_BIN=target-arch/release/rawmakase-ai-masks)
+            fi
+            python packaging/check_programs.py /usr/bin/rawmakase "${programs[@]/#//usr/lib/rawmakase/}" --arch "$(uname -m)" --version "$version"
+            staged="$RUNNER_TEMP/make-install"
+            make install DESTDIR="$staged" PREFIX=/usr BIN=target-arch/release/rawmakase "${make_programs[@]}"
+            python packaging/check_programs.py "$staged/usr/bin/rawmakase" "${programs[@]/#/$staged/usr/lib/rawmakase/}" --arch "$(uname -m)" --version "$version"
+            make uninstall DESTDIR="$staged" PREFIX=/usr
+            test ! -e "$staged/usr/bin/rawmakase"
+            test ! -e "$staged/usr/lib/rawmakase"
+          fi
+
+  docs:
+    name: Documentation
+    # rustdoc warnings fail this job, among them a link in any item's docs,
+    # private ones included, that no longer resolves. Private items are
+    # documented, so a public item's link to a private one resolves and is
+    # allowed. Linux with every feature: items only built for Windows or macOS
+    # are not documented here (`make check` documents the macOS ones).
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libvulkan1 libxkbcommon-dev libwayland-dev
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.source-ref }}
+      - run: cargo doc --workspace --all-features --no-deps --locked --document-private-items
+        env:
+          RUSTDOCFLAGS: -D warnings -A rustdoc::private_intra_doc_links
+
+  public-api:
+    name: Library's public items
+    # The library's public items, listed by cargo-public-api, are compared with
+    # crates/rawmakase-core/public-api.txt, and every type an item names must be
+    # one an app can name from the library (scripts/public-api.py). rustdoc's
+    # JSON is a nightly's: the one the script names, which the pinned
+    # cargo-public-api reads.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup toolchain install "$(sed -n 's/^NIGHTLY = "\(.*\)"$/\1/p' scripts/public-api.py)" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.source-ref }}
+      - run: cargo install cargo-public-api --version 0.52.0 --locked
+      - run: python3 scripts/public-api.py
 
   dependencies:
     name: Module dependencies
     # scripts/deps-allowed.txt lists the dependencies between top-level modules;
     # a new one, a listed one the code no longer has, a cycle, or a chain that
-    # scripts/deps-closures.txt forbids fails this job.
+    # scripts/deps-closures.txt forbids fails this job, as does a workspace crate
+    # depending on one scripts/deps-crates.txt forbids.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -250,14 +400,14 @@ jobs:
           ref: ${{ inputs.source-ref || github.sha }}
       - run: python3 scripts/check-public-release.py
       - run: python3 scripts/deps.py check
-      - name: Verify generated Shadows calibration
-        run: python3 scripts/corpus/shadow-context.py --check
+      - run: python3 scripts/test_ambient.py
       - name: Camera calibration and comparison checks
         run: |
           python3 -m venv /tmp/rawmakase-parity-tests
           /tmp/rawmakase-parity-tests/bin/pip install numpy pillow
           /tmp/rawmakase-parity-tests/bin/python -m unittest discover -s scripts/cameras
           /tmp/rawmakase-parity-tests/bin/python -m unittest discover -s scripts/corpus
+          /tmp/rawmakase-parity-tests/bin/python -m unittest discover -s scripts/film-looks
 
   crates:
     name: Crates without native libraries
@@ -283,10 +433,60 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
+      # Only pushes to main save caches, as in the other jobs. The cached
+      # dependencies are built here, where LibRaw and Little CMS are missing.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.source-ref }}
       - run: scripts/crate-closures.sh
-      - run: cargo test --locked -p rawmakase-model --all-features
-      - run: cargo test --locked -p rawmakase-tiff -p rawmakase-raw -p rawmakase-interop -p rawmakase-catalog -p rawmakase-engine -p rawmakase-protocol
-      - run: cargo test --locked -p rawmakase-decode
+      # Every target but the examples, as in the lint job, then the doctests.
+      - run: |
+          cargo test --locked --lib --bins --tests -p rawmakase-model --all-features
+          cargo test --locked --doc -p rawmakase-model --all-features
+      - run: |
+          cargo test --locked --lib --bins --tests -p rawmakase-cancel -p rawmakase-pack -p rawmakase-core -p rawmakase-fs -p rawmakase-tiff -p rawmakase-raw -p rawmakase-interop -p rawmakase-editing -p rawmakase-catalog -p rawmakase-engine -p rawmakase-protocol
+          cargo test --locked --doc -p rawmakase-cancel -p rawmakase-pack -p rawmakase-core -p rawmakase-fs -p rawmakase-tiff -p rawmakase-raw -p rawmakase-interop -p rawmakase-editing -p rawmakase-catalog -p rawmakase-engine -p rawmakase-protocol
+      - run: |
+          cargo test --locked --lib --bins --tests -p rawmakase-decode
+          cargo test --locked --doc -p rawmakase-decode
+
+  examples:
+    name: Reference apps
+    # examples/embed, the library used from Rust with no interface, a
+    # workspace of its own with its own lock file, as a stranger's app would
+    # be (docs/embedding-plan.md, "Reference apps"): formatted, linted and
+    # tested apart from the app's, its export compared with the desktop's
+    # `rawmakase render`, which is built first. The two apps with an interface
+    # are checked by workflows of their own, on the pull requests that change
+    # them or the library crate (electron-example.yml, swift-example.yml).
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.source-ref || github.sha }}
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libvulkan1 libxkbcommon-dev libwayland-dev
+      - name: Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            examples/embed
+          save-if: ${{ github.ref == 'refs/heads/main' && !inputs.source-ref }}
+      - name: The desktop's binary, which an export is compared with
+        run: cargo build --locked --bin rawmakase
+      - name: examples/embed
+        working-directory: examples/embed
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked -- --include-ignored
 
   postgres:
     name: Portable catalog SQL
@@ -332,4 +532,4 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.source-ref || github.sha }}
-      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+      - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4

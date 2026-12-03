@@ -8,7 +8,7 @@
 //! Sources: TIFF 6, ExifTool's PhaseOne tag documentation, and our own
 //! measurements against LibRaw's output and Adobe DNG Converter's on our
 //! files: the visible area is the image area, an odd left or top edge
-//! moved in by one; the colour filter at the sensor's corner is red first
+//! moved in by one; the color filter at the sensor's corner is red first
 //! (`compat-observed` rows give the older backs'); black is BlackLevel (0
 //! without one), white 65535, Adobe DNG Converter's WhiteLevel for every
 //! Phase One file. The black offsets per row and per column the block may
@@ -21,7 +21,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::phase_one as notes;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// Where the Phase One block is in the file.
 const BLOCK: u64 = 8;
@@ -141,7 +141,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &IiqPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
     let (at, size) = plan.data;
@@ -179,7 +179,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: [plan.black; 4],
         black_pattern: (0, 0, Vec::new()),
@@ -189,14 +189,15 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::container::test_tiff::{ascii, tiff};
+    use std::sync::atomic::AtomicBool;
 
     /// A little-endian IIQ by `model` of 4 × 2 samples in `format`: rows of
     /// literal 16-bit values (rows narrower than eight columns are all
     /// literals), the image area from column 1, and a quarter turn.
-    fn iiq(model: &str, format: u32, rows: [[u16; 4]; 2]) -> Vec<u8> {
+    pub(crate) fn iiq(model: &str, format: u32, rows: [[u16; 4]; 2]) -> Vec<u8> {
         let mut data = Vec::new();
         for r in rows {
             for pair in r.chunks(2) {
@@ -234,7 +235,7 @@ mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
     }
 
@@ -248,7 +249,7 @@ mod tests {
             ("Phase One", "IQ3 100MP")
         );
         // IIQ L of 14 bits: values times 4.
-        assert_eq!(s.data, [4, 8, 12, 16, 0xfffc, 20, 24, 28]);
+        assert_eq!(s.data.u16s(), [4, 8, 12, 16, 0xfffc, 20, 24, 28]);
         // The image area's odd left edge moves in by one.
         assert_eq!((info.margins, info.width, info.height), ([2, 0], 1, 2));
         assert_eq!(s.area, [2, 0, 1, 2]);
@@ -256,11 +257,11 @@ mod tests {
         assert_eq!((s.black, s.white), ([0; 4], 0xffff));
         // L16 keeps its values, the first IIQ S curves those below 256.
         let (_, s) = decode(&iiq("IQ3 100MP", 8, rows)).unwrap();
-        assert_eq!(s.data[..4], [1, 2, 3, 4]);
+        assert_eq!(s.data.u16s()[..4], [1, 2, 3, 4]);
         let (info, s) = decode(&iiq("IQ3 100MP", 5, rows)).unwrap();
         assert_eq!(info.variant, Variant::IiqS);
-        assert_eq!(s.data[4], 0xfffc);
-        assert_eq!(s.data[0], 0);
+        assert_eq!(s.data.u16s()[4], 0xfffc);
+        assert_eq!(s.data.u16s()[0], 0);
         // An older back's filter comes from the camera table: GRBG at the
         // sensor's corner, seen from column 2.
         let (info, _) = decode(&iiq("P45+", 3, rows)).unwrap();
@@ -281,13 +282,13 @@ mod tests {
             let file = iiq("IQ3 100MP", format, rows);
             let info = crate::open(&file).unwrap();
             assert_eq!(
-                crate::decode(&info, &file, &AtomicBool::new(true)).unwrap_err(),
+                crate::decode(&info, &file, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
                 Error::Cancelled
             );
             for end in 0..file.len() {
                 let _ = decode(&file[..end]);
             }
-            let mut noisy = file.clone();
+            let mut noisy = file;
             for (i, b) in noisy.iter_mut().enumerate().skip(8) {
                 *b ^= (i * 7919 % 251) as u8;
             }

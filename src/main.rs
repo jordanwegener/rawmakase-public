@@ -1,12 +1,12 @@
 // A console subsystem puts the generic console icon on the Windows taskbar.
 // Command output still attaches to the parent console when there is one.
 #![cfg_attr(windows, windows_subsystem = "windows")]
-use anyhow::Result;
-mod mcp;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rawmakase::model::recipe::Recipe;
-use rawmakase::{camera_data, develop, export_settings::ExportOptions, raw};
-use std::{path::PathBuf, sync::atomic::AtomicBool, time::Instant};
+use rawmakase::{camera_data, develop, raw};
+use rawmakase_cancel::Cancel;
+use std::{path::Path, path::PathBuf, time::Instant};
 #[derive(Parser)]
 #[command(version, about = "A personal RAW photo editor")]
 struct Args {
@@ -21,12 +21,17 @@ enum Command {
     // The client crate has its own version; this command is part of the app.
     #[command(version = env!("CARGO_PKG_VERSION"))]
     Control(rawmakase_ctl::Cli),
-    /// Serve editing tools over MCP stdio, connected to the running desktop app.
-    Mcp(mcp::Cli),
-    /// Import Lightroom DCP and look XMP profiles and .cube LUTs (as looks), or the
-    /// folders holding them, into RAWmakase's profile library.
+    /// Serve editing tools over MCP stdio, connected to the running desktop app
+    /// (the bundled MCP extension, unless it is disabled in Preferences > Extensions).
+    Mcp {
+        /// Data folder of the running app; defaults to RAWMAKASE_DATA_DIR or the platform default.
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// Import Lightroom DCP and look XMP profiles and .cube and HaldCLUT .png LUTs
+    /// (as looks), or the folders holding them, into RAWmakase's profile library.
     ImportProfiles {
-        /// The colour space the .cube LUTs expect, as Camera Raw's Create Profile
+        /// The color space the LUTs expect, as Camera Raw's Create Profile
         /// asks; keep sRGB unless the LUT's maker says otherwise.
         #[arg(long, value_enum, default_value_t = LutSpace::Srgb)]
         lut_space: LutSpace,
@@ -42,6 +47,11 @@ enum Command {
     /// what is installed, installing, updating and removing them.
     #[command(subcommand)]
     Lensfun(LensfunCommand),
+    /// Extensions: what is installed, installing from a package file or a
+    /// GitHub repository, removing, enabling and disabling them, and checking
+    /// for updates.
+    #[command(subcommand)]
+    Extensions(ExtensionsCommand),
     ImportCatalog {
         source: PathBuf,
         output: PathBuf,
@@ -92,53 +102,80 @@ enum Command {
     /// say so.
     SystemInfo,
     /// Render one RAW with several XMP sidecars, developing it once: for comparisons
-    /// with Camera Raw. `jobs` is a JSON list of {"xmp", "output", "max_edge"}; existing
-    /// outputs are skipped.
-    RenderBatch {
-        input: PathBuf,
-        jobs: PathBuf,
-    },
+    /// with Camera Raw. `jobs` is a JSON list of {"xmp", "output", "max_edge",
+    /// "color_space"}; existing outputs are skipped. A job's `color_space` (srgb,
+    /// adobe-rgb or prophoto) replaces --color-space.
+    RenderBatch(rawmakase::render_command::RenderBatch),
+    /// Write a photo's thumbnail, made from what the file holds (a RAW's
+    /// embedded preview, a JPEG, PNG, TIFF or HEIC decoded), upright, without
+    /// developing it or reading lens profiles: a freedesktop thumbnailer's
+    /// `rawmakase thumbnail --size %s %i %o`. OUTPUT is encoded as its
+    /// extension says (png, jpg, jpeg, webp; PNG for any other) and replaced
+    /// if it exists.
     Thumbnail {
         input: PathBuf,
         output: PathBuf,
+        /// The long edge in pixels; never enlarged. Without it, the preview's
+        /// own size.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        size: Option<u32>,
     },
-    Render {
-        input: PathBuf,
-        /// Save the resolved rendering recipe for reproducible comparisons.
-        #[arg(long)]
-        save_recipe: Option<PathBuf>,
-        #[arg(long)]
-        profile: Option<PathBuf>,
-        #[arg(long)]
-        xmp: Option<PathBuf>,
-        output: PathBuf,
-        #[arg(long)]
-        exposure: Option<f32>,
-        #[arg(long, default_value_t = 0)]
-        max_edge: u32,
-        #[arg(long)]
-        fast: bool,
-        #[arg(long)]
-        overwrite: bool,
-        #[arg(long)]
-        recipe: Option<PathBuf>,
-        /// Apply Auto tone, as the Basic panel's Auto button does; white balance is kept.
-        /// Auto sets Exposure itself, so it cannot be combined with --exposure.
-        #[arg(long, conflicts_with = "exposure")]
-        auto: bool,
-        /// Apply Auto white balance, as the WB menu's Auto does (before --auto).
-        #[arg(long)]
-        auto_wb: bool,
-        /// Write the photo at a stage of the pipeline instead, as a 32-bit float TIFF
-        /// of linear ProPhoto RGB at full size (docs/scene-tone-stage.md).
-        #[arg(long, value_enum)]
-        tap: Option<Tap>,
-    },
+    Render(rawmakase::render_command::Render),
+    /// Merge a bracket of RAWs into one HDR DNG (linear raw, half-precision
+    /// floats), as Lightroom's Photo Merge > HDR does. Ctrl-C stops it without
+    /// writing anything.
+    MergeHdr(rawmakase::merge_command::MergeHdr),
+    /// Stitch overlapping RAWs into one panorama DNG (linear raw,
+    /// half-precision floats), as Lightroom's Photo Merge > Panorama does, or
+    /// only print its geometry (--solve-only). Ctrl-C stops it without
+    /// writing anything.
+    MergePano(rawmakase::pano_command::MergePano),
     /// Print each file's decode fingerprint as a line of JSON: what opening and
     /// unpacking it yields, for decode regression checks.
     Fingerprint {
         #[arg(required = true, num_args = 1..)]
         files: Vec<PathBuf>,
+    },
+    /// Development command: run AI Denoise (RawNIND UtNet2) on one RAW and print the
+    /// times and the fitted gain as JSON; optionally render it and the plain image.
+    Denoise {
+        input: PathBuf,
+        /// The model's folder (the installed model by default).
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// cpu, coreml or, on Apple Silicon, neural-engine (its model made from the ONNX
+        /// one the first time; the job falls back to coreml when that fails).
+        #[arg(long, default_value = "cpu")]
+        provider: String,
+        #[arg(long, default_value_t = 1.0)]
+        amount: f32,
+        #[arg(long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        plain_output: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        max_edge: u32,
+        #[arg(long)]
+        dump: Option<PathBuf>,
+        /// Read and write the user's AI Denoise cache.
+        #[arg(long)]
+        cache: bool,
+        /// Time Develop's renders while Amount moves (Fit view of this long edge, and a
+        /// 100% region).
+        #[arg(long)]
+        bench_fit: Option<u32>,
+        /// With --bench-fit: the baseline without AI Denoise.
+        #[arg(long)]
+        bench_plain: bool,
+        /// Write centre crops of the camera image (plain, AI, manual noise reduction)
+        /// to this folder, for phase 0's quality measures.
+        #[arg(long)]
+        camera_dump: Option<PathBuf>,
+        #[arg(long, default_value_t = 2048)]
+        camera_crop: u32,
+        /// Luminance noise reduction amounts (0–1) for --camera-dump.
+        #[arg(long, value_delimiter = ',')]
+        nr_luma: Vec<f32>,
     },
     /// Print each file's develop fingerprint as a line of JSON: the image each
     /// decode mode (full, half) makes, hashed, for decoder regression checks.
@@ -150,7 +187,7 @@ enum Command {
         floats: Option<PathBuf>,
     },
     /// Print each file's half-size check as a line of JSON: RAWmakase's
-    /// half-size decode against its full decode reduced (colour, detail) and
+    /// half-size decode against its full decode reduced (color, detail) and
     /// its time over the full develop's.
     HalfCheck {
         #[arg(required = true, num_args = 1..)]
@@ -175,6 +212,12 @@ enum Command {
         /// compare it with the camera's own (the no-matrix trial).
         #[arg(long)]
         drop_matrix: bool,
+        /// For a regression check: write each accepted fit's comparison with its JPEG
+        /// to <DIR>/<file name>/ (16-bit PNGs of the fitted render, the render it
+        /// replaces, the JPEG lined up on them and the look table's input, and the
+        /// table as floats).
+        #[arg(long, value_name = "DIR")]
+        dump: Option<PathBuf>,
     },
     Benchmark {
         input: PathBuf,
@@ -186,7 +229,7 @@ enum Command {
 fn parse_reference(json: &str) -> Result<rawmakase::half_check::Reference, String> {
     serde_json::from_str(json).map_err(|e| e.to_string())
 }
-/// An `import-profiles --lut-space`.
+/// `rawmakase lensfun`.
 #[derive(Subcommand)]
 enum LensfunCommand {
     /// The version installed, and where it came from.
@@ -203,6 +246,33 @@ enum LensfunCommand {
     Remove,
 }
 
+/// `rawmakase extensions`.
+#[derive(Subcommand)]
+enum ExtensionsCommand {
+    /// The extensions installed, with their version, source and state.
+    List,
+    /// Install an extension from a package file (.rmext) or from a GitHub
+    /// repository's releases (https://github.com/owner/repository). Asks first,
+    /// unless --yes: an extension runs with your permissions, and nothing
+    /// installed this way has been reviewed.
+    Install {
+        /// A package file or a repository's URL.
+        from: String,
+        /// Install without asking.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Uninstall an extension; its private data folder stays.
+    Remove { id: String },
+    /// Turn an extension on; a running RAWmakase notices on its next start.
+    Enable { id: String },
+    /// Turn an extension off; a running RAWmakase notices on its next start.
+    Disable { id: String },
+    /// Look for newer versions of the extensions installed from GitHub.
+    Check,
+}
+
+/// An `import-profiles --lut-space`.
 #[derive(Clone, Copy, Debug, clap::ValueEnum)]
 enum LutSpace {
     Srgb,
@@ -223,12 +293,6 @@ impl From<LutSpace> for rawmakase::camera_profiles::LutSpace {
         }
     }
 }
-/// A stage `render --tap` writes.
-#[derive(Clone, Copy, Debug, clap::ValueEnum)]
-enum Tap {
-    SceneInput,
-    SceneOutput,
-}
 /// A windows-subsystem program starts without a console, so commands run from
 /// a terminal would print nothing. Writes to that terminal instead, unless the
 /// output is already redirected to a file or pipe.
@@ -246,6 +310,55 @@ fn attach_console() {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
+}
+/// Ctrl-C for commands that stop cleanly when asked: the first sets a flag
+/// they watch, the second ends the process as Ctrl-C otherwise does.
+mod interrupt {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    /// The flag Ctrl-C sets from now on.
+    pub(super) fn flag() -> &'static AtomicBool {
+        install();
+        &INTERRUPTED
+    }
+
+    #[cfg(unix)]
+    fn install() {
+        extern "C" fn on_interrupt(_: libc::c_int) {
+            if INTERRUPTED.swap(true, Ordering::Relaxed) {
+                // SAFETY: `_exit` is async-signal-safe.
+                unsafe { libc::_exit(130) };
+            }
+        }
+        let handler: extern "C" fn(libc::c_int) = on_interrupt;
+        // SAFETY: the handler only touches an atomic and calls `_exit`, both
+        // async-signal-safe.
+        unsafe {
+            libc::signal(libc::SIGINT, handler as libc::sighandler_t);
+        }
+    }
+
+    #[cfg(windows)]
+    fn install() {
+        use windows_sys::Win32::Foundation::{FALSE, TRUE};
+        use windows_sys::Win32::System::Console::{CTRL_C_EVENT, SetConsoleCtrlHandler};
+        unsafe extern "system" fn on_control(kind: u32) -> windows_sys::core::BOOL {
+            if kind == CTRL_C_EVENT && !INTERRUPTED.swap(true, Ordering::Relaxed) {
+                TRUE
+            } else {
+                FALSE
+            }
+        }
+        // SAFETY: the handler only touches an atomic.
+        unsafe {
+            SetConsoleCtrlHandler(Some(on_control), TRUE);
+        }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    fn install() {}
 }
 /// Started from the Start menu there is no console to print a failure to, so
 /// the app would vanish without a word. The failure may come at startup or, as a
@@ -268,22 +381,86 @@ fn show_error(error: &anyhow::Error) {
         )
     };
 }
+/// `fit-look --dump`: what the regression check compares, at a size that shows a
+/// face's contours; the comparison's pixels NaN outside the JPEG become transparent.
+fn dump_fit(
+    path: &std::path::Path,
+    lenses: &rawmakase::photo::LensProfiles,
+    fitted: &rawmakase::camera_look::Fitted,
+    dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    let c = rawmakase::camera_look::compare(path, lenses, fitted, 1280)?;
+    std::fs::create_dir_all(dir)?;
+    let write = |name: &str, pixels: &[[f32; 3]]| -> anyhow::Result<()> {
+        let bytes: Vec<u16> = pixels
+            .iter()
+            .flat_map(|p| {
+                let alpha = if p[0].is_nan() { 0 } else { u16::MAX };
+                let [r, g, b] = p.map(|v| (v.clamp(0., 1.) * 65535. + 0.5) as u16);
+                [r, g, b, alpha]
+            })
+            .collect();
+        image::ImageBuffer::<image::Rgba<u16>, _>::from_raw(c.width, c.height, bytes)
+            .context("A dumped image's size")?
+            .save(dir.join(name))?;
+        Ok(())
+    };
+    write("fitted.png", &c.fitted)?;
+    write("baseline.png", &c.baseline)?;
+    write("jpeg.png", &c.jpeg)?;
+    write("scene.png", &c.scene)?;
+    if let Some(table) = rawmakase::camera_profiles::fitted::look_table(&fitted.profile) {
+        let floats: Vec<u8> = table
+            .iter()
+            .flatten()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        std::fs::write(dir.join("table.f32"), floats)?;
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     attach_console();
     // Before anything else: this process may be the update helper.
     let launch = rawmakase::updates::intercept();
+    let a = Args::parse_from(&launch.arguments);
+    // A file manager runs this once per file it shows: before the thread
+    // pool and the libraries, which a thumbnail uses neither of.
+    if let Some(Command::Thumbnail {
+        input,
+        output,
+        size,
+    }) = &a.command
+    {
+        return rawmakase::thumbnail::command(input, output, *size);
+    }
+    // Pixel work gets every logical CPU, so an export or a render uses the
+    // whole machine (#1229). Peak memory grows little with the thread count:
+    // a 24 MP Bayer export peaked at 1.4 GB on both 8 and 16 threads, and a
+    // 24 MP X-Trans one, whose demosaic bands each hold their own scratch,
+    // at 1.6 GB on 8 threads and 1.8 GB on 16 or 32.
     rayon::ThreadPoolBuilder::new()
-        .num_threads(std::thread::available_parallelism().map_or(4, |n| n.get().min(8)))
+        .num_threads(std::thread::available_parallelism().map_or(4, std::num::NonZero::get))
         .build_global()
         .ok();
-    let a = Args::parse_from(&launch.arguments);
+    // What the commands and the desktop open photos with, as the environment
+    // configures it, made once for the process. Making it reads nothing.
+    let libraries = &rawmakase::environment::libraries();
+    let lenses = &libraries.lenses;
     match a.command {
-        Some(Command::Mcp(cli)) => mcp::run(cli)?,
+        Some(Command::Mcp { data_dir }) => mcp(data_dir)?,
         Some(Command::Control(cli)) => rawmakase_ctl::run(cli).map_err(anyhow::Error::msg)?,
         Some(Command::ImportLensProfiles { files }) => {
             // One unusable file (Adobe ships a few) leaves the rest importing.
-            let done = rawmakase::lens::lcp::import_each(&files);
+            let to = rawmakase::import::Destinations::of(
+                &libraries.profiles,
+                &libraries.lenses,
+                &libraries.presets,
+            )
+            .context("There is no data folder to import into")?;
+            let done = rawmakase::lens::lcp::import_each(&files, &to.lens_profiles);
             for p in &done.imported {
                 println!("Imported {}", p.display());
             }
@@ -292,11 +469,19 @@ fn main() -> Result<()> {
             }
             anyhow::ensure!(!done.imported.is_empty(), "No lens profiles imported");
         }
-        Some(Command::Lensfun(command)) => lensfun(command)?,
+        Some(Command::Lensfun(command)) => lensfun(command, &libraries.lensfun)?,
+        Some(Command::Extensions(command)) => extensions(command)?,
         Some(Command::ImportProfiles { lut_space, files }) => {
             // Files and folders, imported as the app's Import does: a file that
             // can't be imported is reported and leaves the rest importing.
-            let summary = rawmakase::app::import_profiles(&files, lut_space.into());
+            let to = rawmakase::import::Destinations::of(
+                &libraries.profiles,
+                &libraries.lenses,
+                &libraries.presets,
+            )
+            .context("There is no data folder to import into")?;
+            let summary =
+                rawmakase::import::import_profiles(&files, lut_space.into(), &to.profiles);
             for line in summary.lines() {
                 println!("{line}");
             }
@@ -308,16 +493,31 @@ fn main() -> Result<()> {
             );
         }
         Some(Command::ImportCatalog { source, output }) => {
-            let path = rawmakase::catalog::lightroom::import_lightroom(&source, &output)?;
-            let c = rawmakase::catalog::Catalog::open(&path)?;
+            let path = rawmakase::catalog::lightroom::import_lightroom(
+                rawmakase::environment::catalogs(),
+                &source,
+                &output,
+            )?;
+            let c = open_catalog(&path)?;
             println!(
                 "Imported {} photographs into {}",
                 c.photos()?.len(),
                 path.display()
             );
+            let unsupported = c
+                .smart_rules()?
+                .values()
+                .filter(|r| r.rules().map_or(true, |g| g.unsupported().is_some()))
+                .count();
+            if unsupported > 0 {
+                println!(
+                    "{unsupported} smart collection(s) have rules RAWmakase can't evaluate; \
+                     they list no photos until those rules are removed"
+                );
+            }
         }
         Some(Command::CatalogInfo { catalog }) => {
-            let c = rawmakase::catalog::Catalog::open(&catalog)?;
+            let c = open_catalog(&catalog)?;
             let photos = c.photos()?;
             println!(
                 "{} photographs · {} folders · {} collections · {} offline",
@@ -338,8 +538,7 @@ fn main() -> Result<()> {
             root,
             folder,
         }) => {
-            rawmakase::catalog::Catalog::open(&catalog)?
-                .relink_root(rawmakase::catalog::RootId(root), &folder)?;
+            open_catalog(&catalog)?.relink_root(rawmakase::catalog::RootId(root), &folder)?;
             println!("Root folder relinked");
         }
 
@@ -368,6 +567,7 @@ fn main() -> Result<()> {
         }) => {
             rawmakase::comparison::compare(
                 &input,
+                libraries,
                 &reference,
                 &output,
                 recipe.as_deref(),
@@ -386,11 +586,11 @@ fn main() -> Result<()> {
             );
         }
         Some(Command::Inspect { input }) => {
-            let r = rawmakase::photo::open(&input)?;
-            let (profiles, errors) = rawmakase::camera_profiles::installed(&r.metadata);
+            let r = rawmakase::photo::open(&input, lenses)?;
+            let (profiles, errors) = libraries.profiles.installed(&r.metadata);
             eprintln!(
                 "Profile folders: {:?}\nAvailable profiles: {:?}\nProfile errors: {:?}",
-                rawmakase::camera_profiles::library_dirs(),
+                libraries.profiles.dirs().to_vec(),
                 profiles.iter().map(|p| &p.name).collect::<Vec<_>>(),
                 errors
             );
@@ -400,220 +600,70 @@ fn main() -> Result<()> {
                 serde_json::to_string_pretty(&r.metadata)?
             );
         }
-        Some(Command::RenderBatch { input, jobs }) => {
-            #[derive(serde::Deserialize)]
-            struct Job {
-                xmp: PathBuf,
-                output: PathBuf,
-                #[serde(default)]
-                max_edge: u32,
-            }
-            let jobs: Vec<Job> = serde_json::from_str(&std::fs::read_to_string(&jobs)?)?;
-            let photo = rawmakase::photo::open(&input)?;
-            let im = photo.develop(
-                camera_data::Decode::full(Default::default()),
-                &AtomicBool::new(false),
-            )?;
-            let (profiles, _) = rawmakase::camera_profiles::installed(&im.metadata);
-            let base = Recipe::with_profiles(&im.metadata, &profiles);
-            let camera = Some(
-                rawmakase::photo::camera_exif(&input)
-                    .unwrap_or_else(|| rawmakase::export::job::stand_in(&input, &im.metadata)),
-            );
-            for job in jobs.iter().filter(|j| !j.output.exists()) {
-                let rendered = (|| -> Result<()> {
-                    let preset =
-                        rawmakase::xmp::parse(&job.xmp, &std::fs::read_to_string(&job.xmp)?)?;
-                    let edit = preset.apply(
-                        &base,
-                        &im.metadata,
-                        &profiles,
-                        Some(&rawmakase::develop::Measures(&im)),
-                    )?;
-                    let out = develop::render(&im, &edit.checked()?, job.max_edge)?;
-                    rawmakase::export::export_with(
-                        &job.output,
-                        &input,
-                        &out,
-                        &im.metadata,
-                        &ExportOptions {
-                            max_edge: job.max_edge,
-                            ..Default::default()
-                        },
-                        &rawmakase::export::Embed {
-                            camera: camera.clone(),
-                            ..Default::default()
-                        },
-                        rawmakase::export::Replace::NoClobber,
-                    )?;
-                    Ok(())
-                })();
-                if let Err(e) = rendered {
-                    eprintln!("{}: {e:#}", job.output.display());
-                }
-            }
-        }
-        Some(Command::Thumbnail { input, output }) => {
-            use std::io::Write;
-            let data = rawmakase::photo::open(&input)?.thumbnail()?;
-            let mut f = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(output)?;
-            f.write_all(&data)?;
-        }
-        Some(Command::Render {
-            input,
-            save_recipe,
-            profile,
-            xmp,
-            output,
-            exposure,
-            max_edge,
-            fast,
-            overwrite,
-            recipe,
-            auto,
-            auto_wb,
-            tap,
-        }) => {
-            let t = Instant::now();
-            let r = rawmakase::photo::open(&input)?;
-            let mut edit = if let Some(p) = recipe {
-                rawmakase::presets::load_preset(&p)?.recipe
-            } else {
-                rawmakase::catalog::legacy_sidecar::load(&input)?
-                    .map(|s| s.recipe)
-                    .unwrap_or_else(|| {
-                        // As the app opens it: a photo without colour data starts
-                        // from its fitted camera look.
-                        let profiles = rawmakase::camera_look::with_default(
-                            &input,
-                            &r.metadata,
-                            rawmakase::camera_profiles::installed(&r.metadata).0,
-                            &AtomicBool::new(false),
-                        );
-                        Recipe::with_profiles(&r.metadata, &profiles)
-                    })
-            };
-            if let Some(e) = exposure {
-                edit.exposure = e;
-            }
-            if let Some(p) = profile {
-                edit.profile = Some(rawmakase::camera_profiles::load(&p, &r.metadata)?);
-                // A chosen profile starts at 100%, as in the app.
-                edit.profile_amount = 1.;
-                edit.use_camera_baseline(&r.metadata);
-                edit.sync_white_balance_controls(&r.metadata);
-            }
-            edit.validate()?;
-            let decode = if fast {
-                camera_data::Decode::Half
-            } else {
-                camera_data::Decode::full(Default::default())
-            };
-            let im = r.develop(decode, &AtomicBool::new(false))?;
-            if let Some(path) = xmp {
-                let preset = rawmakase::xmp::parse(&path, &std::fs::read_to_string(&path)?)?;
-                let (profiles, _) = rawmakase::camera_profiles::installed(&im.metadata);
-                edit = preset.apply(
-                    &edit,
-                    &im.metadata,
-                    &profiles,
-                    Some(&rawmakase::develop::Measures(&im)),
-                )?;
-                if let Some(e) = exposure {
-                    edit.exposure = e;
-                }
-            }
-            if auto_wb {
-                let t = Instant::now();
-                edit = develop::auto_white_balance(&im, &edit)?;
-                eprintln!(
-                    "Auto white balance ({:?}): temperature {:.0} tint {:+.0}",
-                    t.elapsed(),
-                    edit.temperature,
-                    edit.tint
-                );
-            }
-            if auto {
-                let t = Instant::now();
-                edit = develop::auto_tone(&im, &edit)?;
-                eprintln!(
-                    "Auto ({:?}): exposure {:+.2} contrast {:+.0} highlights {:+.0} shadows {:+.0} whites {:+.0} blacks {:+.0} vibrance {:+.0} saturation {:+.0}",
-                    t.elapsed(),
-                    edit.exposure,
-                    edit.contrast * 100.,
-                    edit.highlights * 100.,
-                    edit.shadows * 100.,
-                    edit.whites * 100.,
-                    edit.blacks * 100.,
-                    edit.vibrance * 100.,
-                    edit.saturation * 100.
-                );
-            }
-            if let Some(path) = save_recipe {
-                anyhow::ensure!(!path.exists(), "Recipe output already exists");
-                rawmakase::presets::save_preset(&path, &edit, &im.metadata)?;
-            }
-            if let Some(tap) = tap {
-                let stage = match tap {
-                    Tap::SceneInput => develop::quality::Stage::SceneInput,
-                    Tap::SceneOutput => develop::quality::Stage::SceneOutput,
-                };
-                let out =
-                    develop::quality::render_stage(&im, &edit, stage, &AtomicBool::new(false))?;
-                save_stage(&output, &input, out, overwrite)?;
-                return Ok(());
-            }
-            let developed = t.elapsed();
-            let out = develop::render(&im, &edit.checked()?, max_edge)?;
-            let rendered = t.elapsed() - developed;
-            rawmakase::export::export_with(
-                &output,
-                &input,
-                &out,
-                &im.metadata,
-                &ExportOptions {
-                    max_edge,
-                    ..Default::default()
+        Some(Command::RenderBatch(options)) => {
+            let context = |gpu| command_line_context(libraries, gpu);
+            rawmakase::render_command::render_batch(
+                &options,
+                &rawmakase::render_command::Desktop {
+                    context: &context,
+                    libraries,
+                    raw_defaults: &command_line_raw_defaults,
                 },
-                &rawmakase::export::Embed {
-                    camera: Some(
-                        rawmakase::photo::camera_exif(&input).unwrap_or_else(|| {
-                            rawmakase::export::job::stand_in(&input, &im.metadata)
-                        }),
-                    ),
-                    ..Default::default()
-                },
-                if overwrite {
-                    rawmakase::export::Replace::Overwrite
-                } else {
-                    rawmakase::export::Replace::NoClobber
+                Cancel::NEVER,
+                &mut rawmakase::render_command::Console {
+                    out: &mut std::io::stdout(),
+                    err: &mut std::io::stderr(),
                 },
             )?;
-            let max = im.pixels.iter().flatten().copied().fold(0f32, f32::max);
-            println!(
-                "{}x{} | develop {:?} | render {:?} | total {:?} | camera max {:.4} | scale {:.6} | integer clipped {}",
-                out.width,
-                out.height,
-                developed,
-                rendered,
-                t.elapsed(),
-                max,
-                im.scale_factor,
-                im.scale_clipped
-            );
+        }
+        Some(Command::Thumbnail { .. }) => unreachable!("run before the libraries are made"),
+        Some(Command::Render(options)) => {
+            let context = |gpu| command_line_context(libraries, gpu);
+            rawmakase::render_command::render(
+                &options,
+                &rawmakase::render_command::Desktop {
+                    context: &context,
+                    libraries,
+                    raw_defaults: &command_line_raw_defaults,
+                },
+                Cancel::NEVER,
+                &mut rawmakase::render_command::Console {
+                    out: &mut std::io::stdout(),
+                    err: &mut std::io::stderr(),
+                },
+            )?;
+        }
+        Some(Command::MergeHdr(options)) => {
+            let flag = interrupt::flag();
+            let path = rawmakase::merge_command::merge_hdr(
+                &options,
+                libraries,
+                &|| rawmakase::app::user_raw_defaults(libraries),
+                Cancel::new(flag),
+                &mut std::io::stderr(),
+            )?;
+            println!("{}", path.display());
+        }
+        Some(Command::MergePano(options)) => {
+            let _ = rawmakase::pano_command::merge_pano(
+                &options,
+                libraries,
+                &|| rawmakase::app::user_raw_defaults(libraries),
+                Cancel::new(interrupt::flag()),
+                &mut std::io::stdout(),
+                &mut std::io::stderr(),
+            )?;
         }
         Some(Command::Fingerprint { files }) => {
             for path in &files {
-                let line = serde_json::to_string(&rawmakase::fingerprint::fingerprint(path))?;
+                let line =
+                    serde_json::to_string(&rawmakase::fingerprint::fingerprint(path, lenses))?;
                 println!("{line}");
             }
         }
         Some(Command::DecodeDump { files, floats }) => {
             for path in &files {
-                let dump = rawmakase::decode_dump::dump(path, floats.as_deref());
+                let dump = rawmakase::decode_dump::dump(path, lenses, floats.as_deref());
                 println!("{}", serde_json::to_string(&dump)?);
             }
         }
@@ -627,11 +677,24 @@ fn main() -> Result<()> {
             files,
             report,
             drop_matrix,
+            dump,
         }) => {
             use rawmakase::camera_look::{FitInputs, fit};
             let inputs = FitInputs { drop_matrix };
+            if dump.is_some() {
+                let names: std::collections::HashSet<_> =
+                    files.iter().map(|f| f.file_name()).collect();
+                anyhow::ensure!(
+                    names.len() == files.len(),
+                    "Dumped files need distinct names"
+                );
+            }
             for path in &files {
-                let result = fit(path, &inputs, &AtomicBool::new(false));
+                let result = fit(path, lenses, &inputs, Cancel::NEVER);
+                if let (Some(dir), Ok(fitted)) = (&dump, &result) {
+                    let name = path.file_name().context("A file without a name")?;
+                    dump_fit(path, lenses, fitted, &dir.join(name))?;
+                }
                 let (measured, outcome) = match &result {
                     Ok(f) => (Some(&f.report), format!("{:?} look", f.report.kind)),
                     Err(e) => (e.report.as_deref(), format!("refused: {}", e.reason)),
@@ -663,16 +726,62 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Some(Command::Denoise {
+            input,
+            model,
+            provider,
+            amount,
+            output,
+            plain_output,
+            max_edge,
+            dump,
+            cache,
+            bench_fit,
+            bench_plain,
+            camera_dump,
+            camera_crop,
+            nr_luma,
+        }) => {
+            let provider = match provider.as_str() {
+                "cpu" => rawmakase_inference::Provider::Cpu,
+                "coreml" => rawmakase_inference::Provider::CoreML,
+                "neural-engine" if cfg!(target_vendor = "apple") => {
+                    rawmakase_inference::Provider::NeuralEngine
+                }
+                "neural-engine" => anyhow::bail!("The Neural Engine is on Apple Silicon only"),
+                other => anyhow::bail!("Unknown provider {other}"),
+            };
+            rawmakase::denoise_command::run(rawmakase::denoise_command::Command {
+                input,
+                model: model.unwrap_or_else(rawmakase::environment::ai_denoise_model),
+                runtime: rawmakase::environment::onnx_runtime(),
+                provider,
+                amount,
+                output,
+                plain_output,
+                max_edge,
+                dump,
+                cache: cache.then(|| rawmakase::app::user_ai_denoise_cache(libraries)),
+                bench_fit,
+                gpu: (bench_fit.is_some() || bench_plain)
+                    .then(|| rawmakase::environment::gpu_options().clone()),
+                bench_plain,
+                camera_dump,
+                camera_crop,
+                nr_luma,
+            })?;
+        }
         Some(Command::Benchmark { input, iterations }) => {
             anyhow::ensure!(
                 (1..=1000).contains(&iterations),
                 "Iterations must be 1–1000"
             );
             let t = Instant::now();
-            let im = rawmakase::photo::open(&input)?.develop(
-                camera_data::Decode::full(Default::default()),
-                &AtomicBool::new(false),
-            )?;
+            // Without the imported lens profiles: its edit leaves profile
+            // corrections off, so they would only add their reading to the
+            // time measured.
+            let im = rawmakase::photo::open(&input, &rawmakase::photo::LensProfiles::none())?
+                .develop(camera_data::Decode::full(Default::default()), Cancel::NEVER)?;
             let decode = t.elapsed();
             let small = develop::preview(&im, 1600);
             let mut r = Recipe::for_metadata(&im.metadata);
@@ -680,7 +789,7 @@ fn main() -> Result<()> {
             for i in 0..iterations {
                 r.exposure = (i % 8) as f32 / 8.;
                 let t = Instant::now();
-                std::hint::black_box(develop::render(&small, &r.checked()?, 1600)?);
+                std::hint::black_box(develop::render(&small, &r.checked()?, 1600, Cancel::NEVER)?);
                 times.push(t.elapsed().as_secs_f64() * 1000.);
             }
             times.sort_by(f64::total_cmp);
@@ -691,7 +800,7 @@ fn main() -> Result<()> {
             );
         }
         None => {
-            let run = rawmakase::app::run(a.path, launch);
+            let run = rawmakase::app::run(a.path, launch, libraries.clone());
             #[cfg(windows)]
             if let Err(e) = &run {
                 show_error(e);
@@ -702,6 +811,27 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+/// The library's context `render` and `render-batch` run in, as the app
+/// keeps its files: the desktop's folders, its caches in the folder
+/// Preferences chose, AI Denoise's model and runtime, and the GPU with `gpu`.
+/// `libraries`' caches are moved to the chosen folder too, for the
+/// developer's outputs, which read the library's decode and run AI Denoise on
+/// the crates.
+fn command_line_context(
+    libraries: &rawmakase::libraries::Libraries,
+    gpu: bool,
+) -> Result<rawmakase::library::Context> {
+    let (folder, limits) = rawmakase::app::user_caches();
+    libraries.decoded.set_folder(folder.as_deref());
+    libraries.ai_denoise.set_folder(folder.as_deref());
+    rawmakase::render_command::context(folder.as_deref(), limits, gpu)
+}
+
+/// The raw defaults chosen in Preferences, as the library's choices.
+fn command_line_raw_defaults() -> rawmakase::library::RawDefaults {
+    rawmakase::render_command::library_raw_defaults(&rawmakase::app::user_raw_default_choices())
+}
+
 /// `rawmakase sync-folder`: scans, prints the plan, and applies it with
 /// `apply`.
 fn sync_folder(
@@ -710,7 +840,7 @@ fn sync_folder(
     apply: bool,
 ) -> Result<()> {
     use rawmakase::catalog::folder_sync::{SyncScope, scan};
-    let mut c = rawmakase::catalog::Catalog::open(catalog)?;
+    let mut c = open_catalog(catalog)?;
     let scope = match folder {
         None => SyncScope::All,
         Some(path) => {
@@ -728,7 +858,7 @@ fn sync_folder(
     let inputs = c.sync_inputs(scope)?;
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let online = |path: &std::path::Path| rawmakase::volume_mounted(path);
-    let plan = scan(&inputs, &online, &cancel, &|_| {})?;
+    let plan = scan(&inputs, &online, Cancel::new(&cancel), &|_| {})?;
     let shown = |p: &std::path::Path| p.display().to_string();
     for m in &plan.moves {
         let how = if m.verified {
@@ -775,12 +905,12 @@ fn sync_folder(
         &plan.default_accepted(),
         &online,
         None,
-        &rawmakase::catalog::NewPhotoDefaults::new(
-            rawmakase::catalog::MetadataDefaults::load(),
-            rawmakase::photo::camera_exif,
-            rawmakase::photo::raw_xmp,
-        )
-        .with_options(rawmakase::catalog::ImportOptions::load()),
+        &rawmakase::catalog::NewPhotoDefaults::new(rawmakase::catalog::MetadataDefaults::load_in(
+            &rawmakase::environment::data_dir(),
+        ))
+        .with_options(rawmakase::catalog::ImportOptions::load_in(
+            &rawmakase::environment::data_dir(),
+        )),
     )?;
     for s in &applied.skipped {
         println!("skipped: {} ({})", shown(&s.path), s.reason);
@@ -806,11 +936,11 @@ fn find_photo(
     apply: bool,
 ) -> Result<()> {
     use rawmakase::catalog::folder_sync::find_on_disk;
-    let mut c = rawmakase::catalog::Catalog::open(catalog)?;
+    let mut c = open_catalog(catalog)?;
     let inputs = c.find_inputs(photo, file)?;
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let online = |path: &std::path::Path| rawmakase::volume_mounted(path);
-    let plan = find_on_disk(&inputs, &online, &cancel, &|_| {})?;
+    let plan = find_on_disk(&inputs, &online, Cancel::new(&cancel), &|_| {})?;
     let shown = |p: &std::path::Path| p.display().to_string();
     let ticked = plan.default_accepted();
     for m in &plan.moves {
@@ -856,55 +986,17 @@ fn find_photo(
     Ok(())
 }
 
-/// Writes a stage tap as a 32-bit float TIFF at `output`, with an export's
-/// protections: never over a RAW file or the `input` it was rendered from, never over
-/// an existing file unless `overwrite`, and encoded beside it before being put in
-/// place, so a failed write leaves the destination as it was.
-fn save_stage(
-    output: &std::path::Path,
-    input: &std::path::Path,
-    out: rawmakase::rendered::Rendered,
-    overwrite: bool,
-) -> Result<()> {
-    use rawmakase::storage::{RasterFormat, Replace, is_raw, write_atomic};
-    anyhow::ensure!(!is_raw(output), "A stage tap cannot overwrite a RAW file");
-    anyhow::ensure!(
-        RasterFormat::of(output) == Some(RasterFormat::Tiff),
-        "A stage tap is a TIFF: name the output .tif or .tiff"
-    );
-    if output.exists() {
-        anyhow::ensure!(
-            std::fs::canonicalize(output)? != std::fs::canonicalize(input)?,
-            "Cannot overwrite the source"
-        );
-        anyhow::ensure!(overwrite, "Output already exists");
-    }
-    let image = image::Rgb32FImage::from_raw(
-        out.width,
-        out.height,
-        out.pixels.into_iter().flatten().collect(),
-    )
-    .ok_or_else(|| anyhow::anyhow!("Stage image has the wrong size"))?;
-    let replace = if overwrite {
-        Replace::Overwrite
-    } else {
-        Replace::NoClobber
-    };
-    write_atomic(output, replace, |file| {
-        // Flushed here, so a failed last write fails the tap instead of being lost when
-        // the writer is dropped.
-        let mut writer = std::io::BufWriter::new(file);
-        image.write_to(&mut writer, image::ImageFormat::Tiff)?;
-        std::io::Write::flush(&mut writer)?;
-        Ok(())
-    })
-}
-
 /// `rawmakase lensfun`.
-fn lensfun(command: LensfunCommand) -> Result<()> {
-    use rawmakase::lens::lensfun::{choice, installed};
+fn lensfun(
+    command: LensfunCommand,
+    installed: &rawmakase::lens::lensfun::installed::Handle,
+) -> Result<()> {
+    use rawmakase::lens::lensfun::choice;
     use rawmakase::lensfun_install::{self as install, Installed, Progress, Source};
-    let dir = installed::dir();
+    let dir = installed
+        .dir()
+        .context("There is no data folder to install Lensfun's profiles in")?
+        .to_path_buf();
     let terms = || {
         println!(
             "Lensfun lens database by {}, {} ({}), from {}",
@@ -974,56 +1066,351 @@ fn lensfun(command: LensfunCommand) -> Result<()> {
     Ok(())
 }
 
+/// The ids of the extensions that ship with the app, which `enable` and
+/// `disable` accept without an install.
+const BUNDLED_EXTENSIONS: &[&str] = &["rawmakase.mcp", "rawmakase.midi"];
+
+/// `rawmakase mcp`, the command MCP clients are configured with: runs the
+/// bundled MCP extension's program beside this executable, with this
+/// process's standard streams and the same arguments, or fails when the
+/// extension is disabled. The program serves MCP itself; this binary carries
+/// no MCP server.
+fn mcp(data_dir: Option<PathBuf>) -> Result<()> {
+    let dirs = rawmakase_extensions::bundled::program_search_dirs();
+    let state_dir = data_dir
+        .clone()
+        .unwrap_or_else(rawmakase_protocol::paths::data_dir);
+    let program = rawmakase_extensions::external::program(
+        include_str!("../extensions/mcp/rawmakase-extension.toml"),
+        &state_dir,
+        &dirs,
+    )?;
+    let mut args = Vec::new();
+    if let Some(dir) = data_dir {
+        args.push("--data-dir".into());
+        args.push(dir.into_os_string());
+    }
+    let code = rawmakase_extensions::external::run(&program, &args)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", program.display()))?;
+    std::process::exit(code)
+}
+
+/// `rawmakase extensions`.
+fn extensions(command: ExtensionsCommand) -> Result<()> {
+    use rawmakase_extensions::state::{Source, State};
+    use rawmakase_extensions::{github, store::Store};
+    let app = rawmakase_extensions::semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let data_dir = rawmakase_protocol::paths::data_dir();
+    let store = Store::new(&data_dir);
+    let next_start = "a running RAWmakase notices on its next start";
+    match command {
+        ExtensionsCommand::List => {
+            let listed = store.list()?;
+            let developer = State::read(&data_dir).map(|s| s.developer)?;
+            if listed.is_empty() && developer.is_empty() {
+                println!("No extensions installed");
+            }
+            for item in listed {
+                let state = if item.entry.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                };
+                let source = item.entry.source().map_or("?", |s| s.label());
+                let version = item.entry.active.as_deref().unwrap_or("bundled");
+                let mut line = format!("{}  {version}  {source}  {state}", item.id);
+                match item.manifest {
+                    Some(Ok(m)) => {
+                        line = format!("{} ({line})", m.extension.name);
+                        if let Err(e) = rawmakase_extensions::check_compatible(&m, &app) {
+                            line += &format!("  incompatible: {e}");
+                        }
+                    }
+                    Some(Err(e)) => line += &format!("  damaged: {e}"),
+                    None => {}
+                }
+                println!("{line}");
+            }
+            for (id, entry) in developer {
+                let state = if entry.enabled { "enabled" } else { "disabled" };
+                println!("{id}  developer  {}  {state}", entry.path.display());
+            }
+        }
+        ExtensionsCommand::Install { from, yes } => {
+            if from.starts_with("https://") {
+                let offer = github::inspect(&store, &github::Https, &from, &app)?;
+                describe(
+                    &offer.manifest,
+                    github::official(&offer.manifest.extension.id, &offer.repository),
+                );
+                println!(
+                    "From {} release {} ({})",
+                    offer.repository, offer.release, offer.asset
+                );
+                if !confirm(yes)? {
+                    return Ok(());
+                }
+                let installed = store.install_offer(offer, &app)?;
+                println!(
+                    "Installed {} {}",
+                    installed.manifest.extension.id, installed.manifest.extension.version
+                );
+            } else {
+                let path =
+                    std::fs::canonicalize(&from).map_err(|e| anyhow::anyhow!("{from}: {e}"))?;
+                let inspected = store.inspect(&path, &app)?;
+                // A file is never official, whatever id it claims.
+                describe(&inspected.manifest, false);
+                if !confirm(yes)? {
+                    return Ok(());
+                }
+                let installed = store.install(&path, &Source::File { path: path.clone() }, &app)?;
+                println!(
+                    "Installed {} {}",
+                    installed.manifest.extension.id, installed.manifest.extension.version
+                );
+            }
+        }
+        ExtensionsCommand::Remove { id } => {
+            store.remove(&id)?;
+            println!(
+                "Removed {id}; its data in {} stays",
+                store.extension_data_dir(&id).display()
+            );
+            // Its keys, recorded with the removal: one the store keeps is
+            // deleted at RAWmakase's next start.
+            if let Err(e) = rawmakase::delete_forgotten_keys(store.data_dir(), &id) {
+                eprintln!(
+                    "Its saved keys couldn't be removed from the system's credential store \
+                     ({e}); RAWmakase tries again when it starts"
+                );
+            }
+        }
+        ExtensionsCommand::Enable { id } => {
+            store.set_enabled(&id, true, BUNDLED_EXTENSIONS)?;
+            println!("Enabled {id}; {next_start}");
+        }
+        ExtensionsCommand::Disable { id } => {
+            store.set_enabled(&id, false, BUNDLED_EXTENSIONS)?;
+            println!("Disabled {id}; {next_start}");
+        }
+        ExtensionsCommand::Check => {
+            let checked = github::check_updates(&store, &github::Https, &app)?;
+            for update in &checked.updates {
+                let m = &update.offer.manifest;
+                let mut line = format!(
+                    "{}: {} → {}",
+                    update.id, update.installed, m.extension.version
+                );
+                if !update.more_access.is_empty() {
+                    line += &format!(" (asks for more access: {})", update.more_access.join(", "));
+                }
+                println!(
+                    "{line}; install it with `rawmakase extensions install {}`",
+                    update.offer.repository
+                );
+            }
+            for (id, error) in &checked.failed {
+                eprintln!("{id}: {error}");
+            }
+            if checked.updates.is_empty() && checked.failed.is_empty() {
+                println!("Every extension installed from GitHub is up to date");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// What an extension is and what it reaches, before it is installed.
+fn describe(manifest: &rawmakase_extensions::Manifest, official: bool) {
+    let e = &manifest.extension;
+    println!("{} ({}) {}", e.name, e.id, e.version);
+    if let Some(description) = &e.description {
+        println!("  {description}");
+    }
+    if !e.authors.is_empty() {
+        println!("  By {}", e.authors.join(", "));
+    }
+    if let Some(repository) = &e.repository {
+        println!("  Source: {repository}");
+    }
+    let a = &manifest.access;
+    let mut access = vec![match a.files {
+        rawmakase_extensions::protocol::manifest::Files::Photos => {
+            "the photos RAWmakase hands it".to_string()
+        }
+        rawmakase_extensions::protocol::manifest::Files::Any => "any file".to_string(),
+    }];
+    if a.network {
+        access.push("the network".into());
+    }
+    access.extend(a.devices.iter().map(|d| format!("{d} devices")));
+    println!("  Declares access to: {}", access.join(", "));
+    let contributions = manifest.contributions();
+    if !contributions.is_empty() {
+        println!("  Adds: {}", contributions.join(", "));
+    }
+    println!("{}", trust(official));
+}
+
+/// What `extensions install` says of the package's trust: an official one
+/// ([`rawmakase_extensions::github::official`]) comes from the repository
+/// RAWmakase lists for it; anything else is not reviewed.
+fn trust(official: bool) -> &'static str {
+    if official {
+        "Official: RAWmakase lists this extension, and this copy comes from the repository listed \
+         for it. It runs with your permissions."
+    } else {
+        "Not reviewed: an extension runs with your permissions and can do anything you can."
+    }
+}
+
+/// Whether to go on: `--yes`, or the user's answer when there is a terminal.
+fn confirm(yes: bool) -> Result<bool> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if yes {
+        return Ok(true);
+    }
+    if !std::io::stdin().is_terminal() {
+        anyhow::bail!("Nothing installed: pass --yes to install without a terminal to ask in");
+    }
+    print!("Install it? [y/N] ");
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer)?;
+    let yes = matches!(answer.trim(), "y" | "Y" | "yes");
+    if !yes {
+        println!("Nothing installed");
+    }
+    Ok(yes)
+}
+
+/// [`rawmakase::catalog_command::open_catalog`], reporting on standard error.
+fn open_catalog(path: impl AsRef<Path>) -> Result<rawmakase::catalog::Catalog> {
+    rawmakase::catalog_command::open_catalog(path.as_ref(), &mut std::io::stderr())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rawmakase::render_command::{Render, RenderBatch};
 
-    fn tap() -> rawmakase::rendered::Rendered {
-        rawmakase::rendered::Rendered {
-            width: 2,
-            height: 1,
-            pixels: vec![[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+    /// `--color-space` takes the socket's names.
+    #[test]
+    fn render_takes_a_color_space() {
+        use rawmakase::color::OutputSpace;
+        let parse = |args: &[&str]| {
+            Args::try_parse_from(
+                ["rawmakase", "render", "in.dng", "out.tif"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        for (name, space) in [
+            ("srgb", OutputSpace::Srgb),
+            ("adobe-rgb", OutputSpace::AdobeRgb),
+            ("prophoto", OutputSpace::ProPhoto),
+        ] {
+            let cli = parse(&["--color-space", name]).unwrap();
+            assert!(
+                matches!(cli.command, Some(Command::Render(Render { color_space, .. })) if color_space == space),
+                "{name}"
+            );
         }
+        assert!(matches!(
+            parse(&[]).unwrap().command,
+            Some(Command::Render(Render {
+                color_space: OutputSpace::Srgb,
+                ..
+            }))
+        ));
+        assert!(parse(&["--color-space", "display-p3"]).is_err());
+        assert!(parse(&["--color-space", "prophoto", "--tap", "scene-input"]).is_err());
     }
 
+    /// `--quality` takes the Export dialog's range, for `render` and `render-batch`,
+    /// and leaves the default (92) to the export when it isn't given.
     #[test]
-    fn stage_taps_never_replace_raws_their_source_or_unasked_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let raw = dir.path().join("photo.dng");
-        std::fs::write(&raw, b"raw bytes").unwrap();
-        // Over the RAW it was rendered from, with or without --overwrite.
-        for overwrite in [false, true] {
-            assert!(save_stage(&raw, &raw, tap(), overwrite).is_err());
-            assert_eq!(std::fs::read(&raw).unwrap(), b"raw bytes");
+    fn render_and_render_batch_take_a_quality() {
+        let render = |args: &[&str]| {
+            Args::try_parse_from(
+                ["rawmakase", "render", "in.dng", "out.jpg"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        let batch = |args: &[&str]| {
+            Args::try_parse_from(
+                ["rawmakase", "render-batch", "in.dng", "jobs.json"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        for q in ["1", "80", "100"] {
+            let expected = q.parse::<u8>().ok();
+            assert!(
+                matches!(render(&["--quality", q]).unwrap().command,
+                    Some(Command::Render(Render { quality, .. })) if quality == expected),
+                "{q}"
+            );
+            assert!(
+                matches!(batch(&["--quality", q]).unwrap().command,
+                    Some(Command::RenderBatch(RenderBatch { quality, .. })) if quality == expected),
+                "{q}"
+            );
         }
-        // Over the source under a non-RAW name.
-        let source = dir.path().join("source.tif");
-        std::fs::write(&source, b"source").unwrap();
-        assert!(save_stage(&source, &source, tap(), true).is_err());
-        assert_eq!(std::fs::read(&source).unwrap(), b"source");
-        // An existing file only with --overwrite.
-        let output = dir.path().join("tap.tif");
-        std::fs::write(&output, b"old").unwrap();
-        assert!(save_stage(&output, &raw, tap(), false).is_err());
-        assert_eq!(std::fs::read(&output).unwrap(), b"old");
-        save_stage(&output, &raw, tap(), true).unwrap();
-        let written = image::open(&output).unwrap().to_rgb32f();
-        assert_eq!(written.dimensions(), (2, 1));
-        assert_eq!(written.get_pixel(1, 0).0, [0.4, 0.5, 0.6]);
+        assert!(matches!(
+            render(&[]).unwrap().command,
+            Some(Command::Render(Render { quality: None, .. }))
+        ));
+        assert!(matches!(
+            batch(&[]).unwrap().command,
+            Some(Command::RenderBatch(RenderBatch { quality: None, .. }))
+        ));
+        for q in ["0", "101", "high"] {
+            assert!(render(&["--quality", q]).is_err(), "{q}");
+            assert!(batch(&["--quality", q]).is_err(), "{q}");
+        }
+        // One quality flag per format: JPEG XL keeps its own, which also makes it lossy.
+        assert!(render(&["--quality", "80", "--jxl-quality", "80"]).is_err());
+        assert!(render(&["--quality", "80", "--tap", "scene-input"]).is_err());
+        assert!(render(&["--quality", "80", "--hdr"]).is_err());
     }
 
+    /// CLI `render` and `render-batch` default to CPU for deterministic output and
+    /// opt into the headless GPU backend with `--gpu` (which conflicts with `--tap`).
     #[test]
-    fn a_stage_tap_is_only_written_under_a_tiff_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("photo.dng");
-        for name in ["tap.jpg", "tap.png", "tap.exr", "tap"] {
-            let output = dir.path().join(name);
-            let refused = save_stage(&output, &source, tap(), false).unwrap_err();
-            assert!(refused.to_string().contains(".tif"), "{name}: {refused}");
-            assert!(!output.exists(), "{name}");
-        }
-        for name in ["tap.tif", "tap.TIFF"] {
-            save_stage(&dir.path().join(name), &source, tap(), false).unwrap();
-        }
+    fn render_and_render_batch_default_to_cpu_and_accept_gpu_flag() {
+        let render = |args: &[&str]| {
+            Args::try_parse_from(
+                ["rawmakase", "render", "in.dng", "out.jpg"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        let batch = |args: &[&str]| {
+            Args::try_parse_from(
+                ["rawmakase", "render-batch", "in.dng", "jobs.json"]
+                    .iter()
+                    .chain(args),
+            )
+        };
+        assert!(matches!(
+            render(&[]).unwrap().command,
+            Some(Command::Render(Render { gpu: false, .. }))
+        ));
+        assert!(matches!(
+            render(&["--gpu"]).unwrap().command,
+            Some(Command::Render(Render { gpu: true, .. }))
+        ));
+        assert!(render(&["--gpu", "--tap", "scene-input"]).is_err());
+        assert!(matches!(
+            batch(&[]).unwrap().command,
+            Some(Command::RenderBatch(RenderBatch { gpu: false, .. }))
+        ));
+        assert!(matches!(
+            batch(&["--gpu"]).unwrap().command,
+            Some(Command::RenderBatch(RenderBatch { gpu: true, .. }))
+        ));
     }
 }

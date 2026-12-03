@@ -6,9 +6,10 @@
 //! oversized frame is an error reply, never a model run on nonsense or an
 //! unbounded allocation.
 
-use rawmakase_inference::{
-    Analysis, Coverage, InferenceError, LoadOptions, Prompt, RgbImage, SKY, Session, Sky,
-    SkySession, Subject,
+use rawmakase_cancel::Cancel;
+use rawmakase_inference::{InferenceError, LoadOptions};
+use rawmakase_selection::{
+    Analysis, Coverage, Prompt, RgbImage, SKY, SUBJECT, Session, Sky, SkySession, Subject,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{TcpListener, TcpStream};
@@ -32,21 +33,21 @@ pub const ENTRIES: usize = 2;
 /// Ceiling on what the kept analyses may hold together; the oldest goes first.
 pub const MAX_CACHED_BYTES: usize = 512 << 20;
 
-/// What a worker actually runs. `Model` is the real one over the local ONNX
-/// sessions; the tests stand in a fake, which is why these three calls are the
+/// What a worker actually runs. [`Model`] is the real one over the local ONNX
+/// sessions; the tests stand in a fake, which is why these four calls are the
 /// whole surface.
 pub trait Engine: Send {
     /// Runs the models on `photo`, or answers from the analysis it kept.
-    fn analyze(&mut self, photo: &RgbImage, cancel: &AtomicBool) -> Result<Outcome, EngineError>;
+    fn analyze(&mut self, photo: &RgbImage, cancel: Cancel<'_>) -> Result<Outcome, EngineError>;
     /// The mask for `prompt` on the analysis `key` names.
     fn segment(
         &mut self,
         key: &str,
         prompt: &Prompt,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Coverage, EngineError>;
     /// The photo's sky, from its own model.
-    fn sky(&mut self, photo: &RgbImage, cancel: &AtomicBool) -> Result<Coverage, EngineError>;
+    fn sky(&mut self, photo: &RgbImage, cancel: Cancel<'_>) -> Result<Coverage, EngineError>;
     /// What a `ping` says about this worker, as the runtime reported it.
     fn describe(&self) -> Info;
 }
@@ -66,16 +67,21 @@ pub enum EngineError {
 pub struct Outcome {
     /// The name the photo's clicks are asked under.
     pub key: String,
+    /// The photo's people and animals, all zero where there are none.
     pub subject: Coverage,
 }
 
 /// What [`Engine::describe`] says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Info {
+    /// The selection model, as its id, `@`, and the first 16 hex digits of its
+    /// weights' SHA-256.
     pub model: String,
+    /// The panoptic model's id, which finds people and animals.
     pub panoptic: String,
     /// The sky model, empty when the worker has none.
     pub sky: String,
+    /// The execution provider the models run on, as the runtime names it.
     pub provider: String,
 }
 
@@ -126,7 +132,7 @@ impl Model {
 }
 
 impl Engine for Model {
-    fn analyze(&mut self, photo: &RgbImage, cancel: &AtomicBool) -> Result<Outcome, EngineError> {
+    fn analyze(&mut self, photo: &RgbImage, cancel: Cancel<'_>) -> Result<Outcome, EngineError> {
         let key = protocol::analysis_key(photo);
         if let Some(entry) = self.cache.get(&key) {
             return Ok(Outcome {
@@ -152,7 +158,7 @@ impl Engine for Model {
         &mut self,
         key: &str,
         prompt: &Prompt,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Coverage, EngineError> {
         let entry = match self.cache.get(key) {
             Some(entry) => entry,
@@ -165,7 +171,7 @@ impl Engine for Model {
             .map_err(engine_error)
     }
 
-    fn sky(&mut self, photo: &RgbImage, cancel: &AtomicBool) -> Result<Coverage, EngineError> {
+    fn sky(&mut self, photo: &RgbImage, cancel: Cancel<'_>) -> Result<Coverage, EngineError> {
         let Some(sky) = &mut self.sky else {
             return Err(EngineError::Failed(InferenceError::ModelInvalid(
                 "this worker has no sky model; start it with --sky-model".into(),
@@ -178,7 +184,7 @@ impl Engine for Model {
         let spec = self.session.spec();
         Info {
             model: format!("{}@{}", spec.id, &spec.files[1].sha256[..16]),
-            panoptic: rawmakase_inference::PANOPTIC.id.to_string(),
+            panoptic: rawmakase_selection::PANOPTIC.id.to_string(),
             sky: self
                 .sky
                 .as_ref()
@@ -244,11 +250,32 @@ struct Cancels {
 }
 
 impl<E: Engine> Server<E> {
+    /// A worker answering with `engine`, with nothing running or cancelled.
     pub fn new(engine: E) -> Self {
         Self {
             engine: std::sync::Mutex::new(engine),
             cancels: std::sync::Mutex::new(Cancels::default()),
         }
+    }
+}
+
+impl<E: Engine> Server<E> {
+    /// The engine, one request at a time. A run that panicked was caught in
+    /// [`Self::run`], so the lock is never poisoned by one; it is taken back
+    /// all the same rather than failing every request after it.
+    fn engine(&self) -> std::sync::MutexGuard<'_, E> {
+        self.engine.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    /// Runs `f` on the engine; a panic in it is that request's failure.
+    fn run<T>(&self, f: impl FnOnce(&mut E) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        let mut engine = self.engine();
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&mut engine))).unwrap_or_else(
+            |_| {
+                Err(EngineError::Failed(InferenceError::Failed(
+                    "the model stopped unexpectedly".into(),
+                )))
+            },
+        )
     }
 }
 
@@ -303,7 +330,7 @@ impl<E: Engine + 'static> Server<E> {
             let running = Arc::new(AtomicBool::new(false));
             match request.op {
                 Op::Ping => {
-                    let info = self.engine.lock().expect("engine lock").describe();
+                    let info = self.engine().describe();
                     self.answer(
                         &mut stream,
                         &request_id,
@@ -319,7 +346,20 @@ impl<E: Engine + 'static> Server<E> {
                     width,
                     height,
                     pixels,
+                    processing,
                 } => {
+                    if processing != SUBJECT.processing_version {
+                        self.refuse(
+                            &mut stream,
+                            &request_id,
+                            Code::Unsupported,
+                            format!(
+                                "this worker's selection processing is version {}, the request asks for {processing}",
+                                SUBJECT.processing_version
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                     let photo = match photo(width, height, pixels) {
                         Ok(photo) => photo,
                         Err(why) => {
@@ -331,11 +371,7 @@ impl<E: Engine + 'static> Server<E> {
                         self.refuse(&mut stream, &request_id, Code::Invalid, why)?;
                         return Ok(());
                     }
-                    let outcome = self
-                        .engine
-                        .lock()
-                        .expect("engine lock")
-                        .analyze(&photo, &running);
+                    let outcome = self.run(|e| e.analyze(&photo, Cancel::new(&running)));
                     self.cancels
                         .lock()
                         .expect("cancel registry")
@@ -363,7 +399,20 @@ impl<E: Engine + 'static> Server<E> {
                     width,
                     height,
                     pixels,
+                    processing,
                 } => {
+                    if processing != SKY.processing_version {
+                        self.refuse(
+                            &mut stream,
+                            &request_id,
+                            Code::Unsupported,
+                            format!(
+                                "this worker's sky processing is version {}, the request asks for {processing}",
+                                SKY.processing_version
+                            ),
+                        )?;
+                        return Ok(());
+                    }
                     let photo = match photo(width, height, pixels) {
                         Ok(photo) => photo,
                         Err(why) => {
@@ -375,11 +424,7 @@ impl<E: Engine + 'static> Server<E> {
                         self.refuse(&mut stream, &request_id, Code::Invalid, why)?;
                         return Ok(());
                     }
-                    let outcome = self
-                        .engine
-                        .lock()
-                        .expect("engine lock")
-                        .sky(&photo, &running);
+                    let outcome = self.run(|e| e.sky(&photo, Cancel::new(&running)));
                     self.cancels
                         .lock()
                         .expect("cancel registry")
@@ -423,11 +468,7 @@ impl<E: Engine + 'static> Server<E> {
                         self.refuse(&mut stream, &request_id, Code::Invalid, why)?;
                         return Ok(());
                     }
-                    let coverage = self
-                        .engine
-                        .lock()
-                        .expect("engine lock")
-                        .segment(&key, &prompt, &running);
+                    let coverage = self.run(|e| e.segment(&key, &prompt, Cancel::new(&running)));
                     self.cancels
                         .lock()
                         .expect("cancel registry")
@@ -547,12 +588,12 @@ fn photo(width: u32, height: u32, pixels: Vec<u8>) -> Result<RgbImage, String> {
             pixels.len()
         ));
     }
-    if width as usize > rawmakase_inference::process::MAX_INPUT_SIDE
-        || height as usize > rawmakase_inference::process::MAX_INPUT_SIDE
+    if width as usize > rawmakase_selection::process::MAX_INPUT_SIDE
+        || height as usize > rawmakase_selection::process::MAX_INPUT_SIDE
     {
         return Err(format!(
             "the photo's sides must be at most {}",
-            rawmakase_inference::process::MAX_INPUT_SIDE
+            rawmakase_selection::process::MAX_INPUT_SIDE
         ));
     }
     Ok(RgbImage {

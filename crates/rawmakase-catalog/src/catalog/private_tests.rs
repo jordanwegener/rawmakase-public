@@ -12,7 +12,7 @@ fn supplied_catalog_is_preserved_and_all_images_import() -> Result<()> {
     let before = Identity::read(&source)?;
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("import.rawmakase");
-    import_lightroom(&source, &out)?;
+    import_lightroom(&crate::catalog::Opener::for_tests(), &source, &out)?;
     let c = Catalog::open(&out)?;
     let photos = c.photos()?;
     assert_eq!(photos.len(), 8112);
@@ -21,7 +21,7 @@ fn supplied_catalog_is_preserved_and_all_images_import() -> Result<()> {
     let archive: Vec<u8> =
         c.db_for_tests()
             .query_row("SELECT original_catalog FROM sources", [], |r| r.get(0))?;
-    assert_eq!(archive, std::fs::read(&source)?);
+    assert!(archive.is_empty());
     assert_eq!(before, Identity::read(&source)?);
     for (id, make, model) in [
         (PhotoId(350644), "Sony", "ILCE-7M2"),
@@ -32,7 +32,7 @@ fn supplied_catalog_is_preserved_and_all_images_import() -> Result<()> {
             model: model.into(),
             ..Default::default()
         };
-        let (profiles, _) = crate::camera_profiles::installed(&m);
+        let (profiles, _) = crate::camera_profiles::ProfileLibrary::none().installed(&m);
         let text = c
             .lightroom_develop(id)?
             .context("Missing representative settings")?;

@@ -1,13 +1,18 @@
 //! Minimal bounded TIFF directory reading for RAW containers (ARW, DNG, the TIFF
-//! inside RAF) and the EXIF embedded in JPEGs, PNGs, WebPs, AVIFs and JPEG XL
-//! files. Reads only the directories and tags it is asked for.
+//! inside RAF) and the EXIF embedded in JPEGs, PNGs, WebPs, AVIFs, HEIFs and
+//! JPEG XL files. Reads only the directories and tags it is asked for.
+#![forbid(unsafe_code)]
+// Every public item says what it is for: this crate is a contract other crates
+// and clients build on.
+#![warn(missing_docs)]
 use std::{
     collections::BTreeMap,
     fs::File,
     io::{Read, Seek, SeekFrom},
 };
 
-/// TIFF field types.
+/// TIFF field types: the codes TIFF 6.0 gives them, under its names.
+#[allow(missing_docs)]
 pub mod kind {
     pub const BYTE: u16 = 1;
     pub const ASCII: u16 = 2;
@@ -26,9 +31,14 @@ pub mod kind {
 }
 use kind::*;
 
+/// One directory entry as stored.
 pub struct Entry {
+    /// Its field type ([`kind`]).
     pub kind: u16,
+    /// How many values of that type it has.
     pub count: u32,
+    /// The four bytes after the count, in the file's byte order: the values
+    /// themselves when they fit, else where they are, from `base`.
     pub value: [u8; 4],
 }
 impl Entry {
@@ -50,7 +60,9 @@ pub struct Tiff<R = File> {
     base: u64,
     /// How many bytes from `base` the TIFF may span; `None` to the file's end.
     len: Option<u64>,
+    /// Little-endian (`II`), else big-endian (`MM`).
     pub little: bool,
+    /// Where the first directory is, from `base`.
     pub first: u64,
 }
 impl<R: Read + Seek> Tiff<R> {
@@ -61,7 +73,8 @@ impl<R: Read + Seek> Tiff<R> {
     }
     /// The TIFF of `len` bytes at `base`, embedded in another file's container
     /// (a JPEG's APP1 segment, a PNG's eXIf chunk, a WebP's EXIF chunk, an
-    /// AVIF's Exif item, a JPEG XL's Exif box): nothing outside it is read.
+    /// AVIF's or HEIF's Exif item, a JPEG XL's Exif box): nothing outside it is
+    /// read.
     pub fn open_within(f: R, base: u64, len: u64) -> Option<Self> {
         Self::start(f, base, Some(len))
     }
@@ -119,6 +132,7 @@ impl<R: Read + Seek> Tiff<R> {
         t.first = t.u32(&h[4..8]) as u64;
         Some(t)
     }
+    /// `b`'s first two bytes as a number, in this TIFF's byte order.
     pub fn u16(&self, b: &[u8]) -> u16 {
         let a = [b[0], b[1]];
         if self.little {
@@ -127,6 +141,7 @@ impl<R: Read + Seek> Tiff<R> {
             u16::from_be_bytes(a)
         }
     }
+    /// `b`'s first four bytes as a number, in this TIFF's byte order.
     pub fn u32(&self, b: &[u8]) -> u32 {
         let a = [b[0], b[1], b[2], b[3]];
         if self.little {
@@ -148,6 +163,8 @@ impl<R: Read + Seek> Tiff<R> {
         self.f.read_exact(&mut b).ok()?;
         Some(b)
     }
+    /// The directory at `offset` from `base`, by tag; `None` when it can't be
+    /// read, or has no entries or more than 1,000.
     pub fn ifd(&mut self, offset: u64) -> Option<BTreeMap<u16, Entry>> {
         let count = self.bytes(offset, 2)?;
         let n = self.u16(&count) as usize;

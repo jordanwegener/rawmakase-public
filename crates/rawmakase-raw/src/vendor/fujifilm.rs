@@ -8,7 +8,7 @@
 //! 0x2FF0 WB_GRGBLevels, 0x9650 RawExposureBias, 0xC000 RAFData; raw image
 //! directory tags 0xF001–0xF003 width, height and bits, 0xF005 the row stride
 //! (32-bit words), 0xF006 the packing, 0xF007–0xF008 the data's offset and
-//! length, 0xF009 the colour filter's phase, 0xF00A black levels, 0xF00C
+//! length, 0xF009 the color filter's phase, 0xF00A black levels, 0xF00C
 //! the standard illuminants' white balance, 0xF00E as-shot white balance;
 //! maker note 0x1403 DevelopmentDynamicRange.
 //!
@@ -61,7 +61,7 @@ pub(crate) struct Records<'a>(Vec<(u16, &'a [u8])>);
 impl<'a> Records<'a> {
     /// The records of the directory `dir`: a count, then per record its tag,
     /// its length and its bytes.
-    pub fn parse(dir: &'a [u8]) -> Self {
+    pub(crate) fn parse(dir: &'a [u8]) -> Self {
         let b = Bytes::new(dir, Order::Big);
         let count = b.u32(0).unwrap_or(0).min(4096);
         let mut at = 4u64;
@@ -78,11 +78,11 @@ impl<'a> Records<'a> {
         }
         Self(out)
     }
-    pub fn get(&self, tag: u16) -> Option<&'a [u8]> {
+    pub(crate) fn get(&self, tag: u16) -> Option<&'a [u8]> {
         self.0.iter().find(|r| r.0 == tag).map(|r| r.1)
     }
     /// A record of two 16-bit values.
-    pub fn pair(&self, tag: u16) -> Option<[u32; 2]> {
+    pub(crate) fn pair(&self, tag: u16) -> Option<[u32; 2]> {
         let v = self.get(tag).filter(|v| v.len() == 4)?;
         Some([
             u32::from(u16::from_be_bytes([v[0], v[1]])),
@@ -116,10 +116,10 @@ pub(crate) fn super_ccd(records: &Records) -> Option<SuperCcd> {
     }
 }
 
-/// The colour filter at the stored data's corner: X-Trans from XTransLayout
-/// (36 colours, 0 red, 1 green, 2 blue, last first), a Super CCD's fixed
+/// The color filter at the stored data's corner: X-Trans from XTransLayout
+/// (36 colors, 0 red, 1 green, 2 blue, last first), a Super CCD's fixed
 /// diagonal patterns, else RGGB moved by the filter's phase (the raw image
-/// directory's 0xF009, our own measurement; FujiLayout's colours are not the
+/// directory's 0xF009, our own measurement; FujiLayout's colors are not the
 /// ones RAWmakase has always read).
 pub(crate) fn cfa(records: &Records, phase: u32) -> Cfa {
     if let Some(x) = records.get(XTRANS_LAYOUT)
@@ -311,7 +311,7 @@ fn raf_data_table(data: &[u8], [green, ..]: [u32; 3]) -> Option<[[u32; 3]; 2]> {
 }
 
 /// The X-A bodies' RAFData list (our own measurements): from byte 512,
-/// little-endian 32-bit (light source, colour temperature, red, green,
+/// little-endian 32-bit (light source, color temperature, red, green,
 /// second green, blue) per preset, the first the camera's automatic levels
 /// (light source and temperature 0), every green the same; red and blue are
 /// on half green's scale. Returns (light source, (green, red, blue)) per
@@ -380,8 +380,33 @@ fn note_short(notes: &[u8], tag: u16) -> Option<u16> {
     })
 }
 
+/// Fujifilm film simulation names offered as suggestions for picture-style
+/// defaults. Emitted names are stable persisted keys.
+pub(crate) const KNOWN_LOOKS: &[&str] = &[
+    "Provia",
+    "Velvia",
+    "Astia",
+    "Classic Chrome",
+    "Pro Neg. Hi",
+    "Pro Neg. Std",
+    "Classic Neg.",
+    "Nostalgic Neg.",
+    "Eterna",
+    "Eterna Bleach Bypass",
+    "Reala Ace",
+    "Acros",
+    "Acros + Ye",
+    "Acros + R",
+    "Acros + G",
+    "Monochrome",
+    "Monochrome + Ye",
+    "Monochrome + R",
+    "Monochrome + G",
+    "Sepia",
+];
+
 /// The film simulation of the maker notes: a black and white one is in Saturation
-/// (0x1003), a colour one in FilmMode (0x1401).
+/// (0x1003), a color one in FilmMode (0x1401) (ExifTool's FujiFilm tag documentation).
 pub(crate) fn film_simulation(notes: &[u8]) -> Option<String> {
     let mono = note_short(notes, 0x1003).and_then(|v| {
         Some(match v {
@@ -442,6 +467,33 @@ mod tests {
         assert_eq!(film_simulation(&acros).as_deref(), Some("Acros"));
         assert_eq!(film_simulation(&notes(&[(0x1401, 0x7777)])), None);
         assert_eq!(film_simulation(b"other"), None);
+        // Pin every emitted film simulation name and verify KNOWN_LOOKS matches.
+        for &(tag, code, want) in &[
+            (0x1401u16, 0u16, "Provia"),
+            (0x1401, 0x200, "Velvia"),
+            (0x1401, 0x100, "Astia"),
+            (0x1401, 0x500, "Pro Neg. Std"),
+            (0x1401, 0x501, "Pro Neg. Hi"),
+            (0x1401, 0x600, "Classic Chrome"),
+            (0x1401, 0x700, "Eterna"),
+            (0x1401, 0x800, "Classic Neg."),
+            (0x1401, 0x900, "Eterna Bleach Bypass"),
+            (0x1401, 0xa00, "Nostalgic Neg."),
+            (0x1401, 0xb00, "Reala Ace"),
+            (0x1003, 0x300, "Monochrome"),
+            (0x1003, 0x301, "Monochrome + R"),
+            (0x1003, 0x302, "Monochrome + Ye"),
+            (0x1003, 0x303, "Monochrome + G"),
+            (0x1003, 0x310, "Sepia"),
+            (0x1003, 0x500, "Acros"),
+            (0x1003, 0x501, "Acros + R"),
+            (0x1003, 0x502, "Acros + Ye"),
+            (0x1003, 0x503, "Acros + G"),
+        ] {
+            let n = notes(&[(tag, code)]);
+            assert_eq!(film_simulation(&n).as_deref(), Some(want));
+            assert!(KNOWN_LOOKS.contains(&want), "missing {want}");
+        }
     }
 
     /// A header directory of `records`.
@@ -488,7 +540,7 @@ mod tests {
         assert_eq!(names(&cfa(&Records::parse(&d), 1)), "GR/Bg");
         let d = directory(&[(0x130, &[0x80, 0x81, 0x82, 0x83])]);
         assert_eq!(names(&cfa(&Records::parse(&d), 0)), "RB/Gg/BR/gG");
-        // X-Trans: the layout's last colour first.
+        // X-Trans: the layout's last color first.
         let mut x = [1u8; 36];
         x[35] = 0;
         x[34] = 2;

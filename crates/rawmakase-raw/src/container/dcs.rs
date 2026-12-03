@@ -19,16 +19,16 @@ use crate::info::{Cfa, RawInfo};
 use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
-use std::sync::atomic::{AtomicBool, Ordering};
+use rawmakase_cancel::Cancel;
 
-const KODAK_IFD: u16 = 0x8290;
+pub(crate) const KODAK_IFD: u16 = 0x8290;
 /// BlackLevelTop and BlackLevelBottom.
 const BLACK_LEVELS: [u16; 2] = [0x03ef, 0x03f0];
 /// WhiteBalance (the setting as shot), and the neutral levels of each
 /// setting from WB_RGBLevelsDaylight on (red, green, blue).
 const WHITE_BALANCE: u16 = 0x03fc;
 const DAYLIGHT: u16 = 0x0848;
-const GRAY_RESPONSE_CURVE: u16 = 0x0123;
+pub(crate) const GRAY_RESPONSE_CURVE: u16 = 0x0123;
 /// ImageExpansionTable: the KodakIFD's curve, the one the codes are on.
 const EXPANSION_TABLE: u16 = 0x090d;
 const BORDERS: [u16; 4] = [0x03eb, 0x03ec, 0x03ed, 0x03ee];
@@ -152,12 +152,12 @@ pub(crate) fn open(t: TiffFile) -> Result<RawInfo> {
                 .and_then(|v| <[f64; 3]>::try_from(v).ok())
                 .filter(|l| l.iter().all(|v| v.is_finite() && *v > 0.))
         };
-        // The as-shot setting's levels: green over each colour's.
+        // The as-shot setting's levels: green over each color's.
         let setting = t.int(k, WHITE_BALANCE).filter(|&s| s <= 5).unwrap_or(0);
         if let Some([r, g, b]) = levels(DAYLIGHT + setting as u16) {
             info.cam_mul = [(g / r) as f32, 1., (g / b) as f32, 1.];
         }
-        // The daylight preset: the levels green over each colour's, scaled
+        // The daylight preset: the levels green over each color's, scaled
         // by green, whole.
         if let Some([r, g, b]) = levels(DAYLIGHT) {
             info.presets.daylight = [
@@ -204,11 +204,14 @@ fn eight_bit_ifd<'a>(t: &'a TiffFile) -> Option<&'a Ifd> {
         })
 }
 
+/// How much of an older DCS's make is read to tell it by.
+pub(crate) const EIGHT_BIT_MAKE_MAX: usize = 16;
+
 /// Whether the TIFF `t` is an older Kodak DCS TIFF of 8-bit codes on a
 /// curve: Kodak's make, IFD0's curve and an 8-bit image of a sensor's size.
 pub(crate) fn is_dcs_eight_bit(t: &TiffFile) -> bool {
     let ifd0 = &t.ifds[0];
-    t.text_upto(ifd0, 271, 16)
+    t.text_upto(ifd0, 271, EIGHT_BIT_MAKE_MAX)
         .is_some_and(|m| m.trim().eq_ignore_ascii_case("KODAK"))
         && t.shape(ifd0, GRAY_RESPONSE_CURVE)
             .is_some_and(|(_, n)| n == 256)
@@ -279,7 +282,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &DcsPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let count = crate::io::samples(plan.width, plan.height, 1)?;
     let (at, size) = plan.strip;
@@ -331,7 +334,7 @@ pub(crate) fn decode(
     let mut data = data;
     if let Some(curve) = &plan.curve {
         for (i, v) in data.iter_mut().enumerate() {
-            if i % (1 << 20) == 0 && cancel.load(Ordering::Relaxed) {
+            if i % (1 << 20) == 0 && cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             *v = curve[usize::from(*v).min(curve.len().saturating_sub(1))];
@@ -341,7 +344,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [info.margins[0], info.margins[1], info.width, info.height],
         black: [plan.black; 4],
         black_pattern: (0, 0, Vec::new()),
@@ -350,10 +353,52 @@ pub(crate) fn decode(
     })
 }
 
+/// An older big-endian DCS TIFF: IFD0 a 2 × 1 RGB thumbnail with the curve
+/// (code times 3), and a SubIFD of 1024 × 2 8-bit codes `codes`, for tests
+/// here and in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn eight_bit_test_file(codes: &[u8]) -> Vec<u8> {
+    use crate::container::test_tiff::{E, ascii, dir, long, offsets, short, shorts, tiff};
+    const BE: Order = Order::Big;
+    let curve: Vec<u16> = (0..256u16).map(|v| v * 3).collect();
+    let thumbnail = [200u8, 100, 50, 10, 20, 30];
+    let at = offsets(&[codes, &thumbnail, &[]]);
+    let (thumbnail_at, raw_at) = (at[1], at[2]);
+    let raw = dir(
+        &[
+            long(BE, 256, &[1024]),
+            long(BE, 257, &[2]),
+            short(BE, 258, &[8]),
+            short(BE, 262, &[1]),
+            long(BE, 273, &[8]),
+            long(BE, 279, &[codes.len() as u32]),
+        ],
+        raw_at,
+        BE,
+    );
+    let ifd0 = vec![
+        long(BE, 256, &[2]),
+        long(BE, 257, &[1]),
+        short(BE, 258, &[8, 8, 8]),
+        short(BE, 259, &[1]),
+        short(BE, 262, &[2]),
+        ascii(271, "KODAK           "),
+        ascii(272, "DCS460D         FILE VERSION 3  "),
+        long(BE, 273, &[thumbnail_at]),
+        short(BE, 277, &[3]),
+        long(BE, 278, &[1]),
+        long(BE, 279, &[thumbnail.len() as u32]),
+        E(GRAY_RESPONSE_CURVE, 3, shorts(BE, &curve)),
+        long(BE, 330, &[raw_at]),
+    ];
+    tiff(b"MM\0*", BE, ifd0, vec![], &[codes, &thumbnail, &raw])
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::container::test_tiff::{E, ascii, dir, long, offsets, short, shorts, tiff};
+    use std::sync::atomic::AtomicBool;
 
     const BE: Order = Order::Big;
 
@@ -366,7 +411,7 @@ mod tests {
     /// A big-endian DCS TIFF of 4 × 2 samples coded as `jpeg`, the curve
     /// doubling codes, and a KodakIFD with black levels 10 and 13, the
     /// Daylight levels and WhiteBalance 0.
-    fn dcs(jpeg: &[u8]) -> Vec<u8> {
+    pub(crate) fn dcs(jpeg: &[u8]) -> Vec<u8> {
         dcs_coded(jpeg, 7, 4096)
     }
 
@@ -418,15 +463,18 @@ mod tests {
         let file = dcs(&jpeg);
         let info = crate::open(&file).unwrap();
         assert_eq!(info.variant, Variant::DcsLosslessJpeg);
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.data, samples.iter().map(|v| v * 2).collect::<Vec<_>>());
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
+        assert_eq!(
+            s.data.u16s(),
+            samples.iter().map(|v| v * 2).collect::<Vec<_>>()
+        );
         // Black: the mean of the top and bottom levels, rounding up.
         assert_eq!((s.black, s.white), ([12; 4], 4095));
         // WhiteBalance 0: the Daylight levels, green over each.
         assert_eq!(info.cam_mul, [0.5, 1., 2., 1.]);
         assert_eq!(info.presets.daylight, [500., 1000., 2000.]);
         assert_eq!(
-            crate::decode(&info, &file, &AtomicBool::new(true)).unwrap_err(),
+            crate::decode(&info, &file, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
             Error::Cancelled
         );
     }
@@ -440,62 +488,36 @@ mod tests {
         let file = dcs_coded(&[row, row].concat(), 65000, 1024);
         let info = crate::open(&file).unwrap();
         assert_eq!(info.variant, Variant::DcsKodak);
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
         // The codes through the 1024-entry curve (doubling).
-        assert_eq!(s.data, [20, 24, 36, 42, 20, 24, 36, 42]);
+        assert_eq!(s.data.u16s(), [20, 24, 36, 42, 20, 24, 36, 42]);
         assert_eq!(
-            crate::decode(&info, &file, &AtomicBool::new(true)).unwrap_err(),
+            crate::decode(&info, &file, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
             Error::Cancelled
         );
         for end in 0..file.len() {
             if let Ok(info) = crate::open(&file[..end]) {
-                let _ = crate::decode(&info, &file[..end], &AtomicBool::new(false));
+                let _ = crate::decode(&info, &file[..end], Cancel::NEVER);
             }
         }
-    }
-
-    /// An older big-endian DCS TIFF: IFD0's curve (code times 3) and a
-    /// SubIFD of 1024 × 2 8-bit codes `codes`.
-    fn eight_bit(codes: &[u8]) -> Vec<u8> {
-        let curve: Vec<u16> = (0..256u16).map(|v| v * 3).collect();
-        let raw_at = offsets(&[codes, &[]])[1];
-        let raw = dir(
-            &[
-                long(BE, 256, &[1024]),
-                long(BE, 257, &[2]),
-                short(BE, 258, &[8]),
-                short(BE, 262, &[1]),
-                long(BE, 273, &[8]),
-                long(BE, 279, &[codes.len() as u32]),
-            ],
-            raw_at,
-            BE,
-        );
-        let ifd0 = vec![
-            ascii(271, "KODAK           "),
-            ascii(272, "DCS460D         FILE VERSION 3  "),
-            E(GRAY_RESPONSE_CURVE, 3, shorts(BE, &curve)),
-            long(BE, 330, &[raw_at]),
-        ];
-        tiff(b"MM\0*", BE, ifd0, vec![], &[codes, &raw])
     }
 
     #[test]
     fn older_dcs_tiffs_are_8_bit_codes_on_a_curve() {
         let codes: Vec<u8> = (0..2048).map(|i| (i % 256) as u8).collect();
-        let file = eight_bit(&codes);
+        let file = super::eight_bit_test_file(&codes);
         let info = crate::open(&file).unwrap();
         assert_eq!(info.variant, Variant::DcsEightBit);
         assert_eq!(
             (info.make.as_str(), info.model.as_str()),
             ("Kodak", "DCS460D")
         );
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.data[..4], [0, 3, 6, 9]);
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
+        assert_eq!(s.data.u16s()[..4], [0, 3, 6, 9]);
         assert_eq!(s.white, 765);
         for end in 0..file.len() {
             if let Ok(info) = crate::open(&file[..end]) {
-                let _ = crate::decode(&info, &file[..end], &AtomicBool::new(false));
+                let _ = crate::decode(&info, &file[..end], Cancel::NEVER);
             }
         }
     }
@@ -506,15 +528,15 @@ mod tests {
         let file = dcs(&crate::codec::ljpeg::tests::encode(&samples, 4, 12, 1));
         for end in 0..file.len() {
             if let Ok(info) = crate::open(&file[..end]) {
-                let _ = crate::decode(&info, &file[..end], &AtomicBool::new(false));
+                let _ = crate::decode(&info, &file[..end], Cancel::NEVER);
             }
         }
-        let mut noisy = file.clone();
+        let mut noisy = file;
         for (i, b) in noisy.iter_mut().enumerate().skip(8) {
             *b ^= (i * 7919 % 251) as u8;
         }
         if let Ok(info) = crate::open(&noisy) {
-            let _ = crate::decode(&info, &noisy, &AtomicBool::new(false));
+            let _ = crate::decode(&info, &noisy, Cancel::NEVER);
         }
     }
 }

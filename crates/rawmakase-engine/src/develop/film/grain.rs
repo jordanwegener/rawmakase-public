@@ -3,6 +3,8 @@
 //! The random field is newly authored smooth lattice noise. Preview filtering
 //! uses a statistical area-average model, not a stored texture or output table.
 
+use rawmakase_cancel::Cancel;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
 use anyhow::{Result, ensure};
@@ -113,7 +115,15 @@ fn noise(x: f64, y: f64, width: f64, scale: f64, seed: u64, stream: u64) -> f64 
         + 0.30 * fine * band_attenuation(width / 2.03, [scale; 2]))
 }
 
-fn rgb_noise(x: f64, y: f64, width: f64, scale: f64, seed: u64, color: f64) -> [f64; 3] {
+fn rgb_noise(
+    x: f64,
+    y: f64,
+    width: f64,
+    scale: f64,
+    seed: u64,
+    color: f64,
+    luma: [f64; 3],
+) -> [f64; 3] {
     let neutral = noise(x, y, width, scale, seed, 0);
     let mut delta = [neutral; 3];
     if color > 0.0 {
@@ -124,23 +134,23 @@ fn rgb_noise(x: f64, y: f64, width: f64, scale: f64, seed: u64, color: f64) -> [
         // Two opponent axes have zero luminance, so Color=0 is exactly
         // neutral and adding color preserves luminance RMS.
         delta[0] += red;
-        delta[1] -= (0.2126 * red + 0.0722 * blue) / 0.7152;
+        delta[1] -= (luma[0] * red + luma[2] * blue) / luma[1];
         delta[2] += blue;
     }
     delta
 }
 
-fn opponent_noise(neutral: f64, u: f64, v: f64, color: f64) -> [f64; 3] {
+fn opponent_noise(neutral: f64, u: f64, v: f64, color: f64, luma: [f64; 3]) -> [f64; 3] {
     let red = 0.60 * color * (u - 0.25 * v);
     let blue = 0.60 * color * (v - 0.25 * u);
     [
         neutral + red,
-        neutral - (0.2126 * red + 0.0722 * blue) / 0.7152,
+        neutral - (luma[0] * red + luma[2] * blue) / luma[1],
         neutral + blue,
     ]
 }
 
-fn band_rgb(x: f64, y: f64, seed: u64, stream: u64, color: f64) -> [f64; 3] {
+fn band_rgb(x: f64, y: f64, seed: u64, stream: u64, color: f64, luma: [f64; 3]) -> [f64; 3] {
     let neutral = field(x, y, seed, stream);
     if color == 0.0 {
         [neutral; 3]
@@ -150,6 +160,7 @@ fn band_rgb(x: f64, y: f64, seed: u64, stream: u64, color: f64) -> [f64; 3] {
             field(x, y, seed, stream + 16),
             field(x, y, seed, stream + 32),
             color,
+            luma,
         )
     }
 }
@@ -218,7 +229,7 @@ fn exact_band(
     grid: PreviewGrid,
     width: f64,
     phase: [f64; 2],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Option<ExactBand>> {
     let output_width = width * grid.scale[0].min(grid.scale[1]);
     if grid.scale == [1.0; 2] || output_width <= 0.25 {
@@ -250,7 +261,14 @@ fn exact_band(
     }))
 }
 
-fn exact_rgb(x: &AxisWeights, y: &AxisWeights, seed: u64, stream: u64, color: f64) -> [f64; 3] {
+fn exact_rgb(
+    x: &AxisWeights,
+    y: &AxisWeights,
+    seed: u64,
+    stream: u64,
+    color: f64,
+    luma: [f64; 3],
+) -> [f64; 3] {
     let mut values = [0.0; 3];
     for (iy, wy) in y.values.iter().copied().enumerate() {
         for (ix, wx) in x.values.iter().copied().enumerate() {
@@ -264,7 +282,7 @@ fn exact_rgb(x: &AxisWeights, y: &AxisWeights, seed: u64, stream: u64, color: f6
             }
         }
     }
-    opponent_noise(values[0], values[1], values[2], color)
+    opponent_noise(values[0], values[1], values[2], color, luma)
 }
 
 fn finite(value: f32) -> f64 {
@@ -279,15 +297,18 @@ fn store(value: f64) -> f32 {
     value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
 }
 
-pub(super) fn apply(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn apply_in(
     pixels: &mut [[f32; 3]],
     size: [u32; 2],
     full: [u32; 2],
     origin: [u32; 2],
     f: FilmEffects,
     output_scale: [f32; 2],
-    cancel: &AtomicBool,
+    space: super::Space,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
+    let luma_weights = space.weights();
     if !f.grain_active() {
         return Ok(());
     }
@@ -367,14 +388,21 @@ pub(super) fn apply(
                     }
                     let gx = (i64::from(origin[0]) + x as i64 - 1).clamp(0, i64::from(full[0]) - 1);
                     let px = (gx as f64 + 0.5) / scale[0];
-                    let coarse =
-                        band_rgb(px / grain_width, py / grain_width, f.grain_seed, 0, color);
+                    let coarse = band_rgb(
+                        px / grain_width,
+                        py / grain_width,
+                        f.grain_seed,
+                        0,
+                        color,
+                        luma_weights,
+                    );
                     let fine = band_rgb(
                         2.03 * px / grain_width + 13.7,
                         2.03 * py / grain_width - 7.9,
                         f.grain_seed,
                         1,
                         color,
+                        luma_weights,
                     );
                     for (c, (coarse, fine)) in coarse.into_iter().zip(fine).enumerate() {
                         value[c] = coarse as f32;
@@ -429,15 +457,17 @@ pub(super) fn apply(
                     // Soften luminance detail, preserving the input's opponent
                     // chroma even when Color=0 and Resolution is low.
                     let delta = source_mix
-                        * (0.2126 * (soft[0] - original[0])
-                            + 0.7152 * (soft[1] - original[1])
-                            + 0.0722 * (soft[2] - original[2]));
+                        * (luma_weights[0] * (soft[0] - original[0])
+                            + luma_weights[1] * (soft[1] - original[1])
+                            + luma_weights[2] * (soft[2] - original[2]));
                     original.map(|v| v + delta)
                 } else {
                     original
                 };
-                let luma =
-                    (0.2126 * source[0] + 0.7152 * source[1] + 0.0722 * source[2]).clamp(0.0, 1.0);
+                let luma = (luma_weights[0] * source[0]
+                    + luma_weights[1] * source[1]
+                    + luma_weights[2] * source[2])
+                    .clamp(0.0, 1.0);
                 // Quadratic Bernstein weights form a continuous partition of
                 // unity across shadows, midtones and highlights.
                 let tonal = shadows * (1.0 - luma).powi(2)
@@ -469,6 +499,7 @@ pub(super) fn apply(
                                 f.grain_seed,
                                 band as u64,
                                 color,
+                                luma_weights,
                             );
                             for (channel, sample) in output.iter_mut().zip(integrated) {
                                 *channel = (1.0 - exact.blend) * *channel + exact.blend * sample;
@@ -479,13 +510,35 @@ pub(super) fn apply(
                 } else {
                     let px = f64::from(origin[0]) + x as f64 + 0.5;
                     let py = f64::from(origin[1]) + y as f64 + 0.5;
-                    rgb_noise(px, py, grain_width, 1.0, f.grain_seed, color)
+                    rgb_noise(px, py, grain_width, 1.0, f.grain_seed, color, luma_weights)
                 };
                 *pixel = std::array::from_fn(|c| store(source[c] + amplitude * delta[c]));
             }
             Ok(())
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+fn apply(
+    pixels: &mut [[f32; 3]],
+    size: [u32; 2],
+    full: [u32; 2],
+    origin: [u32; 2],
+    f: FilmEffects,
+    output_scale: [f32; 2],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    apply_in(
+        pixels,
+        size,
+        full,
+        origin,
+        f,
+        output_scale,
+        super::Space::Sdr(crate::color::OutputSpace::Srgb),
+        Cancel::new(cancel),
+    )
 }
 
 #[cfg(test)]
@@ -718,7 +771,14 @@ mod tests {
             for position in [[0, 0], [5, 4], [15, 11]] {
                 let horizontal = axis_weights(position[0], full[0], scale, width, phase[0]);
                 let vertical = axis_weights(position[1], full[1], scale, width, phase[1]);
-                let projected = exact_rgb(&horizontal, &vertical, 71, stream, 0.0)[0];
+                let projected = exact_rgb(
+                    &horizontal,
+                    &vertical,
+                    71,
+                    stream,
+                    0.0,
+                    [0.2126, 0.7152, 0.0722],
+                )[0];
                 let center = [
                     (f64::from(position[0]) + 0.5) / scale,
                     (f64::from(position[1]) + 0.5) / scale,
@@ -809,7 +869,7 @@ mod tests {
         let scale = [0.125, 1.0 / 3.0];
         let horizontal = axis_weights(5, 16, scale[0], 8.0, 0.0);
         let vertical = axis_weights(0, 1, scale[1], 8.0, 0.0);
-        let projected = exact_rgb(&horizontal, &vertical, 71, 0, 0.0)[0];
+        let projected = exact_rgb(&horizontal, &vertical, 71, 0, 0.0, [0.2126, 0.7152, 0.0722])[0];
         let center = [5.5 / scale[0], 0.5 / scale[1]];
         let mut direct = 0.0;
         let mut total = 0.0;

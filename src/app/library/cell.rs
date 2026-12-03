@@ -1,5 +1,6 @@
-use crate::app::design::{Tone, radius, text};
-use crate::app::theme;
+use crate::app::ui::design::{Tone, radius, text};
+use crate::app::ui::icons::{self, Icon};
+use crate::app::ui::theme;
 use crate::catalog::Photo;
 use eframe::egui::{self, Color32, Vec2};
 
@@ -48,15 +49,25 @@ pub(super) struct Shown {
     /// Its place in the grid, from 1.
     pub number: usize,
     pub available: bool,
+    /// Its editable preview, when the catalog records one.
+    pub copy: Option<CopyState>,
     /// In the Quick Collection.
     pub quick: bool,
     pub style: Style,
     /// File details for an expanded cell, e.g. "6000 × 4000 · 29/06/2016".
     pub details: String,
-    /// Its menu acts on this photo alone, not a selection of several.
-    pub single: bool,
+    /// What its menu acts on.
+    pub target: MenuTarget,
     /// The source shows stacks (see `Filters::shows_stacks`).
     pub stacks: bool,
+    /// The Collections panel's tree, for Add to Collection.
+    pub collections: std::sync::Arc<Vec<super::collections::CollectionNode>>,
+    /// The collections the photo is in, for its badge and Go to Collection.
+    pub in_collections: Vec<(crate::catalog::CollectionId, String)>,
+    /// The source's Remove from Collection entry, if it takes photos out.
+    pub remove_from: Option<&'static str>,
+    /// The external editors' names, for Edit In.
+    pub editors: std::sync::Arc<[String]>,
 }
 pub(super) fn photo_cell(
     ui: &mut egui::Ui,
@@ -70,14 +81,19 @@ pub(super) fn photo_cell(
         mark,
         number,
         available,
+        copy,
         quick,
         style,
         details,
-        single,
+        target,
         stacks,
+        collections,
+        in_collections,
+        remove_from,
+        editors,
     } = shown;
     let stack = photo.stack.filter(|_| stacks);
-    use crate::app::photo_metadata::label_color;
+    use crate::app::library::photo_metadata::label_color;
     use egui::{Align2, FontId, Pos2, Rect, Sense, Stroke, StrokeKind};
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, style.height(width)), Sense::hover());
     let extras = style != Style::Plain;
@@ -241,24 +257,57 @@ pub(super) fn photo_cell(
             ink,
         );
     }
+    let mut went_to = None;
     if extras {
         let badges = Badges {
             quick,
             selected,
             available,
+            copy,
             ink,
         };
         footer_badges(painter, &palette, cell, footer, photo, badges);
+        // Lightroom's collection badge, for a photo in any collection the
+        // Quick Collection included (measured in Lightroom Classic 15.6);
+        // clicked, it lists them.
+        if !in_collections.is_empty() {
+            let at = Pos2::new(cell.right() - 24., cell.bottom() - footer / 2. - 1.);
+            icons::paint_at(painter, Icon::Collection, at, 11., ink);
+            let badge = ui
+                .interact(
+                    Rect::from_center_size(at, Vec2::splat(14.)),
+                    egui::Id::new(("catalog-collection-badge", photo.id)),
+                    Sense::click(),
+                )
+                .on_hover_text("In collections: click to go to one");
+            egui::Popup::menu(&badge).show(|ui| {
+                if let Some(id) = go_to_menu(ui, &in_collections) {
+                    went_to = Some(id);
+                    ui.close();
+                }
+            });
+        }
     }
     let action = photo_menu(
         &response,
         photo,
-        available,
-        single,
+        Presence {
+            available,
+            copy: copy == Some(CopyState::UpToDate),
+        },
+        target,
         super::Module::Library,
         stacks,
+        MenuCollections {
+            tree: &collections,
+            photo: &in_collections,
+            remove_from,
+            editors: &editors,
+        },
     );
-    let action = action.or(badge_clicked.then_some(PhotoAction::StackBadge));
+    let action = action
+        .or(badge_clicked.then_some(PhotoAction::StackBadge))
+        .or(went_to.map(PhotoAction::GoToCollection));
     (response, action)
 }
 /// What a cell's footer shows besides the photo's own flag and rating.
@@ -266,11 +315,35 @@ struct Badges {
     quick: bool,
     selected: bool,
     available: bool,
-    /// The colour of the cell's text.
+    copy: Option<CopyState>,
+    /// The color of the cell's text.
     ink: Color32,
 }
+/// A photo's editable preview, as its cell shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum CopyState {
+    UpToDate,
+    /// The original came back as another file: built again while it is online.
+    OutOfDate,
+}
+impl CopyState {
+    pub(in crate::app) fn of(copy: &crate::catalog::EditablePreview) -> Self {
+        if copy.out_of_date {
+            Self::OutOfDate
+        } else {
+            Self::UpToDate
+        }
+    }
+    /// What the cell's hover and the right panel say of it.
+    pub(in crate::app) fn text(self) -> &'static str {
+        match self {
+            Self::UpToDate => "Has an editable preview",
+            Self::OutOfDate => "Its editable preview is out of date",
+        }
+    }
+}
 /// The footer of a cell with extras: flag, stars, copy name, the Quick
-/// Collection marker and the offline mark.
+/// Collection marker, the editable preview mark and the offline mark.
 fn footer_badges(
     painter: &egui::Painter,
     palette: &theme::Palette,
@@ -279,12 +352,13 @@ fn footer_badges(
     photo: &Photo,
     badges: Badges,
 ) {
-    use crate::app::photo_metadata::flag_icon;
+    use crate::app::library::photo_metadata::flag_icon;
     use egui::{Align2, FontId, Pos2, Rect};
     let Badges {
         quick,
         selected,
         available,
+        copy,
         ink,
     } = badges;
     // Lightroom's Quick Collection marker, in the footer's right corner,
@@ -302,14 +376,18 @@ fn footer_badges(
         flag_icon(painter, palette, Pos2::new(x + 4., y), photo.flag, selected);
         x += 14.;
     }
+    // How far right the flag, stars and copy name reach: the editable preview
+    // mark is drawn only clear of them.
+    let mut reached = x;
     if photo.rating > 0 {
-        painter.text(
+        let stars = painter.text(
             Pos2::new(x, y),
             Align2::LEFT_CENTER,
             "★".repeat(photo.rating as usize),
             FontId::proportional(text::MICRO),
             palette.tone(if selected { Tone::PANEL } else { Tone::SOFT }),
         );
+        reached = reached.max(stars.right());
     }
     if photo.master.is_some() {
         let name = if photo.copy_name.is_empty() {
@@ -320,6 +398,7 @@ fn footer_badges(
         let galley = painter.layout_no_wrap(name.into(), FontId::proportional(text::MICRO), ink);
         let space = cell.width() * 0.36;
         let left = cell.center().x - galley.size().x.min(space) / 2.;
+        reached = reached.max(left + galley.size().x.min(space));
         painter
             .with_clip_rect(Rect::from_min_size(
                 Pos2::new(left, y - 7.),
@@ -327,15 +406,48 @@ fn footer_badges(
             ))
             .galley(Pos2::new(left, y - galley.size().y / 2.), galley, ink);
     }
+    // Lightroom's Smart Preview mark, filled while the copy is up to date,
+    // struck through once it is out of date. Left out of a cell too narrow for
+    // it beside the stars and copy name; the cell's tooltip and the Metadata
+    // panel still say whether the photo has a copy.
+    if let Some(copy) = copy
+        && let Some(mark) = copy_mark(cell, y, reached)
+    {
+        let stroke = egui::Stroke::new(1., ink);
+        painter.rect_stroke(mark, 1., stroke, egui::StrokeKind::Inside);
+        match copy {
+            CopyState::UpToDate => {
+                painter.rect_filled(mark.shrink(2.), 0., ink);
+            }
+            CopyState::OutOfDate => {
+                painter.line_segment(
+                    [mark.left_bottom(), mark.right_top()],
+                    egui::Stroke::new(1., Color32::from_rgb(210, 150, 60)),
+                );
+            }
+        }
+    }
     if !available {
         painter.text(
-            Pos2::new(cell.right() - 24., y),
+            Pos2::new(cell.right() - 38., y),
             Align2::RIGHT_CENTER,
             "?",
             FontId::proportional(text::SMALL),
             Color32::from_rgb(210, 150, 60),
         );
     }
+}
+/// Where the editable preview mark goes in a cell's footer at height `y`: a
+/// small square left of the offline mark (right-aligned 38 px from the edge),
+/// clear of it, of the collection badge (centred 24 px from the edge) and of
+/// the Quick Collection marker (10 px). `None` when the flag, stars or copy
+/// name, which reach `reached`, leave no room for it.
+fn copy_mark(cell: egui::Rect, y: f32, reached: f32) -> Option<egui::Rect> {
+    let mark = egui::Rect::from_center_size(
+        egui::Pos2::new(cell.right() - 52., y),
+        egui::Vec2::splat(8.),
+    );
+    (mark.left() >= reached + 2.).then_some(mark)
 }
 /// Lightroom's virtual copy badge: the image's lower left corner folded
 /// over. `background` is what shows behind the fold.
@@ -421,10 +533,14 @@ pub(in crate::app) enum PhotoAction {
     CopyPath,
     /// Find on Disk…: pick the file of an offline photo.
     FindOnDisk,
-    Edit(crate::app::photo_metadata::Edit),
+    Edit(crate::app::library::photo_metadata::Edit),
     Copy(super::CopyAction),
+    /// Save Metadata to Files.
+    SaveMetadata,
     /// Read Metadata from Files.
     ReadMetadata,
+    /// Edit Capture Time….
+    EditCaptureTime,
     /// Remove from Catalog.
     Remove,
     /// Move to Trash.
@@ -433,19 +549,67 @@ pub(in crate::app) enum PhotoAction {
     Rename,
     /// Move to Folder…: the photo's files to another catalog folder.
     MoveToFolder,
+    /// Export…, or Export with Previous (`previous`): the photos to files.
+    Export {
+        previous: bool,
+    },
     /// Export as Catalog…: the photos into a new catalog of their own.
     ExportCatalog,
+    /// Edit In with the external editor at this place in Preferences' list.
+    EditIn(usize),
+    /// Edit In › Configure External Editors…: Preferences on that page.
+    ConfigureEditors,
     /// Library › Previews: Build Standard-Sized Previews.
     BuildPreviews(crate::catalog::preview_cache::PreviewKind),
     /// Library › Previews: Discard 1:1 Previews, or Standard and 1:1.
     DiscardPreviews(Vec<crate::catalog::preview_cache::PreviewKind>),
+    /// Library › Previews: Build Editable Previews.
+    BuildEditablePreviews,
+    /// Library › Previews: Discard Editable Previews.
+    DiscardEditablePreviews,
     /// Develop's Set as Reference Photo.
     SetReference,
+    /// Photo Merge › HDR…: the photos, a bracket, into one HDR DNG.
+    MergeHdr,
+    /// Photo Merge › Panorama…: the photos into one panorama DNG.
+    MergePano,
     /// A Photo › Stacking command.
     Stack(super::StackAction),
     /// The stack badge was clicked: that stack collapses or expands.
     StackBadge,
+    /// Add to Collection: the photos go into this collection.
+    AddToCollection(crate::catalog::CollectionId),
+    /// Go to Collection, or the collection badge: show this collection.
+    GoToCollection(crate::catalog::CollectionId),
+    /// Remove from Collection: the photos come out of the collection shown.
+    RemoveFromCollection,
 }
+/// Export… and Export with Previous's shortcuts, as Develop's menu shows them.
+pub(in crate::app) const EXPORT_SHORTCUTS: (&str, &str) = if cfg!(target_os = "macos") {
+    ("⇧⌘E", "⌥⇧⌘E")
+} else {
+    ("Ctrl+Shift+E", "Ctrl+Alt+Shift+E")
+};
+/// Save Metadata to Files's shortcut, as Lightroom's Cmd+S / Ctrl+S.
+pub(in crate::app) const SAVE_METADATA_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘S"
+} else {
+    "Ctrl+S"
+};
+/// Edit In's shortcut for the first external editor, as Lightroom's Edit in
+/// Photoshop.
+pub(in crate::app) const EDIT_IN_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌘E"
+} else {
+    "Ctrl+E"
+};
+/// Remove from Collection's shortcut: Delete, which does the same in a
+/// collection.
+const REMOVE_FROM_COLLECTION_SHORTCUT: &str = if cfg!(target_os = "macos") {
+    "⌫"
+} else {
+    "Backspace"
+};
 /// Remove from Catalog's shortcut, as Lightroom shows it.
 const REMOVE_SHORTCUT: &str = if cfg!(target_os = "macos") {
     "⌥⌫"
@@ -482,7 +646,7 @@ fn stacking_menu(
     module: super::Module,
 ) -> Option<super::StackAction> {
     use super::StackAction as A;
-    use crate::app::widgets::{menu_item, menu_separator};
+    use crate::app::ui::widgets::{menu_item, menu_separator};
     let stacked = photo.stack.is_some();
     let (top, last) = photo
         .stack
@@ -521,37 +685,168 @@ fn stacking_menu(
     }
     choice
 }
+/// What a photo's menu acts on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) enum MenuTarget {
+    /// The photo alone.
+    Photo,
+    /// The photo alone, though it is one of several selected: as in
+    /// Lightroom's Develop filmstrip, Photo Merge still takes them all.
+    PhotoInSelection,
+    /// Every selected photo, the photo one of them.
+    Selection,
+}
+impl MenuTarget {
+    /// Whether its entries act on the photo alone.
+    pub(in crate::app) fn single(self) -> bool {
+        self != Self::Selection
+    }
+    /// Whether Photo Merge is offered: a bracket is more than one photo,
+    /// the selection's.
+    pub(in crate::app) fn merges(self) -> bool {
+        self != Self::Photo
+    }
+}
 /// Whether Find on Disk… is offered: for one photo, offline.
 pub(in crate::app) fn find_on_disk_enabled(available: bool, single: bool) -> bool {
     !available && single
 }
+/// Add to Collection's submenu: each set a submenu of its own, each
+/// collection an item. Returns the collection chosen.
+fn collection_menu(
+    ui: &mut egui::Ui,
+    nodes: &[super::collections::CollectionNode],
+) -> Option<crate::catalog::CollectionId> {
+    use crate::app::ui::widgets::{menu_item, submenu};
+    crate::app::ui::widgets::menu_width(ui, 210.);
+    ui.spacing_mut().item_spacing.y = 0.;
+    let mut chosen = None;
+    for node in nodes {
+        if node.set {
+            submenu(ui, &node.name, !node.children.is_empty(), |ui| {
+                if let Some(id) = collection_menu(ui, &node.children) {
+                    chosen = Some(id);
+                }
+            });
+        } else if node.smart.is_none() && menu_item(ui, &node.name, "", true, false) {
+            // Smart collections take no photos by hand.
+            chosen = Some(node.id);
+        }
+    }
+    chosen
+}
+/// What the thumbnail menu offers of collections, and of external editors.
+#[derive(Clone, Copy, Default)]
+pub(in crate::app) struct MenuCollections<'a> {
+    /// The Collections panel's tree, for Add to Collection.
+    pub tree: &'a [super::collections::CollectionNode],
+    /// The photo's collections, for Go to Collection.
+    pub photo: &'a [(crate::catalog::CollectionId, String)],
+    /// The label of Remove from Collection, offered only when the source
+    /// shown is a collection photos can be taken out of: see
+    /// [`super::Library::collection_removal`].
+    pub remove_from: Option<&'static str>,
+    /// The external editors' names, for Edit In.
+    pub editors: &'a [String],
+}
+/// The Edit In submenu of a photo menu, offered when `enabled`: what was
+/// chosen from [`edit_in_menu`], the menu closed then.
+pub(in crate::app) fn edit_in_submenu(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    editors: &[String],
+) -> Option<PhotoAction> {
+    crate::app::ui::widgets::submenu(ui, "Edit In", enabled, |ui| {
+        let chosen = edit_in_menu(ui, editors);
+        if chosen.is_some() {
+            ui.close();
+        }
+        chosen
+    })
+    .flatten()
+}
+/// Edit In's entries: each external editor, the first with its shortcut,
+/// then Configure External Editors….
+fn edit_in_menu(ui: &mut egui::Ui, editors: &[String]) -> Option<PhotoAction> {
+    use crate::app::ui::widgets::{menu_item, menu_separator};
+    crate::app::ui::widgets::menu_width(ui, 230.);
+    ui.spacing_mut().item_spacing.y = 0.;
+    let mut action = None;
+    for (i, name) in editors.iter().enumerate() {
+        let shortcut = if i == 0 { EDIT_IN_SHORTCUT } else { "" };
+        if menu_item(ui, &format!("Edit in {name}"), shortcut, true, false) {
+            action = Some(PhotoAction::EditIn(i));
+        }
+    }
+    if !editors.is_empty() {
+        menu_separator(ui);
+    }
+    if menu_item(ui, "Configure External Editors…", "", true, false) {
+        action = Some(PhotoAction::ConfigureEditors);
+    }
+    action
+}
+/// Go to Collection's list: the photo's collections, by name.
+fn go_to_menu(
+    ui: &mut egui::Ui,
+    collections: &[(crate::catalog::CollectionId, String)],
+) -> Option<crate::catalog::CollectionId> {
+    use crate::app::ui::widgets::menu_item;
+    crate::app::ui::widgets::menu_width(ui, 210.);
+    ui.spacing_mut().item_spacing.y = 0.;
+    let mut chosen = None;
+    for (id, name) in collections {
+        if menu_item(ui, name, "", true, false) {
+            chosen = Some(*id);
+        }
+    }
+    chosen
+}
+/// Whether a photo's file is `available`, and whether it has an up-to-date
+/// editable preview recorded (`copy`), which Develop opens it from while it
+/// isn't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct Presence {
+    pub available: bool,
+    pub copy: bool,
+}
 /// The right-click menu shared by grid cells and the Develop filmstrip.
 /// Open in Develop is greyed out for a photo Develop cannot open, e.g. one
-/// not `available`, with the reason in place of its shortcut. In Develop's
-/// filmstrip it starts with Set as Reference Photo, as in Lightroom. Find on
-/// Disk… is offered for a photo not `available` when the menu acts on it
-/// alone (`single`). Stacking is offered where the source shows stacks
-/// (`stacks`), or for a photo in none.
+/// not `available` without a `copy`, with the reason in place of its shortcut.
+/// In Develop's filmstrip it starts with Set as Reference Photo, as in
+/// Lightroom. Find on Disk… is offered for a photo not `available` when the
+/// menu acts on it alone (`target`). Stacking is offered where the source
+/// shows stacks (`stacks`), or for a photo in none. Photo Merge › HDR… takes
+/// a selection, never a photo alone. Edit In lists the external `editors`,
+/// as Lightroom's menu starts with it.
 pub(in crate::app) fn photo_menu(
     response: &egui::Response,
     photo: &Photo,
-    available: bool,
-    single: bool,
+    presence: Presence,
+    target: MenuTarget,
     module: super::Module,
     stacks: bool,
+    collections: MenuCollections<'_>,
 ) -> Option<PhotoAction> {
-    use crate::app::photo_metadata::{Edit, LABELS};
-    use crate::app::widgets::{menu_item, menu_separator, submenu_style};
+    let MenuCollections {
+        tree: collections,
+        photo: in_collections,
+        remove_from,
+        editors,
+    } = collections;
+    use crate::app::library::photo_metadata::{Edit, LABELS};
+    use crate::app::ui::widgets::{menu_item, menu_separator, submenu};
+    let Presence { available, copy } = presence;
     let mut action = None;
     // Why Develop can't open the photo reads its file: once each time the menu opens.
     let key = response.id.with(("develop-refusal", photo.id, available));
-    if crate::app::widgets::context_clicked(response) {
+    if crate::app::ui::widgets::context_clicked(response) {
         response
             .ctx
             .data_mut(|d| d.remove::<Option<super::Refusal>>(key));
     }
-    crate::app::widgets::context_menu(response, |ui| {
-        ui.set_width(210.);
+    crate::app::ui::widgets::context_menu(response, |ui| {
+        crate::app::ui::widgets::menu_width(ui, 210.);
         ui.spacing_mut().item_spacing.y = 0.;
         let refusal = ui.ctx().data_mut(|d| {
             d.get_temp_mut_or_insert_with(key, || super::develop_refusal(photo, available))
@@ -564,8 +859,23 @@ pub(in crate::app) fn photo_menu(
             }
             menu_separator(ui);
         }
-        let shortcut = refusal.as_ref().map_or("D".into(), super::Refusal::label);
-        if menu_item(ui, "Open in Develop", &shortcut, refusal.is_none(), false) {
+        if let Some(chosen) = edit_in_submenu(ui, true, editors) {
+            action = Some(chosen);
+        }
+        menu_separator(ui);
+        // Offline with an up-to-date copy recorded, it opens from that; opening
+        // checks the copy and says why, if it can't.
+        let open_refusal = refusal.filter(|r| !(*r == super::Refusal::Offline && copy));
+        let shortcut = open_refusal
+            .as_ref()
+            .map_or("D".into(), super::Refusal::label);
+        if menu_item(
+            ui,
+            "Open in Develop",
+            &shortcut,
+            open_refusal.is_none(),
+            false,
+        ) {
             action = Some(PhotoAction::Develop);
             ui.close();
         }
@@ -581,7 +891,7 @@ pub(in crate::app) fn photo_menu(
             ui,
             "Find on Disk…",
             "",
-            find_on_disk_enabled(available, single),
+            find_on_disk_enabled(available, target.single()),
             false,
         ) {
             action = Some(PhotoAction::FindOnDisk);
@@ -616,20 +926,70 @@ pub(in crate::app) fn photo_menu(
             }
         }
         menu_separator(ui);
-        submenu_style(ui);
-        ui.add_enabled_ui(stacks, |ui| {
-            ui.menu_button("Stacking", |ui| {
-                ui.set_width(250.);
-                ui.spacing_mut().item_spacing.y = 0.;
-                if let Some(choice) = stacking_menu(ui, photo, module) {
-                    action = Some(PhotoAction::Stack(choice));
-                    ui.close();
-                }
-            })
+        submenu(ui, "Photo Merge", target.merges(), |ui| {
+            crate::app::ui::widgets::menu_width(ui, 120.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            if menu_item(ui, "HDR…", "", true, false) {
+                action = Some(PhotoAction::MergeHdr);
+                ui.close();
+            }
+            if menu_item(ui, "Panorama…", "", true, false) {
+                action = Some(PhotoAction::MergePano);
+                ui.close();
+            }
         });
         menu_separator(ui);
+        submenu(ui, "Stacking", stacks, |ui| {
+            crate::app::ui::widgets::menu_width(ui, 250.);
+            ui.spacing_mut().item_spacing.y = 0.;
+            if let Some(choice) = stacking_menu(ui, photo, module) {
+                action = Some(PhotoAction::Stack(choice));
+                ui.close();
+            }
+        });
+        menu_separator(ui);
+        submenu(ui, "Add to Collection", !collections.is_empty(), |ui| {
+            if let Some(id) = collection_menu(ui, collections) {
+                action = Some(PhotoAction::AddToCollection(id));
+                ui.close();
+            }
+        });
+        submenu(ui, "Go to Collection", !in_collections.is_empty(), |ui| {
+            if let Some(id) = go_to_menu(ui, in_collections) {
+                action = Some(PhotoAction::GoToCollection(id));
+                ui.close();
+            }
+        });
+        if let Some(label) = remove_from
+            && menu_item(ui, label, REMOVE_FROM_COLLECTION_SHORTCUT, true, false)
+        {
+            action = Some(PhotoAction::RemoveFromCollection);
+            ui.close();
+        }
+        menu_separator(ui);
+        if menu_item(
+            ui,
+            "Save Metadata to Files",
+            SAVE_METADATA_SHORTCUT,
+            true,
+            false,
+        ) {
+            action = Some(PhotoAction::SaveMetadata);
+            ui.close();
+        }
         if menu_item(ui, "Read Metadata from Files…", "", true, false) {
             action = Some(PhotoAction::ReadMetadata);
+            ui.close();
+        }
+        // Its window is the Library's.
+        if menu_item(
+            ui,
+            "Edit Capture Time…",
+            "",
+            module == super::Module::Library,
+            false,
+        ) {
+            action = Some(PhotoAction::EditCaptureTime);
             ui.close();
         }
         if menu_item(ui, "Rename…", "F2", true, false) {
@@ -640,10 +1000,21 @@ pub(in crate::app) fn photo_menu(
             action = Some(PhotoAction::MoveToFolder);
             ui.close();
         }
+        menu_separator(ui);
+        let (export, previous) = EXPORT_SHORTCUTS;
+        if menu_item(ui, "Export…", export, true, false) {
+            action = Some(PhotoAction::Export { previous: false });
+            ui.close();
+        }
+        if menu_item(ui, "Export with Previous", previous, true, false) {
+            action = Some(PhotoAction::Export { previous: true });
+            ui.close();
+        }
         if menu_item(ui, "Export as Catalog…", "", true, false) {
             action = Some(PhotoAction::ExportCatalog);
             ui.close();
         }
+        menu_separator(ui);
         if menu_item(ui, "Remove from Catalog…", REMOVE_SHORTCUT, true, false) {
             action = Some(PhotoAction::Remove);
             ui.close();
@@ -653,9 +1024,8 @@ pub(in crate::app) fn photo_menu(
             ui.close();
         }
         menu_separator(ui);
-        submenu_style(ui);
-        ui.menu_button("Previews", |ui| {
-            ui.set_width(250.);
+        submenu(ui, "Previews", true, |ui| {
+            crate::app::ui::widgets::menu_width(ui, 250.);
             ui.spacing_mut().item_spacing.y = 0.;
             use crate::catalog::preview_cache::PreviewKind;
             if menu_item(ui, "Build Standard-Sized Previews", "", true, false) {
@@ -675,11 +1045,19 @@ pub(in crate::app) fn photo_menu(
                 action = Some(PhotoAction::DiscardPreviews(PreviewKind::ALL.to_vec()));
                 ui.close();
             }
+            menu_separator(ui);
+            if menu_item(ui, "Build Editable Previews", "", true, false) {
+                action = Some(PhotoAction::BuildEditablePreviews);
+                ui.close();
+            }
+            if menu_item(ui, "Discard Editable Previews", "", true, false) {
+                action = Some(PhotoAction::DiscardEditablePreviews);
+                ui.close();
+            }
         });
         menu_separator(ui);
-        submenu_style(ui);
-        ui.menu_button("Set Flag", |ui| {
-            ui.set_width(170.);
+        submenu(ui, "Set Flag", true, |ui| {
+            crate::app::ui::widgets::menu_width(ui, 170.);
             ui.spacing_mut().item_spacing.y = 0.;
             for (flag, title) in [(1, "Flagged"), (0, "Unflagged"), (-1, "Rejected")] {
                 if menu_item(
@@ -694,8 +1072,8 @@ pub(in crate::app) fn photo_menu(
                 }
             }
         });
-        ui.menu_button("Set Rating", |ui| {
-            ui.set_width(170.);
+        submenu(ui, "Set Rating", true, |ui| {
+            crate::app::ui::widgets::menu_width(ui, 170.);
             ui.spacing_mut().item_spacing.y = 0.;
             for rating in 0..=5 {
                 let title = if rating == 0 {
@@ -715,9 +1093,9 @@ pub(in crate::app) fn photo_menu(
                 }
             }
         });
-        ui.menu_button("Set Color Label", |ui| {
+        submenu(ui, "Set Color Label", true, |ui| {
             let palette = theme::palette(ui.ctx());
-            ui.set_width(170.);
+            crate::app::ui::widgets::menu_width(ui, 170.);
             ui.spacing_mut().item_spacing.y = 0.;
             for (label, key) in LABELS
                 .into_iter()
@@ -730,7 +1108,9 @@ pub(in crate::app) fn photo_menu(
                     action = Some(PhotoAction::Edit(Edit::Label(label.into())));
                     ui.close();
                 }
-                if let Some(color) = crate::app::photo_metadata::label_color(&palette, label) {
+                if let Some(color) =
+                    crate::app::library::photo_metadata::label_color(&palette, label)
+                {
                     let chip = egui::Rect::from_center_size(
                         before + Vec2::new(ui.available_width() - 60., 12.),
                         Vec2::splat(9.),
@@ -741,4 +1121,33 @@ pub(in crate::app) fn photo_menu(
         });
     });
     action
+}
+
+#[cfg(test)]
+#[path = "cell_menu_tests.rs"]
+mod menu_tests;
+
+#[cfg(test)]
+mod footer_tests {
+    use super::copy_mark;
+    use eframe::egui::{Pos2, Rect, Vec2};
+
+    /// At the grid's narrowest cell, 80 px, a flagged photo's five stars reach
+    /// x = 72.8 (measured with the app's fonts on macOS): the editable preview
+    /// mark is left out rather than drawn over them, and drawn clear of them in a
+    /// cell wide enough.
+    #[test]
+    fn the_editable_preview_mark_never_overlaps_the_stars() {
+        let narrow = Rect::from_min_size(Pos2::ZERO, Vec2::new(80., 100.));
+        assert_eq!(copy_mark(narrow, 90., 72.8), None);
+        let wide = Rect::from_min_size(Pos2::ZERO, Vec2::new(160., 120.));
+        let mark = copy_mark(wide, 110., 72.8).expect("room for it");
+        assert!(mark.left() >= 72.8 + 2.);
+        // Clear of the offline mark, right-aligned 38 px from the edge and about
+        // 7 px wide, and so of the collection badge (14 px, centred 24 px from
+        // the edge) and the Quick Collection marker (10 px) beyond it.
+        assert!(mark.right() < wide.right() - 38. - 7.);
+        // Nothing to its left: drawn even in the narrowest cell.
+        assert!(copy_mark(narrow, 90., narrow.left() + 7.).is_some());
+    }
 }

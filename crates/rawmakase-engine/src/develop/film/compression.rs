@@ -1,5 +1,7 @@
 //! An original analytic highlight shoulder, using no response tables.
 
+use rawmakase_cancel::Cancel;
+#[cfg(test)]
 use std::sync::atomic::AtomicBool;
 
 use anyhow::Result;
@@ -27,8 +29,14 @@ fn store(value: f64) -> f32 {
     value.clamp(-f64::from(f32::MAX), f64::from(f32::MAX)) as f32
 }
 
-pub(super) fn apply(pixels: &mut [[f32; 3]], f: FilmEffects, cancel: &AtomicBool) -> Result<()> {
+pub(super) fn apply_in(
+    pixels: &mut [[f32; 3]],
+    f: FilmEffects,
+    space: super::Space,
+    cancel: Cancel<'_>,
+) -> Result<()> {
     // In particular, disabled processing preserves signed zeros and NaN payloads.
+    let weights = space.weights();
     if !f.compression_active() {
         return Ok(());
     }
@@ -85,12 +93,22 @@ pub(super) fn apply(pixels: &mut [[f32; 3]], f: FilmEffects, cancel: &AtomicBool
                     0.0
                 };
                 let saturation = 1.0 - (1.0 - density) * impact * compression_fraction;
-                let luma = 0.2126 * scaled[0] + 0.7152 * scaled[1] + 0.0722 * scaled[2];
+                let luma = weights[0] * scaled[0] + weights[1] * scaled[1] + weights[2] * scaled[2];
                 *pixel = scaled.map(|v| store((1.0 - saturation) * luma + saturation * v));
             }
             Ok(())
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+fn apply(pixels: &mut [[f32; 3]], f: FilmEffects, cancel: &AtomicBool) -> Result<()> {
+    apply_in(
+        pixels,
+        f,
+        super::Space::Sdr(crate::color::OutputSpace::Srgb),
+        Cancel::new(cancel),
+    )
 }
 
 #[cfg(test)]

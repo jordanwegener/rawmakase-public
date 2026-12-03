@@ -1,8 +1,8 @@
 //! The grid, with the filter bar above it and its toolbar below.
 use super::cell::{self, photo_cell};
 use super::{Action, Library};
-use crate::app::design::{self, Tone, inset, space, text};
-use crate::app::theme;
+use crate::app::ui::design::{self, Tone, inset, space, text};
+use crate::app::ui::theme;
 use crate::catalog::{Photo, PhotoId};
 use eframe::egui::{self, Vec2};
 
@@ -21,19 +21,23 @@ impl Library {
                     ui.add_space(space::L);
                     self.cell_style_menu(ui);
                     ui.add_space(space::L);
-                    ui.small(if self.visible.len() == self.session.photos.len() {
-                        format!("{} photos", self.session.photos.len())
+                    ui.small(if self.visible.len() == self.session.photos().len() {
+                        format!("{} photos", self.session.photos().len())
                     } else {
                         format!(
                             "{} of {} photos",
                             self.visible.len(),
-                            self.session.photos.len()
+                            self.session.photos().len()
                         )
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().slider_width = 110.;
-                        ui.add(
-                            egui::Slider::new(&mut self.thumb_size, 110. ..=360.).show_value(false),
+                        crate::app::ui::widgets::named(
+                            ui.add(
+                                egui::Slider::new(&mut self.thumb_size, 110. ..=360.)
+                                    .show_value(false),
+                            ),
+                            "Thumbnails",
                         );
                         ui.label(filter_caption(&palette, "Thumbnails"));
                     });
@@ -66,17 +70,20 @@ impl Library {
             }
         }
     }
-    /// The grid, or the Loupe in its place at the shared `zoom`.
     /// The grid, or the Loupe in its place at the shared `zoom`. `chrome` is
     /// whether the toolbars are drawn: hidden, the view fills the window.
     pub(in crate::app) fn grid(
         &mut self,
         ui: &mut egui::Ui,
-        zoom: &mut crate::app::navigator::Zoom,
+        zoom: &mut crate::app::view::navigator::Zoom,
         chrome: bool,
-        magnifier: Option<&mut crate::app::magnifier::Magnifier>,
+        magnifier: Option<&mut crate::app::view::magnifier::Magnifier>,
+        backdrop: crate::app::view::backdrop::Backdrop,
     ) -> Action {
         self.auto_stack_window(ui.ctx());
+        self.capture_time_window(ui.ctx());
+        self.keyword_set_window(ui.ctx());
+        self.keyword_list_window(ui.ctx());
         if self.compare.open {
             return self.compare(ui, chrome);
         }
@@ -84,7 +91,7 @@ impl Library {
             return self.survey(ui, chrome);
         }
         if self.loupe.open {
-            return self.loupe(ui, zoom, magnifier);
+            return self.loupe(ui, zoom, magnifier, backdrop);
         }
         let mut action = Action::None;
         if chrome {
@@ -94,9 +101,14 @@ impl Library {
                 .frame(egui::Frame::new().fill(theme::palette(ui.ctx()).photo_backdrop()))
                 .show_separator_line(false)
                 .show(ui, |ui| self.grid_toolbar(ui));
+        } else {
+            // The window's buttons stay over the hidden bar's row: the grid
+            // starts under it, so no cell is under them.
+            let bar = crate::app::shell::workspace::BAR_HEIGHT;
+            ui.add_space(fastframe_titlebar::footprint(ui.ctx(), bar).height);
         }
         // Inset on the photo's backdrop, as the Loupe's photo is.
-        let margin = crate::app::workspace::PHOTO_MARGIN;
+        let margin = crate::app::shell::workspace::PHOTO_MARGIN;
         let inner = ui.available_width() - 2. * margin;
         let columns = ((inner / self.thumb_size).floor() as usize).max(1);
         let width = (inner / columns as f32).floor().max(80.);
@@ -120,12 +132,19 @@ impl Library {
             && let Some(after) = self
                 .visible
                 .iter()
-                .position(|i| self.session.photos[*i].id == id)
+                .position(|i| self.session.photos()[*i].id == id)
         {
             let rows = (after / columns) as f32 - (before / columns) as f32;
             self.grid_kinetic.stop();
             scroll = scroll.vertical_scroll_offset((self.grid_offset + rows * height).max(0.));
         }
+        // For each cell's Add to Collection.
+        let collection_tree = self.collection_tree();
+        let remove_from = self.collection_removal();
+        // Custom Order: photos dropped on a cell go before or after it.
+        let reorders = self.reorders_by_drag();
+        let mut reorder: Option<(Vec<PhotoId>, usize)> = None;
+        crate::app::shell::lights::light(ui.ctx(), ui.available_rect_before_wrap());
         egui::Frame::new()
             .fill(theme::palette(ui.ctx()).photo_backdrop())
             .inner_margin(design::margin_same(margin))
@@ -135,7 +154,7 @@ impl Library {
                     && let Some(at) = self.selection.active.and_then(|id| {
                         self.visible
                             .iter()
-                            .position(|i| self.session.photos[*i].id == id)
+                            .position(|i| self.session.photos()[*i].id == id)
                     })
                 {
                     self.grid_kinetic.stop();
@@ -160,13 +179,14 @@ impl Library {
                                     let Some(&index) = self.visible.get(row * columns + col) else {
                                         break;
                                     };
-                                    let p = self.session.photos[index].clone();
+                                    let p = self.session.photos()[index].clone();
                                     let exists = self.is_available(&p.path);
                                     self.request_previews(&p, ui.ctx());
                                     let shown = cell::Shown {
                                         mark: self.mark(p.id),
                                         number: row * columns + col + 1,
                                         available: exists,
+                                        copy: self.editable_preview(p.id).map(cell::CopyState::of),
                                         quick: self.in_quick(p.id),
                                         style: self.cell_style,
                                         details: if self.cell_style == cell::Style::Expanded {
@@ -174,12 +194,22 @@ impl Library {
                                         } else {
                                             String::new()
                                         },
-                                        single: self.menu_single(p.id, true),
+                                        target: self.menu_target(p.id, true),
                                         stacks: self.filters.shows_stacks(),
+                                        collections: collection_tree.clone(),
+                                        in_collections: self.photo_collections(p.id),
+                                        remove_from,
+                                        editors: self.external_editors.clone(),
                                     };
                                     let (response, edit) =
                                         photo_cell(ui, &p, self.texture(&p), shown, width);
                                     self.drag_photos(ui, &response, &p);
+                                    if reorders
+                                        && let Some(dropped) =
+                                            reorder_target(ui, &response, row * columns + col)
+                                    {
+                                        reorder = Some(dropped);
+                                    }
                                     let response = if response.hovered() {
                                         let text = self.hover_text(&p);
                                         response.on_hover_text(text)
@@ -207,8 +237,19 @@ impl Library {
                 );
                 self.grid_kinetic.end(ui, glide);
                 self.grid_offset = output.state.offset.y;
+                // Page Up and Page Down move by the rows wholly in view, with
+                // half a point's grace for rounding.
+                let top = ((output.state.offset.y - 0.5) / height).ceil();
+                let bottom =
+                    ((output.state.offset.y + output.inner_rect.height() + 0.5) / height).floor();
+                self.grid_page_rows = (bottom - top).max(1.) as usize;
             });
         ui.spacing_mut().item_spacing = spacing;
+        if let Some((moved, at)) = reorder
+            && let Err(e) = self.reorder_shown(moved, at)
+        {
+            self.messages.fail(format!("Order not changed: {e:#}"));
+        }
         if let Some((photo, menu)) = metadata_edit
             && let Some(id) = self.photo_action(ui.ctx(), &photo, menu, true)
         {
@@ -237,7 +278,7 @@ impl Library {
                         .fail(format!("Could not show {}: {e}", photo.filename));
                 }
             }
-            PhotoAction::FindOnDisk => self.find_request = Some(photo.id),
+            PhotoAction::FindOnDisk => self.ask(super::outbox::Request::Find(photo.id)),
             PhotoAction::CopyPath => {
                 ctx.copy_text(photo.path.display().to_string());
                 self.messages
@@ -254,7 +295,7 @@ impl Library {
                         .fail(format!("Metadata could not be saved: {e}"));
                 }
             }
-            PhotoAction::Copy(copy) => self.copy_request = Some(copy),
+            PhotoAction::Copy(copy) => self.ask(super::outbox::Request::Copy(copy)),
             PhotoAction::Stack(stack) => {
                 let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
                     self.selected_ids()
@@ -269,15 +310,23 @@ impl Library {
             // The selection when the photo is in it, in the grid and the
             // filmstrip alike, as Export.
             PhotoAction::BuildPreviews(kind) => {
-                self.previews_request = Some(super::PreviewsRequest::Build(
-                    self.menu_scope(photo.id),
-                    kind,
+                self.ask(super::outbox::Request::Previews(
+                    super::PreviewsRequest::Build(self.menu_scope(photo.id), kind),
                 ));
             }
             PhotoAction::DiscardPreviews(kinds) => {
-                self.previews_request = Some(super::PreviewsRequest::Discard(
-                    self.menu_scope(photo.id),
-                    kinds,
+                self.ask(super::outbox::Request::Previews(
+                    super::PreviewsRequest::Discard(self.menu_scope(photo.id), kinds),
+                ));
+            }
+            PhotoAction::BuildEditablePreviews => {
+                self.ask(super::outbox::Request::Previews(
+                    super::PreviewsRequest::BuildEditable(self.menu_scope(photo.id)),
+                ));
+            }
+            PhotoAction::DiscardEditablePreviews => {
+                self.ask(super::outbox::Request::Previews(
+                    super::PreviewsRequest::DiscardEditable(self.menu_scope(photo.id)),
                 ));
             }
             PhotoAction::Remove => {
@@ -304,13 +353,40 @@ impl Library {
                 };
                 self.request_trash(ids);
             }
+            // The selection the photo is in, from the filmstrip too, as
+            // Lightroom's.
+            PhotoAction::EditCaptureTime => {
+                let ids = self.menu_scope(photo.id);
+                self.edit_capture_time(ids);
+            }
+            PhotoAction::SaveMetadata => {
+                let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
+                    self.selected_ids()
+                } else {
+                    vec![photo.id]
+                };
+                self.ask(super::outbox::Request::SaveMetadata(ids));
+            }
             PhotoAction::ReadMetadata => {
                 let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
                     self.selected_ids()
                 } else {
                     vec![photo.id]
                 };
-                self.read_request = Some(ids);
+                self.ask(super::outbox::Request::Read(ids));
+            }
+            // The selection's, wherever the menu is: see `MenuTarget`.
+            PhotoAction::MergeHdr => {
+                if self.menu_target(photo.id, whole_selection).merges() {
+                    let ids = self.selected_ids();
+                    self.ask(super::outbox::Request::MergeHdr(ids));
+                }
+            }
+            PhotoAction::MergePano => {
+                if self.menu_target(photo.id, whole_selection).merges() {
+                    let ids = self.selected_ids();
+                    self.ask(super::outbox::Request::MergePano(ids));
+                }
             }
             PhotoAction::MoveToFolder => {
                 let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
@@ -318,7 +394,46 @@ impl Library {
                 } else {
                     vec![photo.id]
                 };
-                self.file_request = Some(super::FileRequest::ChooseFolder(ids));
+                self.ask(super::outbox::Request::File(
+                    super::FileRequest::ChooseFolder(ids),
+                ));
+            }
+            PhotoAction::GoToCollection(id) => self.select_collection(id),
+            PhotoAction::RemoveFromCollection => {
+                let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
+                    self.selected_ids()
+                } else {
+                    vec![photo.id]
+                };
+                self.remove_from_collection(ids);
+            }
+            PhotoAction::AddToCollection(id) => {
+                let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
+                    self.selected_ids()
+                } else {
+                    vec![photo.id]
+                };
+                if let Err(e) = self.add_to_collection(id, ids) {
+                    self.messages.fail(format!("Collection not changed: {e:#}"));
+                }
+            }
+            // As in Lightroom, Export takes the selection the photo is in from
+            // every menu, the filmstrip's in Develop and the Loupe too; a photo
+            // outside the selection is exported alone.
+            PhotoAction::Export { previous } => {
+                let ids = self.menu_scope(photo.id);
+                self.ask(super::outbox::Request::ExportPhotos(ids, previous));
+            }
+            PhotoAction::EditIn(which) => {
+                let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
+                    self.selected_ids()
+                } else {
+                    vec![photo.id]
+                };
+                self.ask(super::outbox::Request::EditIn(ids, which));
+            }
+            PhotoAction::ConfigureEditors => {
+                self.ask(super::outbox::Request::ConfigureEditors);
             }
             PhotoAction::ExportCatalog => {
                 let ids = if whole_selection && self.selection.selected.contains(&photo.id) {
@@ -332,11 +447,13 @@ impl Library {
                         .map_or_else(String::new, |s| s.to_string_lossy().into_owned()),
                     _ => "Selected Photos".into(),
                 };
-                self.export_request = Some(super::CatalogExportRequest {
-                    name,
-                    scope: crate::catalog::ExportScope::Photos(ids),
-                    removal: None,
-                });
+                self.ask(super::outbox::Request::Export(
+                    super::CatalogExportRequest {
+                        name,
+                        scope: crate::catalog::ExportScope::Photos(ids),
+                        removal: None,
+                    },
+                ));
             }
         }
         None
@@ -378,14 +495,19 @@ impl Library {
     }
 }
 impl Library {
-    /// The selection when `id` is part of it, else `id` alone.
-    /// Whether a photo's menu acts on it alone: it isn't one of several
-    /// selected, or the menu never takes the selection (`whole_selection`).
-    pub(super) fn menu_single(&self, id: PhotoId, whole_selection: bool) -> bool {
-        !(whole_selection
-            && self.selection.selected.contains(&id)
-            && self.selection.selected.len() > 1)
+    /// What a photo's menu acts on: the selection when it is one of several
+    /// selected and the menu takes the selection (`whole_selection`), else
+    /// the photo alone.
+    pub(super) fn menu_target(&self, id: PhotoId, whole_selection: bool) -> cell::MenuTarget {
+        let in_selection =
+            self.selection.selected.contains(&id) && self.selection.selected.len() > 1;
+        match (in_selection, whole_selection) {
+            (false, _) => cell::MenuTarget::Photo,
+            (true, false) => cell::MenuTarget::PhotoInSelection,
+            (true, true) => cell::MenuTarget::Selection,
+        }
     }
+    /// The selection when `id` is part of it, else `id` alone.
     fn menu_scope(&self, id: PhotoId) -> Vec<PhotoId> {
         if self.selection.selected.contains(&id) {
             self.selected_ids()
@@ -399,11 +521,13 @@ impl Library {
         ui.label(filter_caption(&palette, "Sort"));
         let mut changed = false;
         ui.menu_button(
-            egui::RichText::new(self.filters.sort.name()).size(text::SMALL),
+            egui::RichText::new(super::sort::name(self.filters.sort)).size(text::SMALL),
             |ui| {
-                for sort in super::sort::Sort::ALL {
+                // A plain collection's own order first, as Lightroom lists it.
+                let custom = self.has_custom_order().then_some(super::sort::Sort::Custom);
+                for sort in custom.into_iter().chain(super::sort::Sort::ALL) {
                     if ui
-                        .selectable_label(self.filters.sort == sort, sort.name())
+                        .selectable_label(self.filters.sort == sort, super::sort::name(sort))
                         .clicked()
                     {
                         self.filters.sort = sort;
@@ -429,13 +553,14 @@ impl Library {
             changed = true;
         }
         if changed {
+            self.sort_chosen();
             self.filter();
             self.scroll_to_active = true;
         }
     }
     /// The grid cell style, from a menu as well as J.
     fn cell_style_menu(&mut self, ui: &mut egui::Ui) {
-        let keys = crate::app::shortcuts::keys_text("J");
+        let keys = crate::app::shell::shortcuts::keys_text("J");
         ui.menu_button(
             egui::RichText::new(self.cell_style.name())
                 .size(text::SMALL)
@@ -512,4 +637,29 @@ pub(super) fn drag_once<P: std::any::Any + Send + Sync>(
             egui::DragAndDrop::payload::<P>(ctx)
         }
     }
+}
+
+/// A grid cell, shown at `at`, as a place to drop photos in Custom Order:
+/// a bar marks the side they would go to, before the cell or after it, and
+/// the photos and their place are returned once they are dropped.
+pub(super) fn reorder_target(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    at: usize,
+) -> Option<(Vec<PhotoId>, usize)> {
+    let hovered = response.dnd_hover_payload::<super::DraggedPhotos>()?;
+    let rect = response.rect;
+    let after = ui
+        .ctx()
+        .pointer_latest_pos()
+        .is_some_and(|p| p.x > rect.center().x);
+    let x = if after { rect.right() } else { rect.left() };
+    let palette = theme::palette(ui.ctx());
+    ui.painter().line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        egui::Stroke::new(3., palette.selected_marker()),
+    );
+    drop(hovered);
+    let dropped = super::tree::released::<super::DraggedPhotos>(response)?;
+    Some((dropped.0.clone(), at + usize::from(after)))
 }

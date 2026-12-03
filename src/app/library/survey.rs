@@ -5,8 +5,8 @@
 use super::grid::filter_caption;
 use super::stage::MARGIN;
 use super::{Action, Library};
-use crate::app::design::{Tone, inset, space, text};
-use crate::app::theme;
+use crate::app::ui::design::{Tone, inset, space, text};
+use crate::app::ui::theme;
 use crate::catalog::PhotoId;
 use eframe::egui::{self, Rect, Vec2};
 
@@ -22,7 +22,6 @@ pub(super) struct Survey {
 }
 
 impl Library {
-    #[cfg(test)]
     pub(crate) fn survey_open(&self) -> bool {
         self.survey.open
     }
@@ -30,7 +29,7 @@ impl Library {
     /// the only one.
     pub(crate) fn open_survey(&mut self) {
         if self.selection.active.is_none() {
-            self.select(self.visible.first().map(|i| self.session.photos[*i].id));
+            self.select(self.visible.first().map(|i| self.session.photos()[*i].id));
         }
         if self.selection.active.is_none() {
             return;
@@ -50,7 +49,6 @@ impl Library {
     pub(super) fn surveyed(&self) -> Vec<PhotoId> {
         self.selected_ids()
     }
-    /// Left/Up and Right/Down: the photo before or after becomes active.
     /// The photos surveyed that are shown: all of them, or the `MOST` up to
     /// and including the active photo.
     pub(super) fn shown_surveyed(&self) -> Vec<PhotoId> {
@@ -63,6 +61,7 @@ impl Library {
         let start = (at + 1).saturating_sub(MOST);
         ids.into_iter().skip(start).take(MOST).collect()
     }
+    /// Left/Up and Right/Down: the photo before or after becomes active.
     pub(super) fn step_surveyed(&mut self, by: isize) {
         let ids = self.surveyed();
         let Some(at) = self
@@ -86,7 +85,7 @@ impl Library {
     /// surveyed becomes active; with Shift, the next one does anyway.
     pub(crate) fn edit_surveyed(
         &mut self,
-        edit: crate::app::photo_metadata::Edit,
+        edit: crate::app::library::photo_metadata::Edit,
         advance: bool,
     ) -> anyhow::Result<()> {
         let Some(id) = self.selection.active else {
@@ -99,7 +98,7 @@ impl Library {
             library
                 .visible
                 .iter()
-                .any(|i| library.session.photos[*i].id == *id)
+                .any(|i| library.session.photos()[*i].id == *id)
         };
         let at = surveyed.iter().position(|i| *i == id).unwrap_or(0);
         let active = surveyed[at..]
@@ -122,27 +121,33 @@ impl Library {
         }
         Ok(())
     }
-    pub(super) fn survey_keys(&mut self, presses: &[super::selection::Press]) {
-        use egui::Key;
+    pub(super) fn survey_keys(
+        &mut self,
+        keys: &crate::app::shell::keymap::FrameKeys,
+        presses: &[crate::app::shell::keymap::Press],
+    ) {
+        use crate::app::shell::commands::registry::bindings as b;
         for press in presses {
-            if press.key == Key::B {
-                if !press.repeat {
-                    let ids = self.selection.active.into_iter().collect();
-                    self.quick_key(press.modifiers, ids)
-                }
+            // B, Cmd+B and Cmd+Shift+B first, then the view's own keys.
+            if let Some(command) =
+                super::selection::quick_command(keys, press, &super::selection::QUICK_SURVEY)
+            {
+                let ids = self.selection.active.into_iter().collect();
+                self.quick_key(command, ids)
+            } else if keys.is(press, &b::SURVEY_PREVIOUS) {
+                self.step_surveyed(-1)
+            } else if keys.is(press, &b::SURVEY_NEXT) {
+                self.step_surveyed(1)
+            } else if keys.is(press, &b::SURVEY_CLOSE) {
+                self.close_survey()
+            } else if keys.is(press, &b::SURVEY_LOUPE) {
+                self.open_loupe()
+            } else if keys.is(press, &b::SURVEY_COMPARE) {
+                self.open_compare()
+            } else {
                 continue;
             }
-            if press.modifiers.command || press.modifiers.alt {
-                continue;
-            }
-            match press.key {
-                Key::ArrowLeft | Key::ArrowUp => self.step_surveyed(-1),
-                Key::ArrowRight | Key::ArrowDown => self.step_surveyed(1),
-                Key::Escape => self.close_survey(),
-                Key::E | Key::Enter => self.open_loupe(),
-                Key::C if !press.modifiers.any() => self.open_compare(),
-                _ => {}
-            }
+            keys.take_press(press);
         }
     }
     /// Survey in place of the grid: the photos tiled, with a toolbar.
@@ -257,9 +262,9 @@ impl Library {
                     Tone::CARD
                 }),
             );
-            crate::app::icons::paint_at(
+            crate::app::ui::icons::paint_at(
                 ui.painter(),
-                crate::app::icons::Icon::Close,
+                crate::app::ui::icons::Icon::Close,
                 close.center(),
                 12.,
                 palette.tone(Tone::TEXT),

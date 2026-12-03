@@ -15,7 +15,7 @@ use std::io::{self, Read, Write};
 
 /// The protocol this build speaks. A worker that answers with another version
 /// is refused, not half understood.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// The largest frame accepted, in either direction: two coverages of the
 /// largest raster the renderer stores (4096 × 4096, base64) plus room for the
@@ -33,8 +33,12 @@ pub const MAX_LABEL_BYTES: usize = 128;
 /// What a request asks the worker to do.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
+    /// The protocol version, [`VERSION`].
     pub v: u32,
+    /// The client's name for this request, at most [`MAX_LABEL_BYTES`]: its
+    /// response carries it back, and a `cancel` names it.
     pub id: String,
+    /// What to do, tagged by `op`.
     #[serde(flatten)]
     pub op: Op,
 }
@@ -44,25 +48,45 @@ pub struct Request {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Op {
+    /// What the worker runs: its models and provider ([`Reply::Ping`]).
     Ping,
+    /// A photo's subject selection, kept under a `key` for later `segment`s.
     Analyze {
+        /// The photo's width in pixels.
         width: u32,
+        /// The photo's height in pixels.
         height: u32,
+        /// 8-bit sRGB, interleaved R G B, row-major: `width × height × 3` bytes, at
+        /// most [`MAX_IMAGE_BYTES`].
         #[serde(with = "base64_bytes")]
         pixels: Vec<u8>,
+        /// The subject model's `processing_version` the app expects; a worker
+        /// running another refuses rather than answer with a different pipeline.
+        processing: u32,
     },
+    /// What one click or box marks on a photo the worker analysed.
     Segment {
+        /// The `key` the photo's `analyze` answered.
         key: String,
+        /// The clicks and box.
         prompt: WirePrompt,
     },
     /// The photo's sky, from its own model.
     Sky {
+        /// The photo's width in pixels.
         width: u32,
+        /// The photo's height in pixels.
         height: u32,
+        /// 8-bit sRGB, interleaved R G B, row-major: `width × height × 3` bytes, at
+        /// most [`MAX_IMAGE_BYTES`].
         #[serde(with = "base64_bytes")]
         pixels: Vec<u8>,
+        /// The sky model's `processing_version` the app expects.
+        processing: u32,
     },
+    /// Asks the worker to stop a request; it is answered with [`Reply::Ack`].
     Cancel {
+        /// The `id` of the request to stop.
         target: String,
     },
 }
@@ -70,10 +94,14 @@ pub enum Op {
 /// What the worker answered: exactly one of `ok` and `err`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Response {
+    /// The protocol version the worker speaks.
     pub v: u32,
+    /// The `id` of the request this answers.
     pub id: String,
+    /// The answer, when the request succeeded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ok: Option<Reply>,
+    /// Why it didn't.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub err: Option<WireError>,
 }
@@ -115,21 +143,33 @@ impl Response {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "reply", rename_all = "snake_case")]
 pub enum Reply {
+    /// What the worker runs.
     Ping {
+        /// The selection model, as its id, `@`, and the first 16 hex digits of
+        /// its weights' SHA-256.
         model: String,
+        /// The panoptic model's id, which finds people and animals.
         panoptic: String,
         /// The sky model, empty when the worker was started without one.
         sky: String,
+        /// The execution provider the models run on, as the runtime names it.
         provider: String,
     },
+    /// A photo analysed.
     Analyze {
+        /// What the worker calls this photo; `segment` asks under this name.
         key: String,
+        /// The photo's people and animals, all zero where there are none.
         subject: WireCoverage,
     },
+    /// What the prompt marks.
     Segment {
+        /// The object, at the photo's aspect ratio.
         coverage: WireCoverage,
     },
+    /// The photo's sky.
     Sky {
+        /// Where the sky model finds sky.
         coverage: WireCoverage,
     },
     /// A `cancel` was noted; whether it stopped anything is said by the request
@@ -140,7 +180,9 @@ pub enum Reply {
 /// Why a request produced nothing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireError {
+    /// What the client may decide on.
     pub code: Code,
+    /// What went wrong, for a person to read.
     pub message: String,
 }
 
@@ -152,7 +194,8 @@ pub enum Code {
     Cancelled,
     /// The request was not something this protocol allows.
     Invalid,
-    /// The worker speaks another protocol version.
+    /// The worker speaks another protocol version, or runs another
+    /// processing version of the model the request named.
     Unsupported,
     /// The worker no longer holds the analysis this `key` named; ask for it
     /// again with `analyze`.
@@ -165,8 +208,10 @@ pub enum Code {
 /// fractions of the photo's width and height.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct WirePrompt {
+    /// The clicks, at most 32.
     #[serde(default)]
     pub points: Vec<WirePoint>,
+    /// A box, `[left, top, right, bottom]`, with left < right and top < bottom.
     #[serde(default)]
     pub bounds: Option<[f32; 4]>,
 }
@@ -174,14 +219,17 @@ pub struct WirePrompt {
 /// One click: where, and whether it marks the object.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct WirePoint {
+    /// Across, from 0 at the left edge to 1 at the right.
     pub x: f32,
+    /// Down, from 0 at the top edge to 1 at the bottom.
     pub y: f32,
+    /// Whether the click marks the object, rather than what isn't it.
     pub positive: bool,
 }
 
 impl WirePrompt {
     /// The app's prompt, for sending.
-    pub fn of(prompt: &rawmakase_inference::Prompt) -> Self {
+    pub fn of(prompt: &rawmakase_selection::Prompt) -> Self {
         Self {
             points: prompt
                 .points
@@ -197,12 +245,12 @@ impl WirePrompt {
     }
     /// The model's prompt, with everything it refuses rejected here, so a bad
     /// one is an error about the request, not a model run.
-    pub fn to_prompt(&self) -> Result<rawmakase_inference::Prompt, String> {
-        let prompt = rawmakase_inference::Prompt {
+    pub fn to_prompt(&self) -> Result<rawmakase_selection::Prompt, String> {
+        let prompt = rawmakase_selection::Prompt {
             points: self
                 .points
                 .iter()
-                .map(|p| rawmakase_inference::Point {
+                .map(|p| rawmakase_selection::Point {
                     x: p.x,
                     y: p.y,
                     positive: p.positive,
@@ -218,8 +266,11 @@ impl WirePrompt {
 /// 8-bit coverage as it travels.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WireCoverage {
+    /// Its width in pixels.
     pub width: usize,
+    /// Its height in pixels.
     pub height: usize,
+    /// One byte per pixel, row-major, from 0 (unselected) to 255 (selected).
     #[serde(with = "base64_bytes")]
     pub data: Vec<u8>,
 }
@@ -228,8 +279,8 @@ impl WireCoverage {
     /// The app's coverage, after checking it is the size it claims and its
     /// sides are ones a coverage can have: a malformed one is an error, never
     /// a partially filled raster or a zero-sided one a consumer divides by.
-    pub fn to_coverage(&self) -> Result<rawmakase_inference::Coverage, String> {
-        let capped = rawmakase_inference::process::MAX_COVERAGE_SIDE;
+    pub fn to_coverage(&self) -> Result<rawmakase_selection::Coverage, String> {
+        let capped = rawmakase_selection::process::MAX_COVERAGE_SIDE;
         let plausible = self.width > 0
             && self.height > 0
             && self.width <= capped
@@ -243,14 +294,14 @@ impl WireCoverage {
                 self.data.len()
             ));
         }
-        Ok(rawmakase_inference::Coverage {
+        Ok(rawmakase_selection::Coverage {
             width: self.width,
             height: self.height,
             data: self.data.clone(),
         })
     }
     /// What was computed, for sending.
-    pub fn of(coverage: &rawmakase_inference::Coverage) -> Self {
+    pub fn of(coverage: &rawmakase_selection::Coverage) -> Self {
         Self {
             width: coverage.width,
             height: coverage.height,
@@ -304,10 +355,12 @@ pub mod base64_bytes {
     use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
     use serde::{Deserialize, Deserializer, Serializer, de::Error};
 
+    /// Writes `bytes` as a base64 string.
     pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&BASE64.encode(bytes))
     }
 
+    /// Reads a base64 string back into bytes.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(deserializer)?;
         BASE64.decode(text.as_bytes()).map_err(Error::custom)
@@ -317,8 +370,8 @@ pub mod base64_bytes {
 /// Identifies what the worker was given, from the same pixels and model
 /// contract that produce the result: the same photo analysed twice keeps one
 /// entry, and a `segment` for another photo's `key` finds nothing.
-pub fn analysis_key(image: &rawmakase_inference::RgbImage) -> String {
-    let spec = rawmakase_inference::SUBJECT;
+pub fn analysis_key(image: &rawmakase_selection::RgbImage) -> String {
+    let spec = rawmakase_selection::SUBJECT;
     let header = [
         (image.width as u64).to_le_bytes().as_slice(),
         (image.height as u64).to_le_bytes().as_slice(),
@@ -418,6 +471,7 @@ mod tests {
                 width: 2,
                 height: 1,
                 pixels: vec![1, 2, 3, 4, 5, 6],
+                processing: 1,
             },
         };
         let text = serde_json::to_vec(&request).unwrap();
@@ -485,13 +539,13 @@ mod tests {
         }
         let tall = WireCoverage {
             width: 1,
-            height: rawmakase_inference::process::MAX_COVERAGE_SIDE + 1,
-            data: vec![0; rawmakase_inference::process::MAX_COVERAGE_SIDE + 1],
+            height: rawmakase_selection::process::MAX_COVERAGE_SIDE + 1,
+            data: vec![0; rawmakase_selection::process::MAX_COVERAGE_SIDE + 1],
         };
         assert!(tall.to_coverage().is_err());
         let oversized = WireCoverage {
-            width: rawmakase_inference::process::MAX_COVERAGE_SIDE + 1,
-            height: rawmakase_inference::process::MAX_COVERAGE_SIDE,
+            width: rawmakase_selection::process::MAX_COVERAGE_SIDE + 1,
+            height: rawmakase_selection::process::MAX_COVERAGE_SIDE,
             data: vec![],
         };
         assert!(oversized.to_coverage().is_err());
@@ -510,7 +564,7 @@ mod tests {
         };
         assert!(far.to_prompt().is_err());
         let many = WirePrompt {
-            points: (0..rawmakase_inference::process::MAX_POINTS + 1)
+            points: (0..rawmakase_selection::process::MAX_POINTS + 1)
                 .map(|i| WirePoint {
                     x: 0.5,
                     y: 0.5,
@@ -535,7 +589,7 @@ mod tests {
 
     #[test]
     fn the_key_depends_on_the_pixels_and_the_model() {
-        let image = rawmakase_inference::RgbImage {
+        let image = rawmakase_selection::RgbImage {
             width: 2,
             height: 2,
             data: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],

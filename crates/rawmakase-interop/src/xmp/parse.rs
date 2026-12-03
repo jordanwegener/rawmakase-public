@@ -175,6 +175,24 @@ pub fn parse(path: &Path, text: &str) -> Result<Preset> {
             {
                 settings.insert("RAWmakaseLookUUID".into(), uuid);
             }
+            if let Some(parameters) = d
+                .children()
+                .find(|n| n.has_tag_name((CRS, "Parameters")))
+                .filter(|_| !look.is_empty())
+            {
+                let parameters = parameters
+                    .descendants()
+                    .find(|n| n.has_tag_name((RDF, "Description")))
+                    .unwrap_or(parameters);
+                let flag = parameters
+                    .attribute((CRS, "ConvertToGrayscale"))
+                    .map(str::to_string)
+                    .or_else(|| child_text(parameters, "ConvertToGrayscale"));
+                settings.insert(
+                    super::look::GRAYSCALE.into(),
+                    super::look::grayscale(flag.as_deref()).into(),
+                );
+            }
         } else if name == "Preset" && sidecar {
             // In a photo sidecar, the nested preset-amount record is provenance.
             // The resolved top-level edits (including curves) remain authoritative.
@@ -193,6 +211,12 @@ pub fn parse(path: &Path, text: &str) -> Result<Preset> {
                 items.join("; ")
             };
             settings.insert(name.to_string(), value);
+        } else if name == "FilterList" {
+            blockers.extend(super::filter_list::read(node, &mut settings));
+            // AI Denoise belongs to a photo's settings: presets do not carry it.
+            if !sidecar && settings.remove(super::filter_list::AI_DENOISE).is_some() {
+                blockers.push("Enhance (Denoise) is not carried by presets".into());
+            }
         } else if !LABELS.contains(&name) {
             blockers.push(format!("Unsupported structured setting: {name}"));
         }

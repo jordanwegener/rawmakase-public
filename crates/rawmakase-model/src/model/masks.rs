@@ -9,13 +9,44 @@ use std::sync::Arc;
 /// Most masks per photo; the GPU carries one weight byte per mask and pixel.
 pub const MAX_GROUPS: usize = 16;
 pub const MAX_COMPONENTS: usize = 32;
+/// The longest mask name a recipe holds, in bytes of UTF-8.
+pub const MAX_NAME_BYTES: usize = 256;
 pub const MAX_STROKES: usize = 2000;
 pub const MAX_POINTS: usize = 4096;
 
+/// A mask's identity while its photo is edited, given by the edit session
+/// (`rawmakase_editing::EditSession`). It stays with the mask through Undo,
+/// Redo, History, a rename and edits to its components, as the states History
+/// keeps are copies of the settings, masks and identities alike. It is never
+/// saved: XMP, the catalog, presets and saved History leave it out, so a mask
+/// read back has none until a session gives it one, and it means nothing
+/// outside the session that gave it, which it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MaskId {
+    session: u64,
+    n: std::num::NonZeroU64,
+}
+impl MaskId {
+    /// The identity numbered `n` given by edit session `session`, for the
+    /// edit session, which gives each mask one of its own.
+    pub fn new(session: u64, n: std::num::NonZeroU64) -> Self {
+        Self { session, n }
+    }
+    /// The edit session that gave it.
+    pub fn session(self) -> u64 {
+        self.session
+    }
+}
+
 /// A named mask with its adjustment.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct MaskGroup {
+    /// Its identity while the photo is edited ([`MaskId`]), or `None` until
+    /// the edit session gives it one. Not part of what the mask is: masks
+    /// alike but for it are equal, and it is never saved.
+    #[serde(skip)]
+    pub id: Option<MaskId>,
     pub name: String,
     pub components: Vec<MaskComponent>,
     pub invert: bool,
@@ -25,9 +56,30 @@ pub struct MaskGroup {
     /// Hidden masks are kept but not rendered (the eye icon in Lightroom's mask list).
     pub hidden: bool,
 }
+impl PartialEq for MaskGroup {
+    /// Equal in everything saved, whatever their identities ([`MaskId`]).
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            id: _,
+            name,
+            components,
+            invert,
+            amount,
+            adjust,
+            hidden,
+        } = self;
+        *name == other.name
+            && *components == other.components
+            && *invert == other.invert
+            && *amount == other.amount
+            && *adjust == other.adjust
+            && *hidden == other.hidden
+    }
+}
 impl Default for MaskGroup {
     fn default() -> Self {
         Self {
+            id: None,
             name: String::new(),
             components: Vec::new(),
             invert: false,
@@ -85,10 +137,11 @@ pub enum MaskShape {
         angle: f32,
         feather: f32,
     },
-    /// Colours near the sampled ones (Oklab of the developed display colour).
-    /// `amount` (0–1) is Lightroom's Refine: lower selects fewer colours.
+    /// Colors near the sampled ones (Oklab of the developed display color): a
+    /// click's color, or an area's (Lightroom's dragged box), up to five.
+    /// `amount` (0–1) is Lightroom's Refine: lower selects fewer colors.
     ColorRange {
-        samples: Vec<[f32; 3]>,
+        samples: Vec<ColorSample>,
         amount: f32,
     },
     /// Display luminance between `low` and `high` (0–1), fading over `falloff`
@@ -103,6 +156,63 @@ pub enum MaskShape {
     Bitmap(BitmapMask),
     // Later: Depth { low, high, falloff } from a depth map.
 }
+/// One Color Range sample: the Oklab color a click picked, or the main colors of
+/// an area (Lightroom's dragged box), each of which selects as a click on it
+/// would.
+///
+/// A click's sample is stored as a bare `[L, a, b]`, as every release has stored
+/// it; an area's as `{"area": [[L, a, b], ...]}`, which releases before area
+/// samples can't read, so they refuse the edit rather than drop the area
+/// ([`MaskShape::has_area_samples`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "StoredSample", into = "StoredSample")]
+pub enum ColorSample {
+    Point([f32; 3]),
+    /// Up to [`MAX_AREA_COLORS`] colors, the most common first.
+    Area(Vec<[f32; 3]>),
+}
+impl ColorSample {
+    /// A click's sample.
+    pub fn point(color: [f32; 3]) -> Self {
+        Self::Point(color)
+    }
+    pub fn is_area(&self) -> bool {
+        matches!(self, Self::Area(_))
+    }
+    /// The colors it selects near.
+    pub fn colors(&self) -> &[[f32; 3]] {
+        match self {
+            Self::Point(c) => std::slice::from_ref(c),
+            Self::Area(c) => c,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredSample {
+    Point([f32; 3]),
+    Area { area: Vec<[f32; 3]> },
+}
+impl From<StoredSample> for ColorSample {
+    fn from(s: StoredSample) -> Self {
+        match s {
+            StoredSample::Point(color) => Self::Point(color),
+            StoredSample::Area { area } => Self::Area(area),
+        }
+    }
+}
+impl From<ColorSample> for StoredSample {
+    fn from(s: ColorSample) -> Self {
+        match s {
+            ColorSample::Point(color) => StoredSample::Point(color),
+            ColorSample::Area(area) => StoredSample::Area { area },
+        }
+    }
+}
+/// Most colors an area sample keeps.
+pub const MAX_AREA_COLORS: usize = 4;
+/// Most samples a Color Range holds, as in Lightroom.
+pub const MAX_COLOR_SAMPLES: usize = 5;
 /// The sampling contract of a [`BitmapMask`]: its raster covers exactly the
 /// camera-oriented default-crop image frame, normalised to `[0,1]²` before lens
 /// correction, Transform, crop, straightening and flips; coverage is bilinear at
@@ -149,6 +259,11 @@ impl MaskShape {
             },
         }
     }
+    /// Whether it is a Color Range with an area sample, which releases before area
+    /// samples can't read (`saved_format::schema_for`).
+    pub fn has_area_samples(&self) -> bool {
+        matches!(self, MaskShape::ColorRange { samples, .. } if samples.iter().any(ColorSample::is_area))
+    }
     /// Whether the weight depends on the developed photo, not only on the position.
     pub fn is_range(&self) -> bool {
         matches!(
@@ -172,7 +287,7 @@ pub struct BrushStroke {
     pub density: f32,
     /// Removes weight instead of adding it (Lightroom's Erase brush).
     pub erase: bool,
-    /// Limits dabs to areas similar to the colour under the brush centre (Auto Mask).
+    /// Limits dabs to areas similar to the color under the brush centre (Auto Mask).
     pub auto_mask: bool,
 }
 /// A mask's adjustment. Sliders are Lightroom's divided by 100, except Exposure (EV),
@@ -288,11 +403,14 @@ impl MaskShape {
             ),
             MaskShape::ColorRange { samples, amount } => ensure!(
                 !samples.is_empty()
-                    && samples.len() <= 5
+                    && samples.len() <= MAX_COLOR_SAMPLES
                     && samples
                         .iter()
-                        .flatten()
-                        .all(|v| v.is_finite() && v.abs() <= 2.)
+                        .all(|s| (1..=MAX_AREA_COLORS).contains(&s.colors().len())
+                            && s.colors()
+                                .iter()
+                                .flatten()
+                                .all(|v| v.is_finite() && v.abs() <= 2.))
                     && unit(*amount),
                 "Invalid color range"
             ),
@@ -321,7 +439,7 @@ impl MaskGroup {
             self.amount.is_finite() && (0. ..=2.).contains(&self.amount),
             "Invalid mask amount"
         );
-        ensure!(self.name.len() <= 256, "Mask name too long");
+        ensure!(self.name.len() <= MAX_NAME_BYTES, "Mask name too long");
         for c in &self.components {
             ensure!(unit(c.opacity), "Invalid mask opacity");
             c.shape.validate()?;
@@ -332,6 +450,139 @@ impl MaskGroup {
     pub fn is_active(&self) -> bool {
         !self.hidden && !self.components.is_empty() && self.amount > 0. && !self.adjust.is_neutral()
     }
+    /// The name the mask list and History show for the mask at `index`
+    /// (counting from 0): the name the user gave it, or "Mask 2" for the
+    /// second mask when it has none.
+    pub fn display_name(&self, index: usize) -> String {
+        if self.name.is_empty() {
+            format!("Mask {}", index + 1)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+/// Why a photo takes no more masks: it holds [`MAX_GROUPS`] already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MasksFull;
+
+impl MasksFull {
+    /// The sentence to show the user.
+    pub fn message(self) -> String {
+        format!("A photo holds up to {MAX_GROUPS} masks")
+    }
+}
+
+impl std::fmt::Display for MasksFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for MasksFull {}
+
+/// Whether `groups` has room for another mask, made new or as a copy. It
+/// answers ahead, for a control's state or an early refusal: what adds a
+/// mask is [`add_mask`] or [`duplicate`], which refuse by it themselves.
+pub fn room_for_another(groups: &[MaskGroup]) -> Result<(), MasksFull> {
+    if groups.len() < MAX_GROUPS {
+        Ok(())
+    } else {
+        Err(MasksFull)
+    }
+}
+/// Puts `group` after the masks of `groups` and returns its index, or
+/// refuses, changing nothing, when `groups` has no room for another mask
+/// ([`room_for_another`]).
+pub fn add_mask(groups: &mut Vec<MaskGroup>, group: MaskGroup) -> Result<usize, MasksFull> {
+    room_for_another(groups)?;
+    groups.push(group);
+    Ok(groups.len() - 1)
+}
+/// Why a mask takes no more components: it holds [`MAX_COMPONENTS`] already.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComponentsFull;
+
+impl ComponentsFull {
+    /// The sentence to show the user.
+    pub fn message(self) -> String {
+        format!("A mask holds up to {MAX_COMPONENTS} components")
+    }
+}
+
+impl std::fmt::Display for ComponentsFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message())
+    }
+}
+
+impl std::error::Error for ComponentsFull {}
+
+impl MaskGroup {
+    /// Whether the mask has room for another component. It answers ahead,
+    /// for a control's state or an early refusal: what adds a component is
+    /// [`MaskGroup::add_component`], which refuses by it itself.
+    pub fn room_for_another(&self) -> Result<(), ComponentsFull> {
+        if self.components.len() < MAX_COMPONENTS {
+            Ok(())
+        } else {
+            Err(ComponentsFull)
+        }
+    }
+    /// Puts `component` after the mask's components and returns its index,
+    /// or refuses, changing nothing, when the mask has no room for another
+    /// ([`MaskGroup::room_for_another`]).
+    pub fn add_component(&mut self, component: MaskComponent) -> Result<usize, ComponentsFull> {
+        self.room_for_another()?;
+        self.components.push(component);
+        Ok(self.components.len() - 1)
+    }
+}
+/// Puts a copy of mask `index` right after it and returns the copy's index,
+/// or refuses, changing nothing, when `groups` has no room for another mask
+/// ([`room_for_another`]). A named mask's copy is named with " copy"
+/// appended, the name cut short first where the two would pass
+/// [`MAX_NAME_BYTES`]; an unnamed mask's copy stays unnamed, so it shows by
+/// its place ([`MaskGroup::display_name`]).
+///
+/// # Panics
+///
+/// When `index` is not a mask of `groups`, whether or not it has room.
+pub fn duplicate(groups: &mut Vec<MaskGroup>, index: usize) -> Result<usize, MasksFull> {
+    assert!(
+        index < groups.len(),
+        "no mask {index} among {}",
+        groups.len()
+    );
+    room_for_another(groups)?;
+    let mut copy = groups[index].clone();
+    // Another mask: the edit session gives it an identity of its own.
+    copy.id = None;
+    if !copy.name.is_empty() {
+        const SUFFIX: &str = " copy";
+        copy.name
+            .truncate(cut(&copy.name, MAX_NAME_BYTES - SUFFIX.len()).len());
+        copy.name.push_str(SUFFIX);
+    }
+    groups.insert(index + 1, copy);
+    Ok(index + 1)
+}
+/// `name` as a mask holds it: cut to [`MAX_NAME_BYTES`] at a character's
+/// start, with no white space left at the end of a cut. Rename, the XMP
+/// import and the mask generators keep a longer name this way rather than
+/// refuse it. A name that fits is kept as it is: one saved by an earlier
+/// release fits already, as those stopped at 64 characters, at most 256
+/// bytes.
+pub fn fit_name(name: &str) -> &str {
+    let fit = cut(name, MAX_NAME_BYTES);
+    if fit.len() < name.len() {
+        fit.trim_end()
+    } else {
+        fit
+    }
+}
+/// `name` cut to at most `bytes` bytes, at a character's start.
+fn cut(name: &str, bytes: usize) -> &str {
+    &name[..name.floor_char_boundary(bytes)]
 }
 /// The content IDs of the rasters `groups` refer to, in order, with repeats.
 pub fn bitmap_ids(groups: &[MaskGroup]) -> impl Iterator<Item = &str> {
@@ -371,6 +622,154 @@ pub fn validate(groups: &[MaskGroup]) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn named(name: &str) -> MaskGroup {
+        MaskGroup {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+    fn names(groups: &[MaskGroup]) -> Vec<String> {
+        groups
+            .iter()
+            .enumerate()
+            .map(|(i, g)| g.display_name(i))
+            .collect()
+    }
+
+    #[test]
+    fn an_unnamed_mask_shows_by_its_place() {
+        assert_eq!(named("").display_name(1), "Mask 2");
+        assert_eq!(named("Sky").display_name(1), "Sky");
+    }
+    /// A name is cut only past [`MAX_NAME_BYTES`], at a character's start.
+    /// The longest name an earlier release saved, 64 characters of four
+    /// bytes, still validates and is left whole.
+    #[test]
+    fn a_name_is_cut_only_past_the_longest_a_mask_holds() {
+        let ascii = "a".repeat(MAX_NAME_BYTES);
+        assert_eq!(fit_name(&ascii), ascii);
+        assert_eq!(fit_name(&format!("{ascii}b")), ascii);
+        let across = format!("{}é", "a".repeat(MAX_NAME_BYTES - 1));
+        assert_eq!(fit_name(&across), &across[..MAX_NAME_BYTES - 1]);
+        let saved = named(&"😀".repeat(64));
+        assert_eq!(saved.name.len(), MAX_NAME_BYTES);
+        assert!(saved.validate().is_ok());
+        assert_eq!(fit_name(&saved.name), saved.name);
+    }
+    /// A cut that ends on white space leaves none at the end; a name that
+    /// fits keeps its own.
+    #[test]
+    fn a_cut_ending_on_a_space_leaves_none_at_the_end() {
+        let spaced = format!("{} b", "a".repeat(MAX_NAME_BYTES - 1));
+        assert_eq!(fit_name(&spaced), "a".repeat(MAX_NAME_BYTES - 1));
+        assert_eq!(fit_name("Sky "), "Sky ");
+    }
+    #[test]
+    fn a_duplicate_goes_after_its_mask_named_as_a_copy() {
+        let mut groups = vec![named("A"), named(""), named("C")];
+        groups[0].adjust.exposure = 0.5;
+        assert_eq!(duplicate(&mut groups, 0), Ok(1));
+        assert_eq!(groups[1].adjust.exposure, 0.5);
+        assert_eq!(names(&groups), ["A", "A copy", "Mask 3", "C"]);
+        // An unnamed copy keeps no name, and shows by its own place.
+        assert_eq!(duplicate(&mut groups, 2), Ok(3));
+        assert_eq!(names(&groups), ["A", "A copy", "Mask 3", "Mask 4", "C"]);
+        assert_eq!(groups[3].name, "");
+    }
+    #[test]
+    fn a_duplicate_never_passes_the_mask_limit() {
+        let mut groups = vec![named("A"); MAX_GROUPS - 1];
+        assert_eq!(duplicate(&mut groups, 0), Ok(1));
+        let full = groups.clone();
+        assert_eq!(room_for_another(&groups), Err(MasksFull));
+        assert_eq!(duplicate(&mut groups, 0), Err(MasksFull));
+        assert_eq!(groups, full, "nothing changed");
+        assert_eq!(MasksFull.to_string(), "A photo holds up to 16 masks");
+        validate(&groups).unwrap();
+    }
+    /// A mask's identity in the edit session is never saved, and masks
+    /// alike but for it are equal; a copy is another mask, with none.
+    #[test]
+    fn a_masks_identity_is_neither_saved_nor_compared() {
+        let mut a = named("A");
+        a.id = Some(MaskId::new(1, std::num::NonZeroU64::new(7).unwrap()));
+        assert_eq!(a, named("A"));
+        let saved = serde_json::to_value(&a).unwrap();
+        assert_eq!(saved, serde_json::to_value(named("A")).unwrap());
+        assert_eq!(serde_json::from_value::<MaskGroup>(saved).unwrap().id, None);
+        let mut groups = vec![a.clone()];
+        duplicate(&mut groups, 0).unwrap();
+        assert_eq!((groups[0].id, groups[1].id), (a.id, None));
+    }
+    #[test]
+    fn a_mask_is_added_last_up_to_the_limit() {
+        let mut groups = vec![named("A"); MAX_GROUPS - 2];
+        assert_eq!(add_mask(&mut groups, named("B")), Ok(MAX_GROUPS - 2));
+        assert_eq!(add_mask(&mut groups, named("C")), Ok(MAX_GROUPS - 1));
+        assert_eq!(names(&groups)[MAX_GROUPS - 2..], ["B", "C"]);
+        let full = groups.clone();
+        assert_eq!(add_mask(&mut groups, named("D")), Err(MasksFull));
+        assert_eq!(groups, full, "nothing changed");
+        validate(&groups).unwrap();
+    }
+    #[test]
+    fn a_component_is_added_last_up_to_the_limit() {
+        let radial = |angle| {
+            MaskComponent::new(MaskShape::Radial {
+                center: [0.5; 2],
+                radii: [0.2; 2],
+                angle,
+                feather: 0.5,
+            })
+        };
+        let mut group = named("A");
+        for k in 0..MAX_COMPONENTS {
+            assert_eq!(group.add_component(radial(k as f32)), Ok(k));
+        }
+        assert_eq!(group.components[1], radial(1.));
+        let full = group.clone();
+        assert_eq!(group.add_component(radial(0.)), Err(ComponentsFull));
+        assert_eq!(group, full, "nothing changed");
+        group.validate().unwrap();
+    }
+    #[test]
+    fn a_mask_has_room_for_components_up_to_the_limit() {
+        let mut group = named("A");
+        group.components = vec![
+            MaskComponent::new(MaskShape::Linear {
+                from: [0.; 2],
+                to: [1.; 2],
+            });
+            MAX_COMPONENTS - 1
+        ];
+        assert_eq!(group.room_for_another(), Ok(()));
+        group.components.push(group.components[0].clone());
+        assert_eq!(group.room_for_another(), Err(ComponentsFull));
+        assert_eq!(
+            ComponentsFull.to_string(),
+            "A mask holds up to 32 components"
+        );
+    }
+    /// A stale index is a caller's mistake whether or not the photo is full.
+    #[test]
+    #[should_panic]
+    fn a_duplicate_of_a_mask_not_there_panics_on_a_full_photo_too() {
+        let mut groups = vec![named("A"); MAX_GROUPS];
+        let _ = duplicate(&mut groups, MAX_GROUPS);
+    }
+
+    /// A name at the limit, as renaming keeps 64 four-byte characters,
+    /// still leaves a valid copy.
+    #[test]
+    fn a_duplicate_of_a_name_at_the_limit_stays_valid() {
+        let mut groups = vec![named(&"😀".repeat(64))];
+        assert_eq!(groups[0].name.len(), 256);
+        validate(&groups).unwrap();
+        duplicate(&mut groups, 0).unwrap();
+        validate(&groups).unwrap();
+        assert_eq!(groups[1].name, format!("{} copy", "😀".repeat(62)));
+    }
+
     #[test]
     fn masks_keep_their_stored_form() {
         let stroke = BrushStroke {
@@ -399,7 +798,10 @@ mod tests {
                     feather: 0.5,
                 },
                 MaskShape::ColorRange {
-                    samples: vec![[0.5, 0., 0.]],
+                    samples: vec![
+                        ColorSample::point([0.5, 0., 0.]),
+                        ColorSample::Area(vec![[0.5, 0.25, 0.], [0.25, 0., 0.125]]),
+                    ],
                     amount: 0.5,
                 },
                 MaskShape::LuminanceRange {
@@ -433,7 +835,10 @@ mod tests {
                 component("Add", serde_json::json!({"Radial": {
                     "center": [0.5, 0.5], "radii": [0.25, 0.5], "angle": 0.0, "feather": 0.5,
                 }})),
-                component("Add", serde_json::json!({"ColorRange": {"samples": [[0.5, 0.0, 0.0]], "amount": 0.5}})),
+                component("Add", serde_json::json!({"ColorRange": {"samples": [
+                    [0.5, 0.0, 0.0],
+                    {"area": [[0.5, 0.25, 0.0], [0.25, 0.0, 0.125]]},
+                ], "amount": 0.5}})),
                 component("Add", serde_json::json!({"LuminanceRange": {
                     "low": 0.0, "high": 0.5, "falloff": [0.0, 0.25],
                 }})),

@@ -8,11 +8,11 @@ use super::{
 use crate::catalog::ingest::{Matched, Place};
 use crate::catalog::{FolderId, PhotoId, RootId};
 use crate::storage::{ChecksumRead, FileChecksum, Identity};
-use anyhow::{Result, bail};
+use anyhow::Result;
+use rawmakase_cancel::{Cancel, Cancelled};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What listing one directory gave.
 pub(super) enum Listing {
@@ -53,6 +53,21 @@ pub(super) fn list(directory: &Path) -> Listing {
     Listing::Listed { files, directories }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Every present photo [`Matching::hash_present_of_size`] tried to read
+    /// on this thread, so a test can count the reads a scan made.
+    static PRESENT_READS: std::cell::RefCell<Vec<PhotoId>> = const {
+        std::cell::RefCell::new(Vec::new())
+    };
+}
+
+/// Takes the present photos this thread's scans have tried to read so far.
+#[cfg(test)]
+pub(in crate::catalog) fn take_present_reads() -> Vec<PhotoId> {
+    PRESENT_READS.with(|reads| std::mem::take(&mut *reads.borrow_mut()))
+}
+
 /// What one unknown file matched.
 enum Found {
     New,
@@ -64,6 +79,11 @@ enum Found {
     Contested(Vec<(PhotoId, bool)>),
 }
 
+/// A scan its caller stopped: cancelled, not failed.
+fn stopped() -> anyhow::Error {
+    Cancelled::new("Synchronization stopped").into()
+}
+
 /// Scans what `inputs` covers. `online` says whether the volume of a
 /// location is mounted (the app's volume checks; always true where it has
 /// none); `cancel` stops the scan between files and hash chunks, and
@@ -71,10 +91,10 @@ enum Found {
 pub fn scan(
     inputs: &SyncInputs,
     online: &dyn Fn(&Path) -> bool,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
     progress: &dyn Fn(usize),
 ) -> Result<SyncPlan> {
-    let cancelled = || cancel.load(Ordering::Relaxed);
+    let cancelled = || cancel.is_cancelled();
     let mut plan = SyncPlan::default();
     // Every master's file, so a file a photo names is never unknown.
     let known: HashSet<PathBuf> = inputs
@@ -233,7 +253,7 @@ pub fn scan(
     );
     while let Some(directory) = pending.pop() {
         if cancelled() {
-            bail!("Synchronization stopped");
+            return Err(stopped());
         }
         match list(&directory) {
             Listing::Listed { files, directories } => {
@@ -270,34 +290,36 @@ pub fn scan(
     }
     unknown.sort();
     // Each unknown file matched with the checksums on record.
-    // Present photos without a current checksum are read now, so a copy
-    // of one is known as a copy.
-    let mut checksums = inputs.checksums.clone();
-    let mut by_quick = inputs.by_quick.clone();
-    for (id, state) in &states {
-        if *state != FileState::Present {
-            continue;
-        }
-        let Some(path) = inputs.path_of(*id) else {
-            continue;
-        };
-        let current = checksums.get(id).is_some_and(|c| {
-            crate::storage::Stamp::read(&path).is_ok_and(|now| {
+    // Present photos without a current checksum are grouped by the size
+    // their file has now, and a group is read only when an unknown file of
+    // that size turns up, so a copy of one is still known as a copy.
+    let mut unhashed_present_by_size: HashMap<u64, Vec<PhotoId>> = HashMap::new();
+    // The size each present photo without a current checksum has now.
+    let mut observed_size: HashMap<PhotoId, u64> = HashMap::new();
+    if !unknown.is_empty() {
+        for (id, state) in &states {
+            if *state != FileState::Present {
+                continue;
+            }
+            if cancelled() {
+                return Err(stopped());
+            }
+            let Some(path) = inputs.path_of(*id) else {
+                continue;
+            };
+            let Ok(now) = crate::storage::Stamp::read(&path) else {
+                continue;
+            };
+            let current = inputs.checksums.get(id).is_some_and(|c| {
                 now.size == c.identity.size && now.modified_ns == c.identity.modified_ns
-            })
-        });
-        if current {
-            continue;
-        }
-        if cancelled() {
-            bail!("Synchronization stopped");
-        }
-        if let Ok(ChecksumRead::Done(quick)) = FileChecksum::read_quick(&path, |_| !cancelled()) {
-            by_quick
-                .entry((quick.size, quick.quick.clone()))
-                .or_default()
-                .push(*id);
-            checksums.insert(*id, quick);
+            });
+            if !current {
+                observed_size.insert(*id, now.size);
+                unhashed_present_by_size
+                    .entry(now.size)
+                    .or_default()
+                    .push(*id);
+            }
         }
     }
     let mut matcher = Matching {
@@ -305,19 +327,21 @@ pub fn scan(
         online,
         cancel,
         states,
-        checksums,
-        by_quick,
+        unhashed_present_by_size,
+        observed_size,
+        read_checksums: HashMap::new(),
+        read_by_quick: HashMap::new(),
     };
     let mut found: Vec<(PathBuf, (RootId, String), Identity, Found)> = Vec::new();
     for (n, (file, place)) in unknown.into_iter().enumerate() {
         if cancelled() {
-            bail!("Synchronization stopped");
+            return Err(stopped());
         }
         progress(n + 1);
         match matcher.find(&file) {
             Ok(Some((identity, what))) => found.push((file, place, identity, what)),
             Ok(None) => {}
-            Err(_) if cancelled() => bail!("Synchronization stopped"),
+            Err(_) if cancelled() => return Err(stopped()),
             Err(e) => plan.not_checked.push(NotChecked {
                 path: file,
                 reason: format!("{e:#}"),
@@ -325,7 +349,7 @@ pub fn scan(
         }
     }
     if cancelled() {
-        bail!("Synchronization stopped");
+        return Err(stopped());
     }
     // A missing photo two files claim, or a file two photos claim, is the
     // user's to settle.
@@ -476,14 +500,55 @@ pub(super) fn merge_choices(choices: Vec<Vec<Move>>) -> Vec<Choice> {
 struct Matching<'a> {
     inputs: &'a SyncInputs,
     online: &'a dyn Fn(&Path) -> bool,
-    cancel: &'a AtomicBool,
+    cancel: Cancel<'a>,
     states: HashMap<PhotoId, FileState>,
-    /// The checksums on record, with those of present photos read now.
-    checksums: HashMap<PhotoId, FileChecksum>,
-    by_quick: HashMap<(u64, String), Vec<PhotoId>>,
+    /// Present photos without a current checksum, by the size their file
+    /// had when the scan stamped it, not read yet.
+    unhashed_present_by_size: HashMap<u64, Vec<PhotoId>>,
+    /// The size each present photo without a current checksum had when the
+    /// scan stamped it. A photo whose size differs from an unknown file's
+    /// cannot hold the same bytes, whatever its stale checksum on record says.
+    observed_size: HashMap<PhotoId, u64>,
+    /// Checksums of present photos read during this scan, which take the
+    /// place of the ones on record.
+    read_checksums: HashMap<PhotoId, FileChecksum>,
+    read_by_quick: HashMap<(u64, String), Vec<PhotoId>>,
 }
 
 impl Matching<'_> {
+    /// Reads the present photos of `size` without a current checksum, once
+    /// per scan. A photo that changes while being read, or cannot be read,
+    /// is not tried again here. When its stale checksum on record matches an
+    /// unknown file of the same size, [`Matching::find`] reads it whole, so a
+    /// read that fails leaves that file not checked rather than taken for a
+    /// new photo or a move.
+    fn hash_present_of_size(&mut self, size: u64) -> Result<()> {
+        let Some(ids) = self.unhashed_present_by_size.remove(&size) else {
+            return Ok(());
+        };
+        for id in ids {
+            if !self.go_on() {
+                return Err(stopped());
+            }
+            let Some(path) = self.inputs.path_of(id) else {
+                continue;
+            };
+            #[cfg(test)]
+            PRESENT_READS.with(|reads| reads.borrow_mut().push(id));
+            match FileChecksum::read_quick(&path, |_| self.go_on()) {
+                Ok(ChecksumRead::Done(quick)) => {
+                    self.read_by_quick
+                        .entry((quick.size, quick.quick.clone()))
+                        .or_default()
+                        .push(id);
+                    self.read_checksums.insert(id, quick);
+                }
+                Ok(ChecksumRead::Changed) | Err(_) => {}
+                Ok(ChecksumRead::Cancelled) => return Err(stopped()),
+            }
+        }
+        Ok(())
+    }
     /// Where master `id`'s file stands; one outside the scope is checked
     /// on its own, by the same rules.
     fn state(&mut self, id: PhotoId) -> FileState {
@@ -505,14 +570,14 @@ impl Matching<'_> {
         state
     }
     fn go_on(&self) -> bool {
-        !self.cancel.load(Ordering::Relaxed)
+        !self.cancel.is_cancelled()
     }
     /// The full SHA-256 of `path`, if it can be read whole and unchanged.
     fn full(&self, path: &Path) -> Result<Option<String>> {
         Ok(match FileChecksum::read_full(path, |_| self.go_on())? {
             ChecksumRead::Done(c) => c.full,
             ChecksumRead::Changed => None,
-            ChecksumRead::Cancelled => bail!("Synchronization stopped"),
+            ChecksumRead::Cancelled => return Err(stopped()),
         })
     }
     /// What `file` is: new, a copy, or a photo moved. `None` when it changed
@@ -521,12 +586,16 @@ impl Matching<'_> {
         let quick = match FileChecksum::read_quick(file, |_| self.go_on())? {
             ChecksumRead::Done(quick) => quick,
             ChecksumRead::Changed => return Ok(None),
-            ChecksumRead::Cancelled => bail!("Synchronization stopped"),
+            ChecksumRead::Cancelled => return Err(stopped()),
         };
         let identity = quick.identity.clone();
+        self.hash_present_of_size(quick.size)?;
+        let quick_key = (quick.size, quick.quick.clone());
         let mut hits: BTreeSet<PhotoId> = BTreeSet::new();
-        if let Some(ids) = self.by_quick.get(&(quick.size, quick.quick.clone())) {
-            hits.extend(ids);
+        for by_quick in [&self.inputs.by_quick, &self.read_by_quick] {
+            if let Some(ids) = by_quick.get(&quick_key) {
+                hits.extend(ids);
+            }
         }
         if let Some(ids) = self
             .inputs
@@ -539,7 +608,17 @@ impl Matching<'_> {
         let mut missing: Vec<(PhotoId, bool)> = Vec::new();
         let mut present: Vec<PhotoId> = Vec::new();
         for id in hits {
-            let stored = self.checksums.get(&id).cloned();
+            let stored = match self.read_checksums.get(&id) {
+                Some(read) => Some(read.clone()),
+                None if self
+                    .observed_size
+                    .get(&id)
+                    .is_some_and(|&size| size != quick.size) =>
+                {
+                    continue;
+                }
+                None => self.inputs.checksums.get(&id).cloned(),
+            };
             let stored = stored.as_ref();
             // A quick hash on record that differs rules it out.
             if stored.is_some_and(|c| c.size != quick.size || c.quick != quick.quick) {
@@ -603,13 +682,13 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let photos = [
             "A.NEF", "b.dng", "C.jpg", "D.JPG", "E.jpeg", "F.JPEG", "G.png", "H.PNG", "I.tif",
-            "J.TIF", "K.tiff", "L.Tiff", "N.webp", "O.avif", "P.jxl", "Q2.WEBP", "R2.Avif",
-            "S2.JXL",
+            "J.TIF", "K.tiff", "L.Tiff", "M.heic", "N.webp", "O.avif", "P.jxl", "Q2.WEBP",
+            "R2.Avif", "S2.JXL", "T2.HEIC", "U2.heif", "V2.HIF",
         ];
         let others = [
             "A.NEF.xmp",
             "C.xmp",
-            "M.heic",
+            "M.heic.xmp",
             "Q.gif",
             "R.psd",
             "S.mov",

@@ -139,7 +139,13 @@ fn builtin_presets_apply_without_imported_profiles() {
     let (presets, _) = builtin::presets();
     for p in &presets {
         let r = p
-            .apply(&base, &m, &profiles, None)
+            .apply(
+                &base,
+                &m,
+                &profiles,
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )
             .unwrap_or_else(|e| panic!("{}: {e:#}", p.name));
         match p.settings.get("CameraProfile") {
             Some(_) => {
@@ -171,7 +177,13 @@ fn builtin_presets_prefer_imported_adobe_profiles() {
     let (presets, _) = builtin::presets();
     let haze = presets.iter().find(|p| p.name == "Concrete Haze").unwrap();
     let r = haze
-        .apply(&Recipe::with_profiles(&m, &profiles), &m, &profiles, None)
+        .apply(
+            &Recipe::with_profiles(&m, &profiles),
+            &m,
+            &profiles,
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
         .unwrap();
     assert_eq!(r.profile.unwrap().name, "Adobe Standard");
     assert!(haze.profile_substitute(&m, &profiles).is_none());
@@ -193,6 +205,7 @@ fn builtin_presets_prefer_imported_adobe_profiles() {
             &dng,
             &profiles,
             None,
+            &crate::lens::lensfun::installed::Handle::none(),
         )
         .unwrap();
     assert_eq!(r.profile.unwrap().name, embedded.name);
@@ -209,7 +222,15 @@ fn imported_presets_still_need_their_profile() {
         .unwrap();
     imported.builtin = false;
     let base = Recipe::with_profiles(&m, &profiles);
-    let e = imported.apply(&base, &m, &profiles, None).unwrap_err();
+    let e = imported
+        .apply(
+            &base,
+            &m,
+            &profiles,
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap_err();
     assert!(format!("{e:#}").contains("Missing camera profile ‘Adobe Standard’"));
     assert!(imported.profile_substitute(&m, &profiles).is_none());
 }
@@ -222,7 +243,15 @@ fn builtin_presets_offer_an_amount() {
     let profiles = open_profiles(&m);
     let base = Recipe::with_profiles(&m, &profiles);
     for p in builtin::presets().0 {
-        let full = p.apply(&base, &m, &profiles, None).unwrap();
+        let full = p
+            .apply(
+                &base,
+                &m,
+                &profiles,
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )
+            .unwrap();
         let amount = super::amount::PresetAmount::new(&p, base.clone(), full);
         assert_eq!(amount.is_ok(), p.name != "Linear", "{}", p.name);
         if let Ok(amount) = amount {
@@ -289,12 +318,18 @@ fn film_effect_presets_layer_without_replacing_the_existing_look() -> Result<()>
     let without_film = |mut r: Recipe| {
         r.effects.film = base.effects.film;
         r.preset_name.clone_from(&base.preset_name);
-        r.preset_settings.clone_from(&base.preset_settings);
         r
     };
     let mut kinds = [0; 3];
     for p in presets {
-        let applied = apply_to_photo(p, &base, &m, &profiles, None)?;
+        let applied = apply_to_photo(
+            p,
+            &base,
+            &m,
+            &profiles,
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         assert!(
             applied.skipped.is_empty(),
             "{}: {:?}",
@@ -366,5 +401,54 @@ fn film_effect_presets_layer_without_replacing_the_existing_look() -> Result<()>
         }
     }
     assert_eq!(kinds, [4, 4, 3]);
+    Ok(())
+}
+
+/// A native preset carries a film negative conversion, as it carries the whole recipe,
+/// at the schema every release since the one engine reads.
+#[test]
+fn a_native_preset_carries_a_negative_conversion() -> Result<()> {
+    use crate::model::negative::{FilmType, NegativeConversion};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("roll.json");
+    let recipe = Recipe {
+        negative: Some(NegativeConversion {
+            base: [0.8, 0.5, 0.3],
+            dmin: [0.1; 3],
+            dmax: [0.9; 3],
+            ..NegativeConversion::new(FilmType::BlackWhite)
+        }),
+        ..Default::default()
+    };
+    save_preset(&path, &recipe, &Default::default())?;
+    assert_eq!(load_preset(&path)?.recipe, recipe);
+    let saved: serde_json::Value = serde_json::from_reader(File::open(&path)?)?;
+    assert_eq!(saved["schema"], crate::model::saved_format::SCHEMA);
+    Ok(())
+}
+
+/// A preset with a Color Range area sample in its masks is saved in the version
+/// that holds area samples, so releases before them refuse it, and loads back.
+#[test]
+fn a_preset_with_an_area_sample_is_saved_as_its_schema() -> Result<()> {
+    use crate::model::masks::{ColorSample, MaskComponent, MaskGroup, MaskShape};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("area.json");
+    let mut recipe = Recipe::default();
+    recipe.masks.push(MaskGroup {
+        components: vec![MaskComponent::new(MaskShape::ColorRange {
+            samples: vec![ColorSample::Area(vec![[0.6, 0.1, 0.05]])],
+            amount: 0.5,
+        })],
+        ..Default::default()
+    });
+    save_preset(&path, &recipe, &Default::default())?;
+    let saved: serde_json::Value = serde_json::from_reader(File::open(&path)?)?;
+    let area = crate::model::saved_format::AREA_SAMPLES_SCHEMA;
+    assert_eq!(
+        (saved["schema"].as_u64(), saved["pipeline"].as_u64()),
+        (Some(area.into()), Some(area.into()))
+    );
+    assert_eq!(load_preset(&path)?.recipe.masks, recipe.masks);
     Ok(())
 }

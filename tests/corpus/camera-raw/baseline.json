@@ -35,12 +35,12 @@
     },
     "synthetic-d65": {
       "amount-contrast-200": [
-        0.543,
-        1.383
+        0.347,
+        1.091
       ],
       "amount-contrast-50": [
-        0.336,
-        0.861
+        0.264,
+        0.805
       ],
       "amount-curve-200": [
         0.762,
@@ -55,20 +55,20 @@
         0.874
       ],
       "amount-look-100": [
-        1.310,
-        3.950
+        0.555,
+        1.818
       ],
       "amount-look-150": [
-        1.890,
-        5.720
+        0.746,
+        2.548
       ],
       "amount-look-200": [
-        2.440,
-        8.420
+        0.853,
+        3.083
       ],
       "amount-look-50": [
-        0.876,
-        1.674
+        0.395,
+        1.198
       ],
       "amount-mono-0": [
         0.305,
@@ -103,12 +103,12 @@
         0.681
       ],
       "amount-tones-200": [
-        4.010,
-        8.770
+        2.411,
+        6.301
       ],
       "amount-tones-50": [
-        1.270,
-        2.770
+        0.835,
+        2.235
       ],
       "blacks+100": [
         1.642,
@@ -129,6 +129,22 @@
       "bw-blue-60": [
         0.564,
         2.351
+      ],
+      "bw-grading-global-h210-s100": [
+        0.419,
+        1.34
+      ],
+      "bw-grading-highlights-h30": [
+        0.365,
+        1.405
+      ],
+      "bw-grading-midtones-h30": [
+        0.382,
+        1.468
+      ],
+      "bw-grading-shadows-h210": [
+        0.381,
+        1.42
       ],
       "bw-green+60": [
         0.322,
@@ -211,20 +227,20 @@
         1.593
       ],
       "contrast+100": [
-        0.612,
-        1.654
+        0.52,
+        1.62
       ],
       "contrast+50": [
-        0.416,
-        1.025
+        0.35,
+        1.114
       ],
       "contrast-100": [
-        0.574,
-        1.097
+        0.433,
+        0.783
       ],
       "contrast-50": [
-        0.378,
-        0.925
+        0.309,
+        0.656
       ],
       "cube-bw-33-100": [
         0.211,
@@ -255,8 +271,8 @@
         0.959
       ],
       "cube-creative-33-bw": [
-        18.08,
-        31.393
+        0.291,
+        0.889
       ],
       "cube-creative-33-display-p3-100": [
         0.308,
@@ -269,6 +285,18 @@
       "cube-creative-33-grading-shadows-h210": [
         0.332,
         0.934
+      ],
+      "cube-creative-33-mono": [
+        0.361,
+        1.816
+      ],
+      "cube-creative-33-mono-grading-midtones-h30": [
+        0.433,
+        2.143
+      ],
+      "cube-creative-33-mono-grading-shadows-h210": [
+        0.42,
+        1.877
       ],
       "cube-creative-33-point-curve": [
         0.474,
@@ -291,8 +319,8 @@
         1.586
       ],
       "cube-creative-33-saturation+50": [
-        1.285,
-        5.483
+        0.457,
+        1.53
       ],
       "cube-creative-65-100": [
         0.308,
@@ -503,20 +531,20 @@
         1.375
       ],
       "highlights+100": [
-        6.174,
-        10.335
+        6.987,
+        12.566
       ],
       "highlights+60": [
-        4.156,
-        6.783
+        4.905,
+        8.128
       ],
       "highlights-100": [
-        10.070,
-        17.040
+        8.363,
+        13.171
       ],
       "highlights-60": [
-        5.360,
-        9.510
+        4.464,
+        6.789
       ],
       "hue-aqua+100": [
         0.306,
@@ -670,21 +698,69 @@
         0.3,
         0.883
       ],
+      "look-channels-100": [
+        0.275,
+        1.019
+      ],
+      "look-channels-200": [
+        0.378,
+        1.259
+      ],
+      "look-channels-50": [
+        0.292,
+        0.733
+      ],
+      "look-channels-contrast+50": [
+        0.42,
+        1.693
+      ],
+      "look-channels-curve-100": [
+        0.509,
+        1.99
+      ],
+      "look-channels-curve-200": [
+        0.844,
+        3.584
+      ],
+      "look-channels-exposure+1": [
+        0.334,
+        1.234
+      ],
+      "look-channels-red-100": [
+        0.25,
+        0.766
+      ],
+      "look-channels-user-red": [
+        0.3,
+        0.9
+      ],
+      "look-channels-user-s": [
+        0.459,
+        1.801
+      ],
       "look-color-100": [
-        0.813,
-        2.973
+        0.512,
+        2.354
       ],
       "look-color-200": [
-        1.034,
-        3.345
+        0.526,
+        2.36
       ],
       "look-color-50": [
-        0.576,
-        1.973
+        0.418,
+        1.667
+      ],
+      "look-color-bw": [
+        0.512,
+        2.354
       ],
       "look-color-saturation+30": [
-        0.77,
-        2.987
+        0.626,
+        2.565
+      ],
+      "look-curve-user-s": [
+        0.813,
+        2.416
       ],
       "look-exposure-100": [
         0.299,
@@ -697,6 +773,10 @@
       "look-exposure-50": [
         0.288,
         0.846
+      ],
+      "look-mono-color": [
+        1.185,
+        6.129
       ],
       "look-parametric-100": [
         0.278,
@@ -747,8 +827,8 @@
         2.055
       ],
       "look-warm-contrast": [
-        2.980,
-        7.840
+        2.479,
+        6.025
       ],
       "luminance-aqua+100": [
         0.332,
@@ -919,36 +999,36 @@
         0.928
       ],
       "pair-clarity+50-contrast+50": [
-        2.567,
-        6.969
+        1.289,
+        3.584
       ],
       "pair-contrast+100-blacks+50": [
-        0.914,
-        2.042
+        0.568,
+        1.624
       ],
       "pair-contrast+50-blacks-50": [
-        0.483,
-        1.408
+        0.338,
+        1.048
       ],
       "pair-contrast+50-saturation+50": [
-        1.337,
-        4.503
+        0.497,
+        1.582
       ],
       "pair-contrast+50-whites+50": [
-        0.665,
-        2.099
+        0.795,
+        2.341
       ],
       "pair-contrast-50-blacks-50": [
-        0.423,
-        1.018
+        0.369,
+        0.894
       ],
       "pair-contrast-50-whites-50": [
-        0.82,
-        1.659
+        0.302,
+        0.581
       ],
       "pair-dehaze+50-saturation-30": [
-        2.775,
-        5.754
+        0.865,
+        3.087
       ],
       "pair-exposure+0.75-whites+100": [
         0.609,
@@ -959,8 +1039,8 @@
         1.259
       ],
       "pair-exposure-1-contrast+50": [
-        0.453,
-        1.132
+        0.321,
+        0.718
       ],
       "pair-exposure-1.5-whites+100": [
         1.516,
@@ -971,36 +1051,36 @@
         1.367
       ],
       "pair-grading-shadows-contrast+50": [
-        0.445,
-        1.113
+        0.368,
+        1.068
       ],
       "pair-highlights-60-whites+50": [
-        2.280,
-        5.150
+        1.49,
+        2.681
       ],
       "pair-hue-orange+50-hue-yellow-50": [
         0.369,
         1.209
       ],
       "pair-parametric-lights+50-vibrance+50": [
-        0.76,
-        2.582
+        0.551,
+        1.874
       ],
       "pair-saturation-red-50-luminance-red+50": [
         0.434,
         1.823
       ],
       "pair-shadows+60-blacks-50": [
-        4.308,
-        8.489
+        1.139,
+        2.415
       ],
       "pair-temperature-4000-saturation-blue+50": [
         0.853,
         2.282
       ],
       "pair-vibrance+50-saturation-50": [
-        1.272,
-        3.941
+        0.154,
+        0.446
       ],
       "pair-whites+50-blacks-50": [
         0.634,
@@ -1043,12 +1123,12 @@
         0.888
       ],
       "parametric-highlights+100": [
-        0.467,
-        1.836
+        0.443,
+        1.811
       ],
       "parametric-highlights+50": [
-        0.326,
-        1.216
+        0.304,
+        1.208
       ],
       "parametric-highlights-100": [
         0.367,
@@ -1063,8 +1143,8 @@
         0.886
       ],
       "parametric-lights+100": [
-        0.601,
-        2.262
+        0.582,
+        2.238
       ],
       "parametric-lights+50": [
         0.424,
@@ -1079,16 +1159,16 @@
         1.041
       ],
       "parametric-lights-50": [
-        0.236,
-        0.808
+        0.196,
+        0.625
       ],
       "parametric-s-curve": [
         0.592,
         1.993
       ],
       "parametric-shadows+100": [
-        0.38,
-        1.004
+        0.314,
+        0.915
       ],
       "parametric-shadows+50": [
         0.287,
@@ -1099,8 +1179,8 @@
         0.858
       ],
       "parametric-shadows-100": [
-        0.481,
-        1.483
+        0.293,
+        0.912
       ],
       "parametric-shadows-50": [
         0.294,
@@ -1251,8 +1331,8 @@
         0.876
       ],
       "rgb-table-contrast+50": [
-        0.442,
-        1.165
+        0.377,
+        1.121
       ],
       "rgb-table-exposure+1": [
         0.307,
@@ -1275,24 +1355,24 @@
         1.243
       ],
       "rgb-table-saturation+50": [
-        1.283,
-        4.538
+        0.408,
+        1.373
       ],
       "saturation+100": [
-        2.617,
-        7.564
+        0.543,
+        2.081
       ],
       "saturation+50": [
-        1.135,
-        4.245
+        0.399,
+        1.37
       ],
       "saturation-100": [
-        0.534,
-        2.086
+        0.054,
+        0.107
       ],
       "saturation-50": [
-        0.905,
-        3.368
+        0.109,
+        0.254
       ],
       "saturation-aqua+100": [
         0.294,
@@ -1423,20 +1503,20 @@
         1.411
       ],
       "shadows+100": [
-        6.641,
-        12.109
+        1.803,
+        3.896
       ],
       "shadows+60": [
-        4.106,
-        7.758
+        1.125,
+        2.337
       ],
       "shadows-100": [
-        6.157,
-        10.832
+        4.948,
+        8.863
       ],
       "shadows-60": [
-        3.659,
-        6.419
+        2.994,
+        6.059
       ],
       "sharpening-150-radius2": [
         0.274,
@@ -1519,20 +1599,20 @@
         2.005
       ],
       "vibrance+100": [
-        0.668,
-        2.17
+        0.468,
+        1.494
       ],
       "vibrance+50": [
-        0.678,
-        2.145
+        0.332,
+        1.022
       ],
       "vibrance-100": [
-        0.515,
-        1.777
+        0.165,
+        0.311
       ],
       "vibrance-50": [
-        1.136,
-        3.7
+        0.154,
+        0.376
       ],
       "vignette-color+100": [
         0.624,

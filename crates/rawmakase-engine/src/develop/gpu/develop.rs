@@ -2,14 +2,16 @@
 //! stage cache stay on the device while only the recipe changes; parameters and tables
 //! are uploaded per render. The result is read back for the CPU finishing steps.
 use super::Processor;
-use crate::develop::pipeline::{Samples, pixel_params::PixelParams};
+use crate::color::OutputSpace;
+use crate::develop::pipeline::{
+    Samples,
+    pixel_params::{PixelParams, slot},
+};
 use crate::rendered::Rendered;
 use anyhow::{Context, Result, ensure};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-    mpsc,
-};
+use rawmakase_cancel::Cancel;
+use std::ops::Range;
+use std::sync::{Arc, mpsc};
 use wgpu::util::DeviceExt;
 
 /// Invocations per workgroup, as declared in `develop.wgsl`.
@@ -26,13 +28,19 @@ const OUTSIDE: f32 = -3e38;
 pub(crate) struct Variant {
     /// Mask adjustments.
     pub(crate) masks: bool,
-    /// The colour mixer, Point Color, a look's RGB table, colour grading and the colour
+    /// The color mixer, Point Color, a look's RGB table, color grading and the color
     /// controls (`ADJUST`).
     pub(crate) color: bool,
     /// The Shadows/Highlights map.
     pub(crate) local: bool,
     /// Dehaze.
     pub(crate) dehaze: bool,
+    /// An HDR master: the scene tone stage's HDR Whites and Blacks, and the profile's
+    /// HDR finish, written unclipped as linear ProPhoto in place of display values
+    /// (`pixel_params_hdr`).
+    pub(crate) hdr: bool,
+    /// Target export color space; sRGB (0) compiles out the matrix and alternate transfer curves.
+    pub(crate) output_space: OutputSpace,
 }
 impl Variant {
     /// Everything.
@@ -42,29 +50,60 @@ impl Variant {
         color: true,
         local: true,
         dehaze: true,
+        hdr: false,
+        output_space: OutputSpace::Srgb,
     };
+    /// An HDR master's: what an HDR edit uses (`model::hdr::check_recipe`).
+    #[cfg(test)]
+    pub(crate) const HDR: Self = Self {
+        masks: false,
+        color: false,
+        local: false,
+        dehaze: false,
+        hdr: true,
+        output_space: OutputSpace::Srgb,
+    };
+    /// Numeric code for `OutputSpace` matching `develop.wgsl` and `export_finish.wgsl`.
+    pub(crate) const fn output_space_code(space: OutputSpace) -> u32 {
+        match space {
+            OutputSpace::Srgb => 0,
+            OutputSpace::AdobeRgb => 1,
+            OutputSpace::ProPhoto => 2,
+        }
+    }
     /// The WGSL constants `develop.wgsl` reads.
     pub(crate) fn constants(self) -> String {
         format!(
-            "const V_MASKS: bool = {};\nconst V_COLOR: bool = {};\nconst V_LOCAL: bool = {};\nconst V_DEHAZE: bool = {};\n",
-            self.masks, self.color, self.local, self.dehaze
+            "const V_MASKS: bool = {};\nconst V_COLOR: bool = {};\nconst V_LOCAL: bool = {};\nconst V_DEHAZE: bool = {};\nconst V_HDR: bool = {};\nconst V_OUTPUT_SPACE: u32 = {}u;\n",
+            self.masks,
+            self.color,
+            self.local,
+            self.dehaze,
+            self.hdr,
+            Self::output_space_code(self.output_space),
         )
     }
-    /// What a pass with `params` needs.
-    fn of(params: &PixelParams) -> Self {
-        let set = |name: &str| params.get(name)[0] != 0.;
-        let at = |name: &str| params.get(name)[0] >= 0.;
+    /// What a pass with `params` needs in sRGB.
+    pub(super) fn of(params: &PixelParams) -> Self {
+        Self::of_in(params, OutputSpace::Srgb)
+    }
+    /// What a pass with `params` needs in `output_space`.
+    pub(super) fn of_in(params: &PixelParams, output_space: OutputSpace) -> Self {
+        let set = |at: Range<usize>| params.get(at)[0] != 0.;
+        let at = |at: Range<usize>| params.get(at)[0] >= 0.;
         let masks = !params.weights.is_empty();
         Self {
             masks,
-            color: at("MIXER")
-                || at("POINT")
-                || (at("RGB") && params.get("RGB")[5] != 0.)
-                || at("GRADE")
-                || set("ADJUST"),
-            local: set("LOCAL"),
+            color: at(slot::MIXER)
+                || at(slot::POINT)
+                || (at(slot::RGB) && params.get(slot::RGB)[5] != 0.)
+                || at(slot::GRADE)
+                || set(slot::ADJUST),
+            local: set(slot::LOCAL),
             // A mask's Dehaze adds to the recipe's.
-            dehaze: set("DEHAZE") || masks,
+            dehaze: set(slot::DEHAZE) || masks,
+            hdr: at(slot::HDR),
+            output_space,
         }
     }
 }
@@ -83,7 +122,7 @@ pub(super) struct Developer {
     /// 100% does not upload again.
     samples: Vec<Uploaded>,
 }
-/// The camera colour (S1: white balance, the profile's matrix and HueSatMap, Camera
+/// The camera color (S1: white balance, the profile's matrix and HueSatMap, Camera
 /// Calibration) of one set of samples, for the recipe as it reads it
 /// (`PixelParams::color`): no Basic slider, nor Exposure, changes it, so the develop pass
 /// reads it instead of computing it again while they move.
@@ -100,15 +139,15 @@ pub(super) struct Kept {
     /// next pass clears it: a pass recorded earlier was never submitted.
     pending: bool,
 }
-/// What a develop pass does with the kept camera colour of its samples; the value is
+/// What a develop pass does with the kept camera color of its samples; the value is
 /// the shader's `size.z`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Keep {
-    /// Computes the colour.
+    /// Computes the color.
     Run = 0,
-    /// Reads the kept colour.
+    /// Reads the kept color.
     Read = 1,
-    /// Computes the colour and keeps it.
+    /// Computes the color and keeps it.
     Write = 2,
 }
 impl Keep {
@@ -124,7 +163,7 @@ impl Keep {
         }
     }
 }
-/// Sample sets whose camera colour is kept: the Fit and its draft, and a 100% region.
+/// Sample sets whose camera color is kept: the Fit and its draft, and a 100% region.
 const KEPT: usize = 3;
 impl Kept {
     /// Whether a submitted pass wrote it, so later renders read it.
@@ -133,7 +172,7 @@ impl Kept {
         self.written
     }
 }
-/// Marks the kept colour written once the pass that writes it is submitted: the last
+/// Marks the kept color written once the pass that writes it is submitted: the last
 /// recorded, as each develop pass is submitted before the next is recorded.
 pub(super) fn submitted(kept: &mut [Kept]) {
     for k in kept.iter_mut().filter(|k| k.pending) {
@@ -154,7 +193,9 @@ struct Uploaded {
     staging: wgpu::Buffer,
 }
 impl Developer {
-    pub(super) fn new(device: &wgpu::Device) -> Self {
+    pub(super) fn create_layouts(
+        device: &wgpu::Device,
+    ) -> (wgpu::BindGroupLayout, wgpu::PipelineLayout) {
         let entries: Vec<_> = (0..9)
             .map(|binding| wgpu::BindGroupLayoutEntry {
                 binding,
@@ -182,6 +223,31 @@ impl Developer {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        (layout, pipeline_layout)
+    }
+    pub(super) fn compile_pipeline(
+        device: &wgpu::Device,
+        pipeline_layout: &wgpu::PipelineLayout,
+        variant: Variant,
+    ) -> wgpu::ComputePipeline {
+        let source = crate::develop::pipeline::pixel_params::wgsl_prelude()
+            + &variant.constants()
+            + include_str!("develop.wgsl");
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("Develop"),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
+        });
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("Develop"),
+            layout: Some(pipeline_layout),
+            module: &shader,
+            entry_point: Some("develop"),
+            compilation_options: Default::default(),
+            cache: None,
+        })
+    }
+    pub(super) fn new(device: &wgpu::Device) -> Self {
+        let (layout, pipeline_layout) = Self::create_layouts(device);
         Self {
             layout,
             pipelines: Vec::new(),
@@ -191,7 +257,7 @@ impl Developer {
             samples: Vec::new(),
         }
     }
-    /// Input `slot` (parameters, tables, weights, an empty grid or kept colour), at
+    /// Input `slot` (parameters, tables, weights, an empty grid or kept color), at
     /// least 16 bytes.
     fn input_buffer(&mut self, device: &wgpu::Device, slot: usize) -> wgpu::Buffer {
         self.sized(device, slot, 16)
@@ -207,7 +273,7 @@ impl Developer {
                         "Develop tables",
                         "Mask weights",
                         "No map",
-                        "No kept colour",
+                        "No kept color",
                     ][slot],
                 ),
                 size: size.next_power_of_two(),
@@ -261,21 +327,7 @@ impl Developer {
         if let Some((_, p)) = self.pipelines.iter().find(|(v, _)| *v == variant) {
             return p.clone();
         }
-        let source = crate::develop::pipeline::pixel_params::wgsl_prelude()
-            + &variant.constants()
-            + include_str!("develop.wgsl");
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("Develop"),
-            source: wgpu::ShaderSource::Wgsl(source.into()),
-        });
-        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Develop"),
-            layout: Some(&self.pipeline_layout),
-            module: &shader,
-            entry_point: Some("develop"),
-            compilation_options: Default::default(),
-            cache: None,
-        });
+        let pipeline = Self::compile_pipeline(device, &self.pipeline_layout, variant);
         self.pipelines.push((variant, pipeline.clone()));
         pipeline
     }
@@ -384,7 +436,7 @@ impl Processor {
         for k in &mut self.kept {
             k.pending = false;
         }
-        // 1 reads the kept camera colour, 2 computes and keeps it, 0 computes it.
+        // 1 reads the kept camera color, 2 computes and keeps it, 0 computes it.
         let (mode, color) = match &params.color {
             Some(recipe) if params.weights.is_empty() => {
                 let bytes = n * 12;
@@ -399,7 +451,7 @@ impl Processor {
                 let color = match entry {
                     Some(k) => k.color,
                     None => device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("Kept camera colour"),
+                        label: Some("Kept camera color"),
                         size: bytes,
                         usage: wgpu::BufferUsages::STORAGE,
                         mapped_at_creation: false,
@@ -475,7 +527,7 @@ impl Processor {
         &mut self,
         samples: &Arc<Samples>,
         params: &PixelParams,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Rendered> {
         self.check_develop(Input::Cpu(samples), params, cancel)?;
         self.scoped(|gpu| gpu.develop_inner(samples, params, cancel))
@@ -485,9 +537,9 @@ impl Processor {
         &self,
         input: Input,
         params: &PixelParams,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<()> {
-        ensure!(!cancel.load(Ordering::Relaxed), "Render superseded");
+        cancel.check("Render superseded")?;
         let (w, h) = input.size();
         ensure!(w as u64 * h as u64 > 0, "Empty develop region");
         ensure!(
@@ -518,24 +570,98 @@ impl Processor {
         let internal_error = pollster::block_on(internal.pop());
         let validation_error = pollster::block_on(validation.pop());
         if let Some(error) = memory_error.or(internal_error).or(validation_error) {
-            if let Some(d) = &mut self.developer {
-                d.samples.clear();
-            }
-            self.kept.clear();
-            self.release_resident();
+            self.clear_device_caches();
             anyhow::bail!("{error}");
         }
         result
+    }
+    /// As [`Self::scoped`], wrapping `OutOfMemory` in [`super::PyramidOutOfMemory`] so
+    /// pyramid callers can treat VRAM exhaustion as a per-photo fallback while still
+    /// releasing cached device buffers.
+    pub(crate) fn scoped_pyramid<T>(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        let validation = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let internal = self.device.push_error_scope(wgpu::ErrorFilter::Internal);
+        let allocation = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let result = work(self);
+        let memory_error = pollster::block_on(allocation.pop());
+        let internal_error = pollster::block_on(internal.pop());
+        let validation_error = pollster::block_on(validation.pop());
+        if let Some(error) = memory_error {
+            self.clear_device_caches();
+            return Err(anyhow::Error::new(super::PyramidOutOfMemory(
+                error.to_string(),
+            )));
+        }
+        if let Some(error) = internal_error.or(validation_error) {
+            self.clear_device_caches();
+            anyhow::bail!("{error}");
+        }
+        result
+    }
+    /// Drops uploaded CPU sample sets that nothing outside the GPU holds any longer
+    /// and any kept camera-color buffers whose samples are no longer cached on the
+    /// device. Returns whether anything was released.
+    pub(super) fn forget_gone_develop(&mut self) -> bool {
+        let mut released = false;
+        if let Some(d) = &mut self.developer {
+            let before = d.samples.len();
+            d.samples.retain(|u| Arc::strong_count(&u.source) > 1);
+            if d.samples.len() < before {
+                released = true;
+            }
+        }
+        let resident = self.resident.as_ref();
+        let developer = self.developer.as_ref();
+        let before = self.kept.len();
+        self.kept.retain(|k| {
+            let in_resident =
+                resident.is_some_and(|r| r.has_sample_buffers(&k.pixels, &k.positions));
+            let in_developer = developer.is_some_and(|d| {
+                d.samples
+                    .iter()
+                    .any(|u| u.pixels == k.pixels && u.positions == k.positions)
+            });
+            in_resident || in_developer
+        });
+        if self.kept.len() < before {
+            released = true;
+        }
+        released
+    }
+    pub(super) fn clear_device_caches(&mut self) {
+        let mut released = false;
+        if self.denoised.take().is_some() {
+            released = true;
+        }
+        if let Some(d) = &mut self.developer
+            && !d.samples.is_empty()
+        {
+            d.samples.clear();
+            released = true;
+        }
+        if !self.kept.is_empty() {
+            self.kept.clear();
+            released = true;
+        }
+        if self.release_resident() {
+            released = true;
+        }
+        if released {
+            self.poll_release();
+        }
     }
     fn develop_inner(
         &mut self,
         samples: &Arc<Samples>,
         params: &PixelParams,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Rendered> {
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.record_develop(Input::Cpu(samples), params, &mut encoder);
-        ensure!(!cancel.load(Ordering::Relaxed), "Render superseded");
+        cancel.check("Render superseded")?;
         let device = &self.device;
         let n = samples.pixels.len() as u64;
         let uploaded = &self.developer.as_ref().unwrap().samples[0];
@@ -556,9 +682,9 @@ impl Processor {
         }
         rx.recv_timeout(std::time::Duration::from_secs(1))
             .context("GPU readback timed out")??;
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             uploaded.staging.unmap();
-            anyhow::bail!("Render superseded");
+            return Err(rawmakase_cancel::Cancelled::new("Render superseded").into());
         }
         let mapped = uploaded.staging.slice(..).get_mapped_range()?;
         let pixels = bytemuck::cast_slice::<u8, [f32; 3]>(&mapped).to_vec();
@@ -575,9 +701,10 @@ impl Processor {
 #[cfg(test)]
 mod tests {
     use super::{Keep, Variant};
-    use crate::develop::pipeline::pixel_params::PixelParams;
+    use crate::develop::pipeline::pixel_params::{PixelParams, slot};
+    use std::ops::Range;
 
-    /// A render reads the kept camera colour only after a submitted pass wrote it for
+    /// A render reads the kept camera color only after a submitted pass wrote it for
     /// the same recipe; a pass recorded but never submitted (a cancelled render) leaves
     /// it to be written again.
     #[test]
@@ -590,18 +717,18 @@ mod tests {
         assert_eq!(Keep::step(Some((true, true))), Keep::Read);
     }
 
-    /// Each colour stage on its own compiles the colour code into the pass, a pass
+    /// Each color stage on its own compiles the color code into the pass, a pass
     /// without any leaves it out, and masks bring Dehaze with them.
     #[test]
     fn each_stage_selects_its_variant() {
         let off = [
-            ("MIXER", &[-1.][..]),
-            ("POINT", &[-1., 0.]),
-            ("RGB", &[-1., 0., 0., 0., 0., 1.]),
-            ("GRADE", &[-1., 0.]),
-            ("ADJUST", &[0.]),
+            (slot::MIXER, &[-1.][..]),
+            (slot::POINT, &[-1., 0.]),
+            (slot::RGB, &[-1., 0., 0., 0., 0., 1.]),
+            (slot::GRADE, &[-1., 0.]),
+            (slot::ADJUST, &[0.]),
         ];
-        let variant = |on: &[(&str, &[f32])], masks: bool| {
+        let variant = |on: &[(Range<usize>, &[f32])], masks: bool| {
             let mut values = off.to_vec();
             values.extend_from_slice(on);
             let mut p = PixelParams::with(&values);
@@ -613,18 +740,22 @@ mod tests {
         let none = variant(&[], false);
         assert!(!none.color && !none.local && !none.dehaze && !none.masks);
         // A look's RGB table at zero amount changes nothing.
-        assert!(!variant(&[("RGB", &[0., 0., 0., 0., 0., 0.])], false).color);
+        assert!(!variant(&[(slot::RGB, &[0., 0., 0., 0., 0., 0.])], false).color);
         for on in [
-            ("MIXER", &[0.][..]),
-            ("POINT", &[0., 0.]),
-            ("RGB", &[0., 0., 0., 0., 0., 1.]),
-            ("GRADE", &[0., 0.]),
-            ("ADJUST", &[1.]),
+            (slot::MIXER, &[0.][..]),
+            (slot::POINT, &[0., 0.]),
+            (slot::RGB, &[0., 0., 0., 0., 0., 1.]),
+            (slot::GRADE, &[0., 0.]),
+            (slot::ADJUST, &[1.]),
         ] {
-            assert!(variant(&[on], false).color, "{}", on.0);
+            assert!(
+                variant(std::slice::from_ref(&on), false).color,
+                "{:?}",
+                on.0
+            );
         }
-        assert!(variant(&[("LOCAL", &[1.])], false).local);
-        assert!(variant(&[("DEHAZE", &[0.3, 0.])], false).dehaze);
+        assert!(variant(&[(slot::LOCAL, &[1.])], false).local);
+        assert!(variant(&[(slot::DEHAZE, &[0.3])], false).dehaze);
         let masked = variant(&[], true);
         assert!(masked.masks && masked.dehaze);
     }

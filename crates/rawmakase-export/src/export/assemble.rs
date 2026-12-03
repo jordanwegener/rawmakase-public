@@ -192,6 +192,12 @@ pub fn assemble(
     }
     if policy.location {
         exif.gps = match &d.location {
+            // The location the catalog read from this very GPS directory
+            // (Add Folder, Read Metadata from Files): the directory whole, so
+            // its time, direction and other tags go with it.
+            Some(location) if file.is_some_and(|f| f.location().as_ref() == Some(location)) => {
+                file.map(|f| f.gps.clone()).unwrap_or_default()
+            }
             Some(Location::At { lat, lon, alt }) => gps(*lat, *lon, *alt),
             Some(Location::Cleared) => Vec::new(),
             None => file.map(|f| f.gps.clone()).unwrap_or_default(),
@@ -314,10 +320,31 @@ fn main_tag(
     }
 }
 
-/// DateTimeOriginal, SubSecTimeOriginal and OffsetTimeOriginal from a
-/// capture time kept in the catalog; the camera's are replaced, its offset
-/// dropped when the catalog has none.
+/// DateTimeOriginal, SubSecTimeOriginal and OffsetTimeOriginal from a capture
+/// time kept in the catalog, offset dropped when the catalog has none. The
+/// digitized date (exiftool's CreateDate) and its subseconds and offset go
+/// with it when the file's said the same moment (date, subseconds and offset
+/// alike), as a camera's does, so a
+/// corrected time leaves no date beside it that says otherwise; a scan's,
+/// made later than the moment it shows, stays. OffsetTime stays with
+/// DateTime, the file's own.
 fn capture_tags(exif: &mut Vec<Field>, c: &Capture) {
+    let text = |tag| exif.iter().find(|f| f.tag == tag).and_then(Field::text);
+    // The same moment: date, subseconds and offset alike. A file without a
+    // digitized date gets none.
+    let moment = |date, subsec, offset| (text(date), text(subsec), text(offset));
+    let digitized = moment(
+        DATE_TIME_DIGITIZED,
+        SUBSEC_TIME_DIGITIZED,
+        OFFSET_TIME_DIGITIZED,
+    );
+    let with_it = digitized.0.is_some()
+        && digitized
+            == moment(
+                DATE_TIME_ORIGINAL,
+                SUBSEC_TIME_ORIGINAL,
+                OFFSET_TIME_ORIGINAL,
+            );
     exif.retain(|f| {
         ![
             DATE_TIME_ORIGINAL,
@@ -325,17 +352,38 @@ fn capture_tags(exif: &mut Vec<Field>, c: &Capture) {
             OFFSET_TIME_ORIGINAL,
         ]
         .contains(&f.tag)
+            && !(with_it
+                && [
+                    DATE_TIME_DIGITIZED,
+                    SUBSEC_TIME_DIGITIZED,
+                    OFFSET_TIME_DIGITIZED,
+                ]
+                .contains(&f.tag))
     });
     let (date, time) = c.captured.split_once('T').unwrap_or((&c.captured, ""));
-    exif.push(Field::ascii(
+    let at = format!("{} {time}", date.replace('-', ":"));
+    let subsec = c.subsec.as_deref().filter(|s| !s.is_empty());
+    let offset = c.offset.as_deref().filter(|s| !s.is_empty());
+    let original = (
         DATE_TIME_ORIGINAL,
-        &format!("{} {time}", date.replace('-', ":")),
-    ));
-    if let Some(subsec) = c.subsec.as_deref().filter(|s| !s.is_empty()) {
-        exif.push(Field::ascii(SUBSEC_TIME_ORIGINAL, subsec));
-    }
-    if let Some(offset) = c.offset.as_deref().filter(|s| !s.is_empty()) {
-        exif.push(Field::ascii(OFFSET_TIME_ORIGINAL, offset));
+        SUBSEC_TIME_ORIGINAL,
+        OFFSET_TIME_ORIGINAL,
+    );
+    let digitized = (
+        DATE_TIME_DIGITIZED,
+        SUBSEC_TIME_DIGITIZED,
+        OFFSET_TIME_DIGITIZED,
+    );
+    for (date_tag, subsec_tag, offset_tag) in
+        std::iter::once(original).chain(with_it.then_some(digitized))
+    {
+        exif.push(Field::ascii(date_tag, &at));
+        if let Some(subsec) = subsec {
+            exif.push(Field::ascii(subsec_tag, subsec));
+        }
+        if let Some(offset) = offset {
+            exif.push(Field::ascii(offset_tag, offset));
+        }
     }
 }
 

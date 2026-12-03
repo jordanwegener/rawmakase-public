@@ -21,14 +21,21 @@ use crate::io::{Bytes, Pieces};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::canon_cr3 as notes;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// Canon's metadata box in `moov`.
 const CANON_UUID: [u8; 16] = [
     0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48,
 ];
-/// The most boxes read and the deepest nesting followed.
+/// The most boxes read.
 const MAX_BOXES: usize = 4096;
+/// The top-level `uuid` box Canon keeps the mid-sized preview in, after `moov`:
+/// 8 bytes, then a `PRVW` box of 4 bytes, a 1, the JPEG's width and height, a 1,
+/// its length and the JPEG (Laurent Clévy's description; 1620 × 1080 in the files
+/// measured).
+const PREVIEW_UUID: [u8; 16] = [
+    0xea, 0xf4, 0x2b, 0x5e, 0x1c, 0x98, 0x4b, 0x88, 0xb9, 0xfb, 0xb7, 0xdc, 0x40, 0x6e, 0x4d, 0x16,
+];
 /// The children of a `CRAW` sample entry start after its visual sample entry
 /// fields (ISO/IEC 14496-12's 78 bytes) and 4 more bytes.
 const CRAW_CHILDREN: usize = 82;
@@ -382,6 +389,24 @@ fn first_timed_note<T>(
     None
 }
 
+/// Where a CR3 keeps what [`open`] reads beyond its `moov` box, as offset and
+/// length in the file, for a file read in pieces (`partial`): the `moov` box
+/// itself when it extends past `HEAD` (holding `CMT3` and the Picture Style),
+/// and the first sample of each timed metadata track, megabytes in, whose
+/// maker notes hold the white balance and the levels ([`first_timed_note`]).
+pub(crate) fn header_parts(bytes: &[u8]) -> Vec<(u64, u64)> {
+    let mut parts = Vec::new();
+    let mut budget = MAX_BOXES;
+    for b in boxes(bytes, 0, bytes.len(), &mut budget) {
+        if &b.kind == b"moov" {
+            parts.push((b.body as u64, (b.end - b.body) as u64));
+        }
+    }
+    let timed = |t: &Track| (&t.entry == b"CTMD").then_some(t.sample).flatten();
+    parts.extend(parse(bytes).tracks.iter().filter_map(timed));
+    parts
+}
+
 /// Reads a CR3's header facts.
 pub(crate) fn open(bytes: &[u8]) -> Result<RawInfo> {
     let c = parse(bytes);
@@ -536,6 +561,13 @@ pub(crate) fn open(bytes: &[u8]) -> Result<RawInfo> {
         // HDR shots' previews are HEVC, not JPEG.
         info.uncompressed_preview |= t.hevc;
     }
+    // Beside the full-size JPEG only: alone, it would be taken for the photo's
+    // largest preview.
+    if !info.previews.is_empty()
+        && let Some(prvw) = mid_sized_preview(bytes)
+    {
+        info.previews.push(prvw);
+    }
     info.plan = Plan::Cr3(Cr3Plan {
         offset,
         len,
@@ -546,12 +578,36 @@ pub(crate) fn open(bytes: &[u8]) -> Result<RawInfo> {
     Ok(info)
 }
 
+/// The mid-sized preview's JPEG in the top-level `uuid` box [`PREVIEW_UUID`], as a
+/// candidate; none when the file has none or it isn't what it says.
+fn mid_sized_preview(bytes: &[u8]) -> Option<crate::preview::Candidate> {
+    let mut budget = MAX_BOXES;
+    let uuid = boxes(bytes, 0, bytes.len(), &mut budget)
+        .into_iter()
+        .find(|b| &b.kind == b"uuid" && b.uuid == Some(PREVIEW_UUID))?;
+    let prvw = boxes(bytes, uuid.body.checked_add(8)?, uuid.end, &mut budget)
+        .into_iter()
+        .find(|b| &b.kind == b"PRVW")?;
+    let at = prvw.body;
+    let width = u16::from_be_bytes(bytes.get(at + 6..at + 8)?.try_into().ok()?);
+    let height = u16::from_be_bytes(bytes.get(at + 8..at + 10)?.try_into().ok()?);
+    let len = be32(bytes, at + 12)?;
+    let offset = at + 16;
+    let end = offset.checked_add(len as usize)?;
+    (width > 0 && height > 0 && end <= prvw.end && crate::preview::is_jpeg(bytes, offset as u64))
+        .then(|| crate::preview::Candidate {
+            offset: offset as u64,
+            len: u64::from(len),
+            pixels: u64::from(width) * u64::from(height),
+        })
+}
+
 /// Decodes the raw image.
 pub(crate) fn decode(
     info: &RawInfo,
     plan: &Cr3Plan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let file = Bytes::new(bytes, crate::io::Order::Big);
     let sample = file.slice(plan.offset, plan.len)?;
@@ -565,7 +621,7 @@ pub(crate) fn decode(
         width: plan.header.width,
         height: plan.header.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black,
         black_pattern: (0, 0, Vec::new()),
@@ -603,9 +659,10 @@ fn mean(data: &[u16], width: u32, info: &RawInfo, area: [u32; 4]) -> Result<[u32
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{CANON_UUID, XMP_UUID};
     use crate::info::UNSET;
+    use rawmakase_cancel::Cancel;
     use std::sync::atomic::AtomicBool;
 
     fn bx(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -699,7 +756,12 @@ mod tests {
 
     /// As `cr3_of`, the timed metadata's sample `timed` when given, named by
     /// `tracks` tracks.
-    fn cr3_built(jpeg: bool, craw_image: bool, timed: Option<Vec<u8>>, tracks: usize) -> Vec<u8> {
+    pub(crate) fn cr3_built(
+        jpeg: bool,
+        craw_image: bool,
+        timed: Option<Vec<u8>>,
+        tracks: usize,
+    ) -> Vec<u8> {
         let n: u16 = if craw_image { 16 } else { 4 };
         let cmt1 = tiff(&[
             text(271, "Canon"),
@@ -938,8 +1000,8 @@ mod tests {
             crate::preview(&info, &file).unwrap()[..],
             [0xff, 0xd8, 0xff, 0xd9]
         );
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.data, vec![8193; 16]);
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
+        assert_eq!(s.data.u16s(), vec![8193; 16]);
         assert_eq!(s.area, [0, 0, 4, 4]);
         // The notes' levels red, green, green, blue as red, green, blue,
         // second green.
@@ -950,9 +1012,64 @@ mod tests {
         // 14-bit samples' maximum.
         assert_eq!(info.levels, Some([101, 14008, 16383]));
         assert_eq!(
-            crate::decode(&info, &file, &AtomicBool::new(true)).unwrap_err(),
+            crate::decode(&info, &file, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
             crate::Error::Cancelled
         );
+    }
+
+    /// The mid-sized preview Canon keeps in a top-level `uuid` box after `moov`
+    /// (`PRVW`, 1620 × 1080 in the cameras' files) is a candidate besides the
+    /// full-size JPEG, so a thumbnail needn't decode the full size.
+    #[test]
+    fn the_mid_sized_preview_is_a_candidate() {
+        let (mut file, at, jpeg) = with_mid_sized_preview(cr3(true));
+        let info = crate::open(&file).unwrap();
+        assert!(
+            info.previews
+                .iter()
+                .any(|c| (c.offset, c.len, c.pixels) == (at, jpeg.len() as u64, 32 * 24)),
+            "{:?}",
+            info.previews
+        );
+        assert_eq!(
+            crate::embedded(&file, (at, jpeg.len() as u64)).unwrap()[..],
+            jpeg[..]
+        );
+        // A box that isn't what it says adds nothing.
+        file[at as usize + 1] = 0;
+        assert_eq!(crate::open(&file).unwrap().previews.len(), 1);
+    }
+
+    /// A file without the full-size JPEG (an HDR shot's is HEVC) keeps no JPEG
+    /// preview: the mid-sized one would then be its largest, and thumbnails,
+    /// camera-look fits and decode fingerprints would take it for the photo's.
+    #[test]
+    fn the_mid_sized_preview_needs_the_full_size_jpeg() {
+        let (file, _, _) = with_mid_sized_preview(cr3(false));
+        assert_eq!(crate::open(&file).unwrap().previews, []);
+    }
+
+    /// `file` with a mid-sized preview box after `moov`, its JPEG's offset and
+    /// the JPEG, of 32 × 24 pixels as far as its frame header goes.
+    fn with_mid_sized_preview(mut file: Vec<u8>) -> (Vec<u8>, u64, Vec<u8>) {
+        let ftyp = super::be32(&file, 0).unwrap() as usize;
+        let after = ftyp + super::be32(&file, ftyp).unwrap() as usize;
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0, 24, 0, 32];
+        jpeg.extend([0; 12]);
+        jpeg.extend([0xff, 0xd9]);
+        let mut prvw = vec![0, 0, 0, 0, 0, 1, 0, 32, 0, 24, 0, 1];
+        prvw.extend((jpeg.len() as u32).to_be_bytes());
+        prvw.extend(&jpeg);
+        let body = [
+            super::PREVIEW_UUID.to_vec(),
+            vec![0, 0, 0, 0, 0, 0, 0, 1],
+            bx(b"PRVW", &prvw),
+        ]
+        .concat();
+        let uuid = bx(b"uuid", &body);
+        file[after..after + uuid.len()].copy_from_slice(&uuid);
+        let at = (after + 8 + 16 + 8 + 8 + 16) as u64;
+        (file, at, jpeg)
     }
 
     #[test]
@@ -961,11 +1078,11 @@ mod tests {
         let info = crate::open(&file).unwrap();
         assert_eq!(info.variant, crate::Variant::Cr3Craw);
         assert_eq!([info.width, info.height], [16, 16]);
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.data, vec![8198; 256]);
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
+        assert_eq!(s.data.u16s(), vec![8198; 256]);
         for n in (4096..file.len()).step_by(5) {
             if let Ok(info) = crate::open(&file[..n]) {
-                let _ = crate::decode(&info, &file[..n], &AtomicBool::new(false));
+                let _ = crate::decode(&info, &file[..n], Cancel::NEVER);
             }
         }
     }
@@ -1012,7 +1129,7 @@ mod tests {
             let _ = crate::embedded_xmp(&mut std::io::Cursor::new(&file[..n]));
             if let Ok(info) = crate::open(&file[..n]) {
                 let _ = crate::preview(&info, &file[..n]);
-                let decoded = crate::decode(&info, &file[..n], &cancel);
+                let decoded = crate::decode(&info, &file[..n], Cancel::new(&cancel));
                 assert!(n >= 4096 + 4 + 112 || decoded.is_err(), "{n}");
             }
         }
@@ -1025,7 +1142,7 @@ mod tests {
                 let _ = crate::embedded_xmp(&mut std::io::Cursor::new(&d));
                 if let Ok(info) = crate::open(&d) {
                     let _ = crate::preview(&info, &d);
-                    let _ = crate::decode(&info, &d, &cancel);
+                    let _ = crate::decode(&info, &d, Cancel::new(&cancel));
                 }
             }
         }

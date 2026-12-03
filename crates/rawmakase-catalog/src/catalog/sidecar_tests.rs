@@ -187,11 +187,36 @@ fn a_photo_whose_values_cant_be_written_is_reported_and_the_rest_imported() -> R
             (a, folder.join("A.NEF.xmp"), bad),
             (b, folder.join("B.NEF.xmp"), good),
         ],
+        &[],
         crate::catalog::Merge::FillEmpty,
     )?;
     assert_eq!(report.unreadable.len(), 1);
     assert_eq!(title(&cat, a)?, None);
     assert_eq!(title(&cat, b)?, set("Good"));
+    Ok(())
+}
+
+#[test]
+fn read_metadata_from_files_keeps_the_note() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let mut cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
+    let folder = dir.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("A.NEF"), b"synthetic raw a")?;
+    cat.add_folder(&folder)?;
+    let a = id_of(&cat, "A.NEF")?;
+    cat.set_note(&[a], "Client asked for a warmer version")?;
+    let read = crate::xmp::descriptive::Read {
+        title: set("From the file"),
+        ..Default::default()
+    };
+    cat.apply_file_metadata(
+        &[(a, folder.join("A.NEF.xmp"), read)],
+        &[],
+        crate::catalog::Merge::Overwrite,
+    )?;
+    assert_eq!(title(&cat, a)?, set("From the file"));
+    assert_eq!(cat.note(a)?, "Client asked for a warmer version");
     Ok(())
 }
 
@@ -222,15 +247,17 @@ fn defaults_fill_only_what_neither_file_nor_sidecar_has() -> Result<()> {
             "<dc:creator><rdf:Seq><rdf:li>From sidecar</rdf:li></rdf:Seq></dc:creator>",
         ),
     )?;
-    let mut cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
-    let defaults = crate::catalog::NewPhotoDefaults::new(
-        crate::catalog::MetadataDefaults {
-            creator: "Default Creator".into(),
-            copyright: "© Default".into(),
+    let mut cat = Catalog::create_reading(
+        &dir.path().join("Photos.rawmakase"),
+        crate::catalog::FileReaders {
+            camera_exif: crate::exif::read,
+            raw_xmp: |_| None,
         },
-        crate::exif::read,
-        |_| None,
-    );
+    )?;
+    let defaults = crate::catalog::NewPhotoDefaults::new(crate::catalog::MetadataDefaults {
+        creator: "Default Creator".into(),
+        copyright: "© Default".into(),
+    });
     cat.add_folder_with(&folder, &defaults)?;
     let (a, b) = (id_of(&cat, "A.NEF")?, id_of(&cat, "B.NEF")?);
     assert_eq!(
@@ -315,7 +342,7 @@ fn a_files_own_xmp_is_read_by_its_extension() -> Result<()> {
         assert_eq!(title_of(name, &png)?, set("Inside"), "{name}");
     }
     // A compressed one, which the XMP standard does not allow, is passed over.
-    let mut compressed = png.clone();
+    let mut compressed = png;
     let flag = compressed
         .windows(18)
         .position(|w| w == b"XML:com.adobe.xmp\0")
@@ -339,13 +366,14 @@ fn formats_fixture(name: &str, dir: &Path) -> Result<PathBuf> {
 }
 
 #[test]
-fn webp_avif_and_jxl_files_own_xmp_is_read() -> Result<()> {
+fn webp_avif_heif_and_jxl_files_own_xmp_is_read() -> Result<()> {
     let dir = tempfile::tempdir()?;
     // metadata-brob.jxl has its "xml " box brotli-compressed, as cjxl writes
     // by default.
     for name in [
         "metadata.webp",
         "metadata.avif",
+        "metadata.heic",
         "metadata.jxl",
         "metadata-brob.jxl",
     ] {
@@ -394,9 +422,14 @@ fn an_avifs_xmp_item_over_16_mib_is_not_read() -> Result<()> {
 }
 
 #[test]
-fn webp_avif_and_jxl_files_without_xmp_read_nothing_and_are_not_unreadable() -> Result<()> {
+fn webp_avif_heif_and_jxl_files_without_xmp_read_nothing_and_are_not_unreadable() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    for name in ["animated.webp", "ten-bit.avif", "sixteen-bit.jxl"] {
+    for name in [
+        "animated.webp",
+        "ten-bit.avif",
+        "grid.heic",
+        "sixteen-bit.jxl",
+    ] {
         let file = formats_fixture(name, dir.path())?;
         let (read, report) = read_file(&file, |_| None);
         assert!(report.unreadable.is_empty(), "{name}: {report:?}");
@@ -435,15 +468,17 @@ fn defaults_give_way_to_the_camera_exif_the_apps_reader_finds() -> Result<()> {
             ..Default::default()
         })
     }
-    let mut cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
-    let defaults = crate::catalog::NewPhotoDefaults::new(
-        crate::catalog::MetadataDefaults {
-            creator: "Default Creator".into(),
-            copyright: "© Default".into(),
+    let mut cat = Catalog::create_reading(
+        &dir.path().join("Photos.rawmakase"),
+        crate::catalog::FileReaders {
+            camera_exif: reader,
+            raw_xmp: |_| None,
         },
-        reader,
-        |_| None,
-    );
+    )?;
+    let defaults = crate::catalog::NewPhotoDefaults::new(crate::catalog::MetadataDefaults {
+        creator: "Default Creator".into(),
+        copyright: "© Default".into(),
+    });
     cat.add_folder_with(&folder, &defaults)?;
     let a = cat.descriptive(id_of(&cat, "A.CR3")?)?;
     assert_eq!((a.creator, a.copyright), (None, None));
@@ -485,15 +520,17 @@ fn a_cr3s_own_xmp_the_apps_reader_finds_is_read_below_its_sidecar() -> Result<()
             _ => None,
         }
     }
-    let mut cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
-    let defaults = crate::catalog::NewPhotoDefaults::new(
-        crate::catalog::MetadataDefaults {
-            creator: "Default Creator".into(),
-            copyright: String::new(),
+    let mut cat = Catalog::create_reading(
+        &dir.path().join("Photos.rawmakase"),
+        crate::catalog::FileReaders {
+            camera_exif: |_| None,
+            raw_xmp: reader,
         },
-        |_| None,
-        reader,
-    );
+    )?;
+    let defaults = crate::catalog::NewPhotoDefaults::new(crate::catalog::MetadataDefaults {
+        creator: "Default Creator".into(),
+        copyright: String::new(),
+    });
     let (_, report) = cat.add_folder_with(&folder, &defaults)?;
     assert_eq!(
         report.unreadable.iter().map(|(p, _)| p).collect::<Vec<_>>(),
@@ -524,4 +561,51 @@ fn a_cr3s_own_xmp_the_apps_reader_finds_is_read_below_its_sidecar() -> Result<()
     // Without the app's reader, the catalog finds no XMP in a CR3.
     assert_eq!(read_file(&folder.join("A.CR3"), |_| None).0, None);
     Ok(())
+}
+
+/// A folder's listing finds the sidecars asking the file system name by name
+/// finds: exact names from the listing, another case, a folder or a link
+/// from the file system, and nothing where no name matches.
+#[test]
+fn a_listing_finds_the_sidecars_the_file_system_finds() {
+    use super::{Listing, sidecars, sidecars_listed};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for name in [
+        "a.NEF",
+        "a.NEF.xmp",
+        "b.NEF",
+        "b.XMP",
+        "c.jpg",
+        "c.jpg.Xmp",
+        "d.NEF",
+        "e.jpg",
+        "f.NEF",
+    ] {
+        std::fs::write(d.join(name), b"x").unwrap();
+    }
+    // A folder where a sidecar would be: not a sidecar.
+    std::fs::create_dir(d.join("e.jpg.xmp")).unwrap();
+    // A link to a sidecar: one, as `is_file` follows it.
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(d.join("a.NEF.xmp"), d.join("f.NEF.xmp")).unwrap();
+    let listing = Listing::read(d).unwrap();
+    for photo in ["a.NEF", "b.NEF", "c.jpg", "d.NEF", "e.jpg", "f.NEF"] {
+        let file = d.join(photo);
+        assert_eq!(
+            sidecars_listed(&file, Some(&listing)),
+            sidecars(&file),
+            "{photo}"
+        );
+    }
+    // Exact names settle; another case, a folder and a link leave it to the
+    // file system; no match at all is no file.
+    let settles = |name: &str| listing.settles(std::ffi::OsStr::new(name));
+    assert_eq!(settles("a.NEF.xmp"), Some(true));
+    assert_eq!(settles("A.nef.XMP"), None);
+    assert_eq!(settles("e.jpg.xmp"), None);
+    assert_eq!(settles("d.NEF.xmp"), Some(false));
+    #[cfg(unix)]
+    assert_eq!(settles("f.NEF.xmp"), None);
+    assert!(Listing::read(&d.join("missing")).is_none());
 }

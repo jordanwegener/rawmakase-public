@@ -6,16 +6,13 @@ use crate::{
     decode_cache::DecodeCache,
     export_settings::ExportOptions,
     photo::Opened,
-    raw::thumbnail,
+    raw::{smaller_thumbnail_within, thumbnail_within},
 };
 use eframe::egui;
+use rawmakase_cancel::Cancel;
 use std::{
     path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc::Sender,
-    },
+    sync::{Arc, Mutex, atomic::Ordering, mpsc::Sender},
     time::Instant,
 };
 /// The slow second stage of opening a photo, run on its own worker so the
@@ -23,14 +20,27 @@ use std::{
 struct FullJob {
     id: u64,
     path: std::path::PathBuf,
+    /// The file as read before its first decode, carried with every image of it.
+    file: Option<crate::storage::Identity>,
     cancel: Arc<std::sync::atomic::AtomicBool>,
     started: Instant,
     full: FullSize,
-    prefetch: Option<Prefetch>,
 }
 /// What a failed load says: why Develop refuses the file, or the error.
 fn load_error(path: &std::path::Path, e: &anyhow::Error) -> String {
     crate::app::library::Refusal::opening(path, e).map_or_else(|| format!("{e:#}"), |r| r.detail())
+}
+/// Errs when the file at `path` is no longer `file`, the version read before it
+/// was opened: what was read or decoded since may be of another file. Without
+/// one there is nothing to check (and nothing is decode-cached).
+fn unchanged(path: &Path, file: Option<&crate::storage::Identity>) -> anyhow::Result<()> {
+    if let Some(file) = file {
+        anyhow::ensure!(
+            crate::storage::Identity::read(path).ok().as_ref() == Some(file),
+            "The file changed while it was opening; open it again"
+        );
+    }
+    Ok(())
 }
 /// Runs `load`, turning a panic into an error, so the photo does not stay loading.
 fn caught(load: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
@@ -59,15 +69,15 @@ impl Ahead {
     }
     /// Opens `path` and holds it, dropping what was held first. A cancelled
     /// prefetch keeps nothing: the photo it was for has been moved past or opened.
-    fn prefetch(&self, path: &Path, cancel: &AtomicBool) {
+    fn prefetch(&self, path: &Path, lenses: &crate::photo::LensProfiles, cancel: Cancel<'_>) {
         *self.held() = None;
         let Ok(identity) = crate::storage::Identity::read(path) else {
             return;
         };
-        let Ok(Opened::Rendered(image)) = crate::photo::open_source(path, cancel) else {
+        let Ok(Opened::Rendered(image)) = crate::photo::open_source(path, lenses, cancel) else {
             return;
         };
-        if !cancel.load(Ordering::Relaxed) {
+        if !cancel.is_cancelled() {
             *self.held() = Some(Held {
                 path: path.into(),
                 identity,
@@ -75,17 +85,39 @@ impl Ahead {
             });
         }
     }
-    /// What was prefetched, if it is `path` as the file is now. Empties the slot
-    /// either way, so a prefetch is never held past the next load.
-    fn take(&self, path: &Path) -> Option<CameraImage> {
+    /// What was prefetched, if it is `path` as `file` (read by the load) names
+    /// it and as the file is now. Empties the slot either way, so a prefetch is
+    /// never held past the next load.
+    fn take(&self, path: &Path, file: Option<&crate::storage::Identity>) -> Option<CameraImage> {
         let held = self.held().take()?;
-        (held.path == path && crate::storage::Identity::read(path).ok() == Some(held.identity))
-            .then_some(held.image)
+        (held.path == path
+            && file == Some(&held.identity)
+            && crate::storage::Identity::read(path).ok() == Some(held.identity))
+        .then_some(held.image)
     }
 }
+
+/// Gives back the large blocks macOS's allocator keeps of what the loader's
+/// stages freed ([`crate::platform::memory::release_freed`]), where the next
+/// stage is about to allocate planes of other sizes: a kept block is handed out
+/// again only for a request near its own size, so those planes would come on
+/// top of it (measurements in `docs/records/preview-performance-measurements.md`).
+///
+/// It does nothing elsewhere. On Linux, glibc reuses an arena's free space, and
+/// its `malloc_trim` takes 1 to 100 ms, which would hold up the image this
+/// loader is about to send.
+fn release_kept_blocks() {
+    #[cfg(target_os = "macos")]
+    crate::platform::memory::release_freed();
+}
+
 /// Develops a neighbour on two threads, leaving the other cores to rendering the
 /// photo on screen: a RAW into the decode cache, a JPEG, PNG or TIFF into `ahead`.
-fn prefetcher(cache: DecodeCache, ahead: Ahead) -> Latest<Prefetch> {
+fn prefetcher(
+    cache: DecodeCache,
+    lenses: crate::photo::LensProfiles,
+    ahead: Ahead,
+) -> Latest<Prefetch> {
     Latest::new(move |job: Prefetch| {
         static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
         let Some(pool) = POOL.get_or_init(|| crate::raw::background_pool(2, "prefetch").ok())
@@ -95,46 +127,87 @@ fn prefetcher(cache: DecodeCache, ahead: Ahead) -> Latest<Prefetch> {
         if job.cancel.load(Ordering::Relaxed) {
             return;
         }
-        if !crate::storage::is_raw(&job.path) {
-            pool.install(|| ahead.prefetch(&job.path, &job.cancel));
+        if !crate::photo::source(&job.path).is_raw() {
+            // What the open photo's first render freed goes before the neighbour
+            // is opened, as before a RAW's decode below.
+            release_kept_blocks();
+            pool.install(|| ahead.prefetch(&job.path, &lenses, Cancel::new(&job.cancel)));
             return;
         }
         let full = FullSize::with_cache(&job.path, job.demosaic, cache.clone());
-        let open = || crate::photo::open(&job.path);
-        let _ = pool.install(|| full.get(open, DecodePolicy::Prefetch, &job.cancel));
+        if full.is_cached() {
+            return;
+        }
+        // The open photo's first full-size render has just ended (the app starts
+        // the prefetch after it), and the allocator still holds the planes its
+        // noise reduction freed: they go before this decode allocates its own.
+        release_kept_blocks();
+        let open = || crate::photo::open(&job.path, &lenses);
+        let _ = pool.install(|| full.get(open, DecodePolicy::Prefetch, Cancel::new(&job.cancel)));
     })
+}
+/// Runs as a photo's full-size stage starts and once it has opened the file;
+/// tests stand in a file replaced there. Nothing in the app sets one.
+#[derive(Clone, Default)]
+struct Between(Option<Hook>);
+type Hook = Arc<dyn Fn(&Path, FullStage) + Send + Sync>;
+/// Where in the full-size stage [`Between`] runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FullStage {
+    Start,
+    Opened,
+}
+impl Between {
+    fn run(&self, path: &Path, stage: FullStage) {
+        if let Some(hook) = &self.0 {
+            hook(path, stage);
+        }
+    }
 }
 fn full_loader(
     tx: Sender<Event>,
     ctx: egui::Context,
-    prefetcher: Mailbox<Prefetch>,
+    lenses: crate::photo::LensProfiles,
+    between: Between,
 ) -> Latest<FullJob> {
-    Latest::new(move |mut job: FullJob| {
-        let prefetch = job.prefetch.take();
+    Latest::new(move |job: FullJob| {
         let result = caught(|| -> anyhow::Result<()> {
             if job.cancel.load(Ordering::Relaxed) {
                 return Ok(());
             }
+            between.run(&job.path, FullStage::Start);
             {
-                let raw = crate::photo::open(&job.path)?;
-                let image = Arc::new(job.full.decode(raw, DecodePolicy::Show, &job.cancel)?);
+                // Checked before and after: the decoder keeps what it read, so a file
+                // put back between the two would pass the second check alone.
+                unchanged(&job.path, job.file.as_ref())?;
+                let raw = crate::photo::open(&job.path, &lenses)?;
+                between.run(&job.path, FullStage::Opened);
+                let image = Arc::new(job.full.decode(
+                    raw,
+                    DecodePolicy::Show,
+                    Cancel::new(&job.cancel),
+                )?);
                 if job.cancel.load(Ordering::Relaxed) {
                     return Ok(());
                 }
+                // Opened again: shown and stored only if it is still the version the
+                // first stage read.
+                unchanged(&job.path, job.file.as_ref())?;
+                // The half-size stage and this decode are done with their planes,
+                // which the allocator still holds: they go before the first
+                // full-size render allocates its own.
+                release_kept_blocks();
                 send(
                     &tx,
                     &ctx,
                     Event::Ready {
                         id: job.id,
                         full: image.clone(),
+                        file: job.file.clone(),
                         status: format!("Developed in {:.2}s", job.started.elapsed().as_secs_f32()),
                     },
                 );
-                job.full.store(&image, &job.cancel);
-            }
-            // Only now, so decoding the neighbour never slows the photo on screen.
-            if let Some(prefetch) = prefetch {
-                prefetcher.submit(prefetch);
+                job.full.store(&image, Cancel::new(&job.cancel));
             }
             Ok(())
         });
@@ -153,23 +226,40 @@ fn full_loader(
         }
     })
 }
-/// Opens photos for Develop: the quick first stage, then the full-size decode and a
-/// neighbour's prefetch, each on a worker of its own.
+/// Opens photos for Develop: the quick first stage and the full-size decode, each
+/// on a worker of its own, and on a third the neighbour's prefetch, which the
+/// app starts ([`Loader::prefetch`]).
 pub(crate) struct Loader {
     open: Latest<LoadJob>,
     full: Latest<FullJob>,
     prefetch: Latest<Prefetch>,
 }
 impl Loader {
-    pub(crate) fn new(tx: Sender<Event>, ctx: egui::Context, cache: DecodeCache) -> Self {
-        Self::with_parts(tx, ctx, cache, Ahead::default())
+    /// A loader opening photos with `lenses`, keeping full-size decodes in
+    /// `cache`.
+    pub(crate) fn new(
+        tx: Sender<Event>,
+        ctx: egui::Context,
+        cache: DecodeCache,
+        libraries: crate::libraries::Libraries,
+    ) -> Self {
+        let (ahead, between) = (Ahead::default(), Between::default());
+        Self::with_parts(tx, ctx, cache, libraries, ahead, between)
     }
-    /// A loader whose full-size decodes are kept in `cache` and whose prefetched
-    /// rendered files in `ahead`.
-    fn with_parts(tx: Sender<Event>, ctx: egui::Context, cache: DecodeCache, ahead: Ahead) -> Self {
-        let prefetch = prefetcher(cache.clone(), ahead.clone());
-        let full = full_loader(tx.clone(), ctx.clone(), prefetch.mailbox());
-        let open = opener(tx, ctx, cache, ahead, full.mailbox(), prefetch.mailbox());
+    /// A loader whose full-size decodes are kept in `cache`, whose prefetched
+    /// rendered files in `ahead`, running `between` before each full-size stage.
+    fn with_parts(
+        tx: Sender<Event>,
+        ctx: egui::Context,
+        cache: DecodeCache,
+        libraries: crate::libraries::Libraries,
+        ahead: Ahead,
+        between: Between,
+    ) -> Self {
+        let lenses = libraries.lenses.clone();
+        let prefetch = prefetcher(cache.clone(), lenses.clone(), ahead.clone());
+        let full = full_loader(tx.clone(), ctx.clone(), lenses, between);
+        let open = opener(tx, ctx, cache, libraries, ahead, full.mailbox());
         Self {
             open,
             full,
@@ -179,49 +269,142 @@ impl Loader {
     pub(crate) fn submit(&self, job: LoadJob) {
         self.open.submit(job);
     }
+    /// Develops a neighbour ahead of time, in place of any prefetch not started
+    /// yet. The app asks once the open photo's first full-size render is done
+    /// ([`super::NeighbourPrefetch`]): started as the photo's full-size image
+    /// arrived, as it used to be, the neighbour's decode ran beside that
+    /// render's noise reduction, the two largest bursts of an open at once.
+    pub(crate) fn prefetch(&self, job: Prefetch) {
+        self.prefetch.submit(job);
+    }
     /// Stops all three workers once their current jobs are done.
     pub(in crate::app) fn stop(&mut self) -> [crate::app::task::Stopping; 3] {
         [self.open.stop(), self.full.stop(), self.prefetch.stop()]
     }
 }
+/// The long edge of the camera's embedded preview as Develop's placeholder
+/// shows it: some cameras embed a full-size JPEG (60 MP on a Sony A7CR), and a
+/// screen-sized copy is all the placeholder needs.
+const PLACEHOLDER_EDGE: u32 = 2560;
+/// The least a smaller preview shown before the placeholder's must reach on
+/// its long side (Canon's 1620 × 1080, Sony's 1616 × 1080), so that it is
+/// stretched at most twice where the placeholder is not.
+const FIRST_PLACEHOLDER_EDGE: u32 = PLACEHOLDER_EDGE / 2;
 fn opener(
     tx: Sender<Event>,
     ctx: egui::Context,
     cache: DecodeCache,
+    libraries: crate::libraries::Libraries,
     ahead: Ahead,
     full: Mailbox<FullJob>,
-    prefetcher: Mailbox<Prefetch>,
 ) -> Latest<LoadJob> {
-    Latest::new(move |mut job: LoadJob| {
-        let prefetch = job.prefetch.take();
+    Latest::new(move |job: LoadJob| {
+        if let Some(source) = job.from.editable_preview().cloned() {
+            // Final as it is: no embedded preview or full-size stage follows it.
+            let result =
+                caught(|| open_editable_preview(&job, &source, &libraries.profiles, &tx, &ctx));
+            if let Err(e) = result
+                && !job.cancel.load(Ordering::Relaxed)
+            {
+                send(
+                    &tx,
+                    &ctx,
+                    Event::Failed {
+                        id: job.id,
+                        task: TaskKind::Load,
+                        error: format!("{e:#}"),
+                    },
+                );
+            }
+            return;
+        }
         let result = caught(|| -> anyhow::Result<()> {
             let path = job.path.clone();
             let started = Instant::now();
-            let prefetched = ahead.take(&path);
+            // Read before anything is decoded: every image sent below is of this file or,
+            // if it is replaced meanwhile, of one that no longer matches (AI Denoise then
+            // refuses rather than mixing the two).
+            let file = crate::storage::Identity::read(&path).ok();
+            let prefetched = ahead.take(&path, file.as_ref());
             let was_ahead = prefetched.is_some();
+            // On a network volume the camera's preview is read alone and shown
+            // first, rather than once the whole file has arrived.
+            let (mut smaller_sent, mut embedded_sent) = (false, false);
+            if prefetched.is_none()
+                && crate::storage::is_raw(&path)
+                && crate::platform::preview_reads::previews_only(&path)
+                && let Ok(mut previews) = crate::raw::PlaceholderPreviews::open(&path)
+            {
+                // A smaller preview first, as for a file read whole below.
+                if let Some(Ok(im)) =
+                    previews.smaller_within(FIRST_PLACEHOLDER_EDGE, PLACEHOLDER_EDGE)
+                    // As every image sent: of this file, not one replaced meanwhile.
+                    && unchanged(&path, file.as_ref()).is_ok()
+                {
+                    send(
+                        &tx,
+                        &ctx,
+                        Event::Embedded {
+                            id: job.id,
+                            image: im,
+                        },
+                    );
+                    smaller_sent = true;
+                }
+                if !job.cancel.load(Ordering::Relaxed)
+                    && let Ok(im) = previews.largest_within(PLACEHOLDER_EDGE)
+                    && unchanged(&path, file.as_ref()).is_ok()
+                {
+                    send(
+                        &tx,
+                        &ctx,
+                        Event::Embedded {
+                            id: job.id,
+                            image: im,
+                        },
+                    );
+                    embedded_sent = true;
+                }
+            }
+            if job.cancel.load(Ordering::Relaxed) {
+                return Ok(());
+            }
             let opened = match prefetched {
                 Some(image) => Opened::Rendered(image),
-                None => crate::photo::open_source(&path, &job.cancel)?,
+                None => {
+                    crate::photo::open_source(&path, &libraries.lenses, Cancel::new(&job.cancel))?
+                }
             };
+            unchanged(&path, file.as_ref())?;
             let metadata = opened.metadata().clone();
             let crate::camera_profiles::Listed {
                 profiles,
                 errors,
                 groups,
-            } = crate::camera_profiles::listed(&metadata);
-            // A photo without colour data starts from its fitted camera look, fitted
+            } = libraries.profiles.listed(&metadata);
+            // A photo without color data starts from its fitted camera look, fitted
             // (or read from the fit cache) before its defaults are installed.
-            let profiles =
-                crate::camera_look::with_default(&path, &metadata, profiles, &job.cancel);
+            let profiles = crate::camera_look::with_default(
+                &path,
+                &libraries.lenses,
+                &libraries.fits,
+                &metadata,
+                profiles,
+                Cancel::new(&job.cancel),
+            );
             // The raw defaults; the catalog's edit replaces them once the header
             // is installed.
-            let recipe = job.defaults.resolve(&metadata, &profiles).recipe;
+            let recipe = crate::edits::Start::Defaults(job.defaults.clone())
+                .resolve(&metadata, &profiles)?
+                .recipe;
             send(
                 &tx,
                 &ctx,
                 Event::Header(Box::new(LoadedHeader {
                     id: job.id,
                     path: path.clone(),
+                    from: super::OpenedFrom::Original,
+                    file: file.clone(),
                     metadata,
                     recipe,
                     export: ExportOptions::default(),
@@ -236,6 +419,7 @@ fn opener(
                     profiles,
                     errors,
                     groups,
+                    imported: false,
                 },
             );
             let mut raw = match opened {
@@ -252,6 +436,7 @@ fn opener(
                         Event::Ready {
                             id: job.id,
                             full: Arc::new(image),
+                            file,
                             status: if was_ahead {
                                 "Opened ahead of time".into()
                             } else {
@@ -259,27 +444,30 @@ fn opener(
                             },
                         },
                     );
-                    if let Some(prefetch) = prefetch {
-                        prefetcher.submit(prefetch);
-                    }
                     return Ok(());
                 }
             };
-            if let Ok(im) = thumbnail(&mut raw) {
-                // Some cameras embed a full-size JPEG (60 MP on a Sony A7CR);
-                // a screen-sized copy is all the placeholder needs.
-                let edge = im.width().max(im.height());
-                let im = if edge > 2560 {
-                    let k = 2560. / edge as f32;
-                    image::imageops::resize(
-                        &im,
-                        (im.width() as f32 * k) as u32,
-                        (im.height() as f32 * k) as u32,
-                        image::imageops::FilterType::Triangle,
-                    )
-                } else {
-                    im
-                };
+            // A smaller preview first where the largest takes a while to decode
+            // and shrink: an EOS R5's 1620 × 1080 one is ready in a few
+            // milliseconds, its 8192 × 5464 JPEG some 200 later.
+            if !smaller_sent
+                && !embedded_sent
+                && let Some(Ok(im)) =
+                    smaller_thumbnail_within(&mut raw, FIRST_PLACEHOLDER_EDGE, PLACEHOLDER_EDGE)
+            {
+                send(
+                    &tx,
+                    &ctx,
+                    Event::Embedded {
+                        id: job.id,
+                        image: im,
+                    },
+                );
+            }
+            if !embedded_sent
+                && !job.cancel.load(Ordering::Relaxed)
+                && let Ok(im) = thumbnail_within(&mut raw, PLACEHOLDER_EDGE)
+            {
                 send(
                     &tx,
                     &ctx,
@@ -293,7 +481,7 @@ fn opener(
                 return Ok(());
             }
             let t = Instant::now();
-            let full_size = FullSize::with_cache(&path, job.demosaic, cache.clone());
+            let full_size = FullSize::of_version(file.as_ref(), job.demosaic, cache.clone());
             if let Some(image) = full_size.cached(&raw.metadata) {
                 // Closed before the photo is ready: Windows refuses to rename or
                 // replace a file that is still open.
@@ -304,34 +492,34 @@ fn opener(
                     Event::Ready {
                         id: job.id,
                         full: Arc::new(image),
+                        file,
                         status: format!("Opened from cache in {:.2}s", t.elapsed().as_secs_f32()),
                     },
                 );
-                if let Some(prefetch) = prefetch {
-                    prefetcher.submit(prefetch);
-                }
                 return Ok(());
             }
             // Lightroom-style two stages: a half-size decode (about 0.2 s) makes
             // the photo editable at once; the full-resolution decode, which can
             // take seconds, then replaces it for 100% views and export.
-            let quick = Arc::new(raw.develop(Decode::Half, &job.cancel)?);
+            let quick = Arc::new(raw.develop(Decode::Half, Cancel::new(&job.cancel))?);
+            unchanged(&path, file.as_ref())?;
             send(
                 &tx,
                 &ctx,
                 Event::Ready {
                     id: job.id,
                     full: quick,
+                    file: file.clone(),
                     status: "Loading full resolution…".into(),
                 },
             );
             full.submit(FullJob {
                 id: job.id,
                 path,
+                file,
                 cancel: job.cancel.clone(),
                 started: t,
                 full: full_size,
-                prefetch,
             });
             Ok(())
         });
@@ -351,6 +539,91 @@ fn opener(
     })
 }
 
+/// Opens `job`'s photo from its editable preview `source`, through `job.copies`:
+/// the reduced image with the original's facts, and the default Camera Look the
+/// copy keeps. Every image, and the edit, are the photo's as `source.original`
+/// names it: the catalog's row says which original the copy is of, and the
+/// copy's file is named after that original's identity
+/// ([`editable_preview_file_name`](crate::catalog::editable_preview_file_name)),
+/// so whatever file is at `source.file` is a copy of it. A copy discarded or
+/// rebuilt for another file since the Library chose it is no longer there, and
+/// fails to open.
+fn open_editable_preview(
+    job: &LoadJob,
+    source: &super::EditablePreviewSource,
+    installed: &crate::camera_profiles::ProfileLibrary,
+    tx: &Sender<Event>,
+    ctx: &egui::Context,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    // The copy's own file, read before it is opened, as for an original: what
+    // the image is of, under which Develop's thumbnail of it is kept.
+    let copy_file = crate::storage::Identity::read(&source.file).ok();
+    let opened = job
+        .copies
+        .open(&source.file, Cancel::new(&job.cancel))
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "Its editable preview can't be read ({e:#}); build it again while the original is online"
+            )
+        })?;
+    if job.cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    let metadata = opened.image.metadata.clone();
+    let crate::camera_profiles::Listed {
+        mut profiles,
+        errors,
+        groups,
+    } = installed.listed(&metadata);
+    profiles.extend(opened.default_look.map(Arc::new));
+    let recipe = crate::edits::Start::Defaults(job.defaults.clone())
+        .resolve(&metadata, &profiles)?
+        .recipe;
+    send(
+        tx,
+        ctx,
+        Event::Header(Box::new(LoadedHeader {
+            id: job.id,
+            path: job.path.clone(),
+            from: job.from.clone(),
+            file: Some(source.original.clone()),
+            metadata,
+            recipe,
+            export: ExportOptions::default(),
+            status: super::OpenedFrom::EDITABLE_PREVIEW.into(),
+        })),
+    );
+    send(
+        tx,
+        ctx,
+        Event::Profiles {
+            id: job.id,
+            profiles,
+            errors,
+            groups,
+            imported: false,
+        },
+    );
+    if job.cancel.load(Ordering::Relaxed) {
+        return Ok(());
+    }
+    send(
+        tx,
+        ctx,
+        Event::Ready {
+            id: job.id,
+            full: Arc::new(opened.image),
+            file: copy_file,
+            status: format!(
+                "Opened its editable preview in {:.2}s",
+                started.elapsed().as_secs_f32()
+            ),
+        },
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 pub(in crate::app) mod tests {
     use super::*;
@@ -364,18 +637,33 @@ pub(in crate::app) mod tests {
     }
     /// As [`load`], with `ahead` holding what was prefetched.
     fn load_with(path: &std::path::Path, cache: &std::path::Path, ahead: Ahead) -> Vec<Event> {
+        load_between(path, cache, ahead, Between::default())
+    }
+    /// As [`load_with`], running `between` before the full-size stage.
+    fn load_between(
+        path: &std::path::Path,
+        cache: &std::path::Path,
+        ahead: Ahead,
+        between: Between,
+    ) -> Vec<Event> {
         let (tx, rx) = mpsc::channel();
         let mut loader = Loader::with_parts(
             tx,
             egui::Context::default(),
-            DecodeCache::new(cache.into(), u64::MAX),
+            DecodeCache::new(cache.into(), u64::MAX, "test"),
+            crate::libraries::Libraries {
+                profiles: crate::camera_profiles::ProfileLibrary::none(),
+                ..Default::default()
+            },
             ahead,
+            between,
         );
         loader.submit(LoadJob {
             id: 7,
             path: path.into(),
+            from: Default::default(),
+            copies: crate::app::worker::editable_preview::decoder(Default::default()),
             cancel: Default::default(),
-            prefetch: None,
             defaults: Arc::new(crate::raw_defaults::DevelopDefaults::with_presets(
                 Default::default(),
                 |_| None,
@@ -450,11 +738,266 @@ pub(in crate::app) mod tests {
         Ok(())
     }
 
+    /// The previews a test RAW's placeholder is made from: red on the left and
+    /// blue on the right.
+    fn halves(width: u32, height: u32) -> image::RgbImage {
+        image::RgbImage::from_fn(width, height, |x, _| {
+            image::Rgb(if x < width / 2 {
+                [255, 0, 0]
+            } else {
+                [0, 0, 255]
+            })
+        })
+    }
+
+    /// The embedded previews a load sent, in order.
+    fn placeholders(events: &[Event]) -> Vec<&image::RgbImage> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Embedded { image, .. } => Some(image),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `im` is upright for a RAW turned a quarter clockwise: its
+    /// previews' left half on top.
+    fn red_on_top(im: &image::RgbImage) -> bool {
+        let near = |p: &image::Rgb<u8>, want: [u8; 3]| {
+            p.0.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 24)
+        };
+        let (w, h) = im.dimensions();
+        near(im.get_pixel(w / 2, h / 8), [255, 0, 0])
+            && near(im.get_pixel(w / 2, h - h / 8), [0, 0, 255])
+    }
+
+    /// Where a RAW's largest preview takes a while to decode, Develop's
+    /// placeholder shows a smaller one first, then the largest within its
+    /// edge, both upright: an EOS R5's 8192 × 5464 JPEG took some 200 ms to
+    /// show, its 1620 × 1080 preview a few. Here a 1350 × 900 preview and a
+    /// 2700 × 1800 one, of a RAW turned a quarter clockwise.
+    #[test]
+    fn a_smaller_preview_shows_before_the_largest() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = crate::platform::preview_reads::fixture::with_previews(
+            dir.path(),
+            &[halves(1350, 900), halves(2700, 1800)],
+            Some(6),
+        );
+
+        let events = load(&path, &dir.path().join("decoded"));
+
+        let shown = placeholders(&events);
+        let sizes: Vec<_> = shown.iter().map(|im| im.dimensions()).collect();
+        assert_eq!(sizes, [(900, 1350), (1707, 2560)]);
+        assert!(shown.iter().all(|im| red_on_top(im)));
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Ready { full, .. } if !full.fast)),
+            "{:?}",
+            events.iter().map(name).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+
+    /// A RAW whose largest preview is the only one that reaches half the
+    /// placeholder's edge shows it once: a 640 × 427 thumbnail isn't shown
+    /// before it, nor the largest twice.
+    #[test]
+    fn a_raw_s_only_large_preview_shows_once() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = crate::platform::preview_reads::fixture::with_previews(
+            dir.path(),
+            &[halves(640, 427), halves(1600, 1066)],
+            Some(6),
+        );
+
+        let events = load(&path, &dir.path().join("decoded"));
+
+        let shown = placeholders(&events);
+        let sizes: Vec<_> = shown.iter().map(|im| im.dimensions()).collect();
+        assert_eq!(sizes, [(1066, 1600)]);
+        assert!(red_on_top(shown[0]));
+        Ok(())
+    }
+
+    /// On a network volume the placeholder's previews are read in pieces, and
+    /// are the ones the whole file gives.
+    #[test]
+    fn the_placeholder_s_previews_read_in_pieces_are_the_whole_file_s() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = crate::platform::preview_reads::fixture::with_previews(
+            dir.path(),
+            &[halves(1350, 900), halves(2700, 1800)],
+            Some(6),
+        );
+        let mut raw = crate::raw::Raw::open_file(&path)?;
+
+        let mut previews = crate::raw::PlaceholderPreviews::open(&path)?;
+        let smaller = previews
+            .smaller_within(1280, 2560)
+            .expect("a smaller preview")?;
+        let largest = previews.largest_within(2560)?;
+
+        let whole = crate::raw::smaller_thumbnail_within(&mut raw, 1280, 2560)
+            .expect("a smaller preview")?;
+        assert_eq!(smaller, whole);
+        assert_eq!(largest, crate::raw::thumbnail_within(&mut raw, 2560)?);
+        assert_eq!(smaller.dimensions(), (900, 1350));
+        // None where the largest is the only one that reaches the edge.
+        assert!(
+            crate::raw::PlaceholderPreviews::open(&path)?
+                .smaller_within(2000, 2560)
+                .is_none()
+        );
+        assert!(crate::raw::smaller_thumbnail_within(&mut raw, 2000, 2560).is_none());
+        Ok(())
+    }
+
+    /// A HEIC opens as a JPEG does: at full size at once, with its own
+    /// profile, and never decode-cached; where this system decodes HEIC
+    /// (macOS, and Linux with libheif).
+    #[cfg(not(windows))]
+    #[test]
+    fn a_heic_loads_straight_to_full_size() -> anyhow::Result<()> {
+        if let Err(why) = crate::raster::heif_decoder() {
+            // CI's Arch job requires one (see raster's tests).
+            assert!(
+                std::env::var_os("RAWMAKASE_REQUIRE_HEIF").is_none(),
+                "{why}"
+            );
+            eprintln!("HEIC pixels not tested: {why}");
+            return Ok(());
+        }
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("IMG_0001.HEIC");
+        std::fs::copy(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/formats/grid.heic"),
+            &path,
+        )?;
+        let cache = dir.path().join("decoded");
+
+        let events = load(&path, &cache);
+
+        assert_eq!(
+            events.iter().map(name).collect::<Vec<_>>(),
+            ["Header", "Profiles", "Ready"]
+        );
+        let Event::Header(header) = &events[0] else {
+            unreachable!()
+        };
+        assert!(header.metadata.is_rendered());
+        let Event::Ready { full, .. } = &events[2] else {
+            unreachable!()
+        };
+        assert_eq!((full.width, full.height), (120, 100));
+        let cached = std::fs::read_dir(&cache).map_or(0, |entries| entries.count());
+        assert_eq!(cached, 0, "a rendered file is never decode-cached");
+        Ok(())
+    }
+
     fn ready(events: &[Event]) -> (&CameraImage, &str) {
         match events.last() {
             Some(Event::Ready { full, status, .. }) => (full, status),
             _ => panic!("{:?}", events.iter().map(name).collect::<Vec<_>>()),
         }
+    }
+
+    /// A RAW replaced between its half-size and full-size stages: the full-size
+    /// decode, of the file now there, is neither shown nor stored as the photo
+    /// opened, and the load says why.
+    #[test]
+    fn a_raw_replaced_before_its_full_size_stage_is_not_shown_or_cached() -> anyhow::Result<()> {
+        let charts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/charts");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("photo.dng");
+        std::fs::copy(charts.join("synthetic-a.dng"), &path)?;
+        let opened = crate::storage::Identity::read(&path)?;
+        let cache = dir.path().join("decoded");
+        let replacement = charts.join("canon-eos-r7-d65.dng");
+        let between = Between(Some(Arc::new(move |path: &Path, stage| {
+            if stage == FullStage::Start {
+                std::fs::copy(&replacement, path).unwrap();
+            }
+        })));
+
+        let events = load_between(&path, &cache, Ahead::default(), between);
+
+        let Event::Header(header) = &events[0] else {
+            panic!("{:?}", events.iter().map(name).collect::<Vec<_>>())
+        };
+        assert_eq!(header.file.as_ref(), Some(&opened));
+        let model = header.metadata.model.clone();
+        for event in &events {
+            if let Event::Ready { full, file, .. } = event {
+                assert!(
+                    full.fast,
+                    "the full-size image of the file now there was shown"
+                );
+                assert_eq!(full.metadata.model, model);
+                assert_eq!(file.as_ref(), Some(&opened));
+            }
+        }
+        match events.last() {
+            Some(Event::Failed {
+                task: TaskKind::Load,
+                error,
+                ..
+            }) => assert!(error.contains("changed"), "{error}"),
+            _ => panic!("{:?}", events.iter().map(name).collect::<Vec<_>>()),
+        }
+        let cached = std::fs::read_dir(&cache).map_or(0, |entries| entries.count());
+        assert_eq!(cached, 0, "nothing stored for the photo opened");
+        Ok(())
+    }
+
+    /// Replaced before its full-size stage and put back once that stage has read
+    /// the replacement: the file then matches again, but what was read is not it.
+    #[test]
+    fn a_raw_put_back_while_its_full_size_stage_reads_is_not_shown() -> anyhow::Result<()> {
+        let charts = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/charts");
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("photo.dng");
+        let original = charts.join("synthetic-a.dng");
+        std::fs::copy(&original, &path)?;
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let cache = dir.path().join("decoded");
+        let replacement = charts.join("canon-eos-r7-d65.dng");
+        let between = Between(Some(Arc::new(move |path: &Path, stage| {
+            match stage {
+                FullStage::Start => std::fs::copy(&replacement, path),
+                FullStage::Opened => std::fs::copy(&original, path),
+            }
+            .unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+        })));
+
+        let events = load_between(&path, &cache, Ahead::default(), between);
+
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Ready { full, .. } if !full.fast)),
+            "{:?}",
+            events.iter().map(name).collect::<Vec<_>>()
+        );
+        assert!(matches!(
+            events.last(),
+            Some(Event::Failed {
+                task: TaskKind::Load,
+                ..
+            })
+        ));
+        let cached = std::fs::read_dir(&cache).map_or(0, |entries| entries.count());
+        assert_eq!(cached, 0, "nothing stored for the photo opened");
+        Ok(())
     }
 
     #[test]
@@ -463,14 +1006,25 @@ pub(in crate::app) mod tests {
         let path = dir.path().join("next.jpg");
         image::RgbImage::from_pixel(40, 30, image::Rgb([120, 90, 60])).save(&path)?;
         let ahead = Ahead::default();
-        ahead.prefetch(&path, &AtomicBool::new(false));
+        ahead.prefetch(&path, &crate::photo::LensProfiles::none(), Cancel::NEVER);
 
         let events = load_with(&path, &dir.path().join("decoded"), ahead.clone());
 
         let (full, status) = ready(&events);
         assert_eq!((full.width, full.height), (40, 30));
         assert!(status.starts_with("Opened ahead of time"), "{status}");
-        assert!(ahead.take(&path).is_none(), "taken, not held twice");
+        // The file it was opened from, as for any other load: what its saves, and
+        // its thumbnail in the Library, are kept for.
+        let Some(Event::Ready { file, .. }) = events.last() else {
+            unreachable!()
+        };
+        assert_eq!(file.as_ref(), Some(&crate::storage::Identity::read(&path)?));
+        assert!(
+            ahead
+                .take(&path, crate::storage::Identity::read(&path).ok().as_ref())
+                .is_none(),
+            "taken, not held twice"
+        );
         Ok(())
     }
 
@@ -480,7 +1034,7 @@ pub(in crate::app) mod tests {
         let path = dir.path().join("next.jpg");
         image::RgbImage::from_pixel(40, 30, image::Rgb([120, 90, 60])).save(&path)?;
         let ahead = Ahead::default();
-        ahead.prefetch(&path, &AtomicBool::new(false));
+        ahead.prefetch(&path, &crate::photo::LensProfiles::none(), Cancel::NEVER);
         image::RgbImage::from_pixel(20, 10, image::Rgb([20, 30, 40])).save(&path)?;
 
         let events = load_with(&path, &dir.path().join("decoded"), ahead);
@@ -503,7 +1057,7 @@ pub(in crate::app) mod tests {
             (m.len(), m.modified()?)
         };
         let ahead = Ahead::default();
-        ahead.prefetch(&path, &AtomicBool::new(false));
+        ahead.prefetch(&path, &crate::photo::LensProfiles::none(), Cancel::NEVER);
         image::RgbImage::from_pixel(40, 30, image::Rgb([0, 0, 200])).save(&path)?;
         std::fs::File::options()
             .write(true)
@@ -516,7 +1070,11 @@ pub(in crate::app) mod tests {
             "same size and time"
         );
 
-        assert!(ahead.take(&path).is_none());
+        assert!(
+            ahead
+                .take(&path, crate::storage::Identity::read(&path).ok().as_ref())
+                .is_none()
+        );
         Ok(())
     }
 
@@ -527,9 +1085,85 @@ pub(in crate::app) mod tests {
         image::RgbImage::new(4, 4).save(&path)?;
         let ahead = Ahead::default();
 
-        ahead.prefetch(&path, &AtomicBool::new(true));
+        ahead.prefetch(
+            &path,
+            &crate::photo::LensProfiles::none(),
+            Cancel::new(&std::sync::atomic::AtomicBool::new(true)),
+        );
 
-        assert!(ahead.take(&path).is_none());
+        assert!(
+            ahead
+                .take(&path, crate::storage::Identity::read(&path).ok().as_ref())
+                .is_none()
+        );
+        Ok(())
+    }
+
+    fn chart() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/corpus/charts/synthetic-d65.dng")
+    }
+    /// A loader caching in `cache`, and what tells whether the chart is there.
+    fn prefetching_loader(cache: &Path) -> (Loader, FullSize) {
+        let cache = DecodeCache::new(cache.into(), u64::MAX, "test");
+        let (tx, _rx) = mpsc::channel();
+        let loader = Loader::new(
+            tx,
+            egui::Context::default(),
+            cache.clone(),
+            crate::libraries::Libraries {
+                profiles: crate::camera_profiles::ProfileLibrary::none(),
+                ..Default::default()
+            },
+        );
+        (
+            loader,
+            FullSize::with_cache(&chart(), Default::default(), cache),
+        )
+    }
+
+    #[test]
+    fn a_prefetched_raw_is_in_the_decode_cache() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut loader, cached) = prefetching_loader(dir.path());
+
+        loader.prefetch(Prefetch {
+            path: chart(),
+            cancel: Default::default(),
+            demosaic: Default::default(),
+        });
+
+        let started = Instant::now();
+        while !cached.is_cached() && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(cached.is_cached());
+        let waited = crate::app::task::wait_for(loader.stop().into(), Duration::from_secs(30));
+        assert_eq!(waited.detached, 0);
+        Ok(())
+    }
+
+    /// A photo moved past before its neighbour's prefetch began decodes nothing.
+    #[test]
+    fn a_raw_prefetch_cancelled_before_it_starts_stores_nothing() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (mut loader, cached) = prefetching_loader(dir.path());
+
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        loader.prefetch(Prefetch {
+            path: chart(),
+            cancel: cancelled.clone(),
+            demosaic: Default::default(),
+        });
+        // Until the worker has taken the job and is done with it, which drops
+        // the job's hold on its flag: a decode would have stored the chart by then.
+        let started = Instant::now();
+        while Arc::strong_count(&cancelled) > 1 && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(Arc::strong_count(&cancelled), 1);
+        assert!(!cached.is_cached());
+        let waited = crate::app::task::wait_for(loader.stop().into(), Duration::from_secs(30));
+        assert_eq!(waited.detached, 0);
         Ok(())
     }
 

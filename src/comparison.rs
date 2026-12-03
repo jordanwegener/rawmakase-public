@@ -2,9 +2,11 @@
 use crate::develop;
 use crate::model::recipe::Recipe;
 use anyhow::{Result, ensure};
-use std::{path::Path, sync::atomic::AtomicBool};
+use rawmakase_cancel::Cancel;
+use std::path::Path;
 pub fn compare(
     input: &Path,
+    libraries: &crate::libraries::Libraries,
     reference: &Path,
     output: &Path,
     recipe: Option<&Path>,
@@ -14,20 +16,20 @@ pub fn compare(
         !output.exists(),
         "Comparison output directory already exists"
     );
-    let raw = crate::photo::open(input)?;
+    let raw = crate::photo::open(input, &libraries.lenses)?;
     let edit = if let Some(p) = recipe {
         crate::presets::load_preset(p)?.recipe
     } else {
         Recipe::with_profiles(
             &raw.metadata,
-            &crate::camera_profiles::installed(&raw.metadata).0,
+            &libraries.profiles.installed(&raw.metadata).0,
         )
     };
     let image = raw.develop(
         crate::camera_data::Decode::full(Default::default()),
-        &AtomicBool::new(false),
+        Cancel::NEVER,
     )?;
-    let render = develop::render(&image, &edit.checked()?, 0)?;
+    let render = develop::render(&image, &edit.checked()?, 0, Cancel::NEVER)?;
     let reference = image::open(reference)?.to_rgb32f();
     ensure!(
         (reference.width(), reference.height()) == (render.width, render.height),

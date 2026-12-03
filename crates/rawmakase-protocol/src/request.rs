@@ -44,6 +44,8 @@ pub enum Request {
     Capabilities,
     /// Catalog photos matching `query`, a page at a time.
     Photos {
+        /// Only photos whose file name contains this text, ignoring case; every photo
+        /// when left out.
         #[serde(
             default,
             deserialize_with = "lenient",
@@ -65,9 +67,93 @@ pub enum Request {
             skip_serializing_if = "Option::is_none"
         )]
         limit: Option<u64>,
+        /// Only photos captured on this day, month or year: `2026-09-25`,
+        /// `2026-09` or `2026`, by the capture time the catalog holds. Every
+        /// photo when left out; any other text is refused.
+        #[serde(
+            default,
+            deserialize_with = "captured",
+            skip_serializing_if = "Option::is_none"
+        )]
+        captured: Option<String>,
+    },
+    /// The collection sets, collections and smart collections, as the
+    /// Collections panel shows them.
+    Collections,
+    /// Makes a collection or a collection set named `name`, at the top or in
+    /// set `parent_id`; a collection may be made with `photo_ids` in it.
+    CreateCollection {
+        /// A collection (the default) or a collection set.
+        #[serde(default, deserialize_with = "collection_kind")]
+        kind: CollectionKind,
+        /// The name, unused among the collections and sets beside it.
+        #[serde(deserialize_with = "name")]
+        name: String,
+        /// The set it goes in, by its id from `collections`; the top when left out.
+        #[serde(
+            default,
+            deserialize_with = "parent_id",
+            skip_serializing_if = "Option::is_none"
+        )]
+        parent_id: Option<i64>,
+        /// Catalog photos to put in a new collection; a set takes none.
+        #[serde(
+            default,
+            deserialize_with = "photo_ids",
+            skip_serializing_if = "Vec::is_empty"
+        )]
+        photo_ids: Vec<i64>,
+    },
+    /// Adds catalog photos to a collection, after its last photo.
+    AddToCollection {
+        /// The collection's id, from `collections`.
+        #[serde(deserialize_with = "collection_id")]
+        collection_id: i64,
+        /// The photos, by catalog id; at least one.
+        #[serde(deserialize_with = "some_photo_ids")]
+        photo_ids: Vec<i64>,
+    },
+    /// Takes photos out of a collection; they stay in the catalog and on disk.
+    RemoveFromCollection {
+        /// The collection's id, from `collections`.
+        #[serde(deserialize_with = "collection_id")]
+        collection_id: i64,
+        /// The photos, by catalog id; at least one.
+        #[serde(deserialize_with = "some_photo_ids")]
+        photo_ids: Vec<i64>,
+    },
+    /// Sets a catalog photo's Title, Caption and Note (kept in the catalog
+    /// only, never exported), at least one, as one undoable step. Empty text
+    /// clears a field; one left out stays as it is.
+    SetPhotoMetadata {
+        /// The photo's catalog id, as `photos` lists it.
+        #[serde(deserialize_with = "photo_id")]
+        photo_id: i64,
+        /// The title; empty clears it.
+        #[serde(
+            default,
+            deserialize_with = "title",
+            skip_serializing_if = "Option::is_none"
+        )]
+        title: Option<String>,
+        /// The caption; empty clears it.
+        #[serde(
+            default,
+            deserialize_with = "caption",
+            skip_serializing_if = "Option::is_none"
+        )]
+        caption: Option<String>,
+        /// The note; empty takes it away.
+        #[serde(
+            default,
+            deserialize_with = "note_text",
+            skip_serializing_if = "Option::is_none"
+        )]
+        note: Option<String>,
     },
     /// The develop presets, of one group or all.
     Presets {
+        /// Only the presets of this group, by its name as the Presets panel shows it.
         #[serde(
             default,
             deserialize_with = "lenient",
@@ -78,18 +164,21 @@ pub enum Request {
     /// Applies a develop preset by `id`, or else by `name` within an optional
     /// `group`. One of `id` and `name` is required.
     Preset {
+        /// The preset's id, as `presets` lists it.
         #[serde(
             default,
             deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         id: Option<String>,
+        /// The preset's name, when there is no `id`.
         #[serde(
             default,
             deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         name: Option<String>,
+        /// The group `name` is looked for in; every group when left out.
         #[serde(
             default,
             deserialize_with = "lenient",
@@ -99,6 +188,7 @@ pub enum Request {
     },
     /// Sets a tone curve's points.
     Curve {
+        /// Which curve: the composite one or a color channel's.
         #[serde(deserialize_with = "channel")]
         channel: CurveChannel,
         /// Normalized `[input, output]` pairs; see [`crate::curve`].
@@ -107,31 +197,45 @@ pub enum Request {
     },
     /// Sets a parameter to a value, finite as an `f32`.
     Set {
+        /// A parameter's name, as `capabilities` lists it; a color band needs its
+        /// channel (`band3.sat`).
         #[serde(deserialize_with = "param")]
         param: String,
+        /// The value in the units the panel shows where it is set, clamped to what
+        /// the parameter supports there: Exposure in EV (±8 globally, though the
+        /// slider shows ±5; ±4 on a mask), Temperature in kelvin on a RAW's own
+        /// edit, but −100…100 on a mask or a rendered photo, as Tint is. See
+        /// docs/automation.md.
         #[serde(deserialize_with = "finite")]
         value: f64,
     },
     /// Turns a parameter by ticks, as a dial would.
     Turn {
+        /// A parameter's name, as for `set`.
         #[serde(deserialize_with = "param")]
         param: String,
+        /// Steps of the parameter's own size, up or down, at most [`MAX_TICKS`] either
+        /// way.
         #[serde(deserialize_with = "ticks")]
         ticks: i32,
     },
     /// Runs a named action, or a keyboard shortcut such as `cmd+shift+z`.
     Action {
+        /// The action's name, as `capabilities` lists it, or a shortcut.
         #[serde(deserialize_with = "action")]
         action: String,
     },
     /// Opens a catalog photo by `id`, or else by `name`. One is required.
     Open {
+        /// The photo's catalog id, as `photos` lists it.
         #[serde(
             default,
             deserialize_with = "lenient",
             skip_serializing_if = "Option::is_none"
         )]
         id: Option<i64>,
+        /// When there is no `id`: the file name, with or without its extension, or,
+        /// with a `/` or `\`, the path. It must match one photo only.
         #[serde(
             default,
             deserialize_with = "lenient",
@@ -141,38 +245,53 @@ pub enum Request {
     },
     /// Searches the Library; empty text clears the search.
     Search {
+        /// What to search for, as the Library's search field takes it.
         #[serde(deserialize_with = "text")]
         text: String,
     },
     /// Switches between Develop and the Library.
     Module {
+        /// The module to show.
         #[serde(deserialize_with = "module")]
         module: Module,
     },
     /// Goes to the next (1) or previous (-1) photo.
     Photo {
+        /// 1 for the next photo, -1 for the previous one.
         #[serde(deserialize_with = "step")]
         step: i32,
     },
     /// Saves the current edit.
     Save,
     /// Renders the edit to a new file at `path`, full size unless `max_edge`
-    /// says otherwise.
+    /// says otherwise, in sRGB unless `color_space` says otherwise.
     Export {
+        /// The new file; an existing one is refused.
         #[serde(deserialize_with = "path")]
         path: PathBuf,
+        /// The output's long edge in pixels, at most [`MAX_EDGE`].
         #[serde(
             default,
             deserialize_with = "max_edge",
             skip_serializing_if = "Option::is_none"
         )]
         max_edge: Option<u32>,
+        /// The pixels' color space and the profile embedded; the app refuses one
+        /// the file's format can't hold (ProPhoto RGB needs TIFF).
+        #[serde(
+            default,
+            deserialize_with = "color_space",
+            skip_serializing_if = "Option::is_none"
+        )]
+        color_space: Option<ColorSpace>,
     },
     /// Renders a reduced preview to a new file at `path`, with a long edge of
     /// [`DEFAULT_PREVIEW_EDGE`] unless `max_edge` says otherwise.
     Preview {
+        /// The new file; an existing one is refused.
         #[serde(deserialize_with = "path")]
         path: PathBuf,
+        /// The preview's long edge in pixels, at most [`MAX_EDGE`].
         #[serde(
             default,
             deserialize_with = "max_edge",
@@ -183,19 +302,23 @@ pub enum Request {
     /// Queues previews of the selected photos, built in the background; the
     /// reply says how many were queued, and `state` how far they have got.
     BuildPreviews {
+        /// Which previews; Standard by default.
         #[serde(default)]
         kind: PreviewKind,
     },
     /// An output job's status.
     Job {
+        /// The job's id, from the reply that started it.
         #[serde(deserialize_with = "job_id")]
         job_id: u64,
     },
     /// Answers once `until` holds, or after `timeout_ms` ([`DEFAULT_WAIT_MS`]
     /// by default, at most [`MAX_WAIT_MS`]).
     Wait {
+        /// The condition, tagged by `until`.
         #[serde(flatten)]
         until: Until,
+        /// How long to wait at most, in milliseconds.
         #[serde(
             default,
             deserialize_with = "timeout_ms",
@@ -206,16 +329,20 @@ pub enum Request {
     /// A Loupedeck dial's MIDI control change, through the default mapping.
     /// Refuses a `target`.
     Cc {
+        /// The control number, 0 to 127.
         #[serde(deserialize_with = "cc")]
         cc: u8,
+        /// The control's value, 0 to 127.
         #[serde(deserialize_with = "cc_value")]
         value: u8,
     },
     /// A Loupedeck button's MIDI note, through the default mapping. Refuses a
     /// `target`.
     Note {
+        /// The note number, 0 to 127.
         #[serde(deserialize_with = "note")]
         note: u8,
+        /// How the button is pressed; a click by default.
         #[serde(default, deserialize_with = "press")]
         press: Press,
     },
@@ -227,14 +354,40 @@ pub enum Request {
 pub enum Until {
     /// The photo is loaded, or another replaced it.
     Loaded {
+        /// The photo's catalog id.
         #[serde(deserialize_with = "photo_id")]
         photo_id: i64,
     },
     /// The output job has finished, or does not exist.
     Job {
+        /// The job's id, from the reply that started it.
         #[serde(deserialize_with = "job_id")]
         job_id: u64,
     },
+}
+
+/// The color space an `export` writes in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ColorSpace {
+    /// sRGB, as every export without a choice.
+    #[default]
+    Srgb,
+    /// Adobe RGB (1998).
+    AdobeRgb,
+    /// ProPhoto RGB, 16-bit TIFF only.
+    Prophoto,
+}
+
+/// What a `create_collection` command makes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CollectionKind {
+    /// A collection, which holds photos.
+    #[default]
+    Collection,
+    /// A collection set, which holds collections and other sets.
+    Set,
 }
 
 /// The previews a `build_previews` command builds.
@@ -252,7 +405,9 @@ pub enum PreviewKind {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Module {
+    /// Develop, editing the open photo.
     Develop,
+    /// The Library, browsing the catalog.
     Library,
 }
 
@@ -263,7 +418,9 @@ pub enum Press {
     /// Down, then up.
     #[default]
     Click,
+    /// Down only: held until an `up`.
     Down,
+    /// Up only: lets a held button go.
     Up,
 }
 
@@ -321,6 +478,9 @@ fn channel<'de, D: Deserializer<'de>>(d: D) -> Result<CurveChannel, D::Error> {
 fn points<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[f32; 2]>, D::Error> {
     or(d, "points must be an array of [input, output] pairs")
 }
+fn color_space<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ColorSpace>, D::Error> {
+    or(d, "color_space must be srgb, adobe-rgb or prophoto").map(Some)
+}
 fn module<'de, D: Deserializer<'de>>(d: D) -> Result<Module, D::Error> {
     or(d, "module must be develop or library")
 }
@@ -348,6 +508,67 @@ fn job_id<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
 }
 fn photo_id<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
     integer(d, "photo_id", 1, i64::MAX)
+}
+fn title<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    string(d, "title").map(Some)
+}
+fn caption<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    string(d, "caption").map(Some)
+}
+fn note_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    string(d, "note").map(Some)
+}
+fn collection_id<'de, D: Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    integer(d, "collection_id", 1, i64::MAX)
+}
+fn parent_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    integer(d, "parent_id", 1, i64::MAX).map(Some)
+}
+fn name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    string(d, "name")
+}
+fn collection_kind<'de, D: Deserializer<'de>>(d: D) -> Result<CollectionKind, D::Error> {
+    or(d, "kind must be collection or set")
+}
+fn photo_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<i64>, D::Error> {
+    let ids: Vec<i64> = or(d, "photo_ids must be an array of catalog photo ids")?;
+    if ids.iter().any(|id| *id < 1) {
+        return Err(D::Error::custom("photo_ids must be catalog photo ids"));
+    }
+    Ok(ids)
+}
+fn some_photo_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<i64>, D::Error> {
+    let ids = photo_ids(d)?;
+    if ids.is_empty() {
+        return Err(D::Error::custom("photo_ids must name at least one photo"));
+    }
+    Ok(ids)
+}
+/// A capture day, month or year, `YYYY[-MM[-DD]]`, as the catalog's capture
+/// times begin.
+fn captured<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let text: String = or(d, "captured must be a date: YYYY-MM-DD, YYYY-MM or YYYY")?;
+    let digits =
+        |part: &str, len: usize| part.len() == len && part.bytes().all(|b| b.is_ascii_digit());
+    let parts: Vec<&str> = text.split('-').collect();
+    let valid = match parts[..] {
+        [year] => digits(year, 4),
+        [year, month] => digits(year, 4) && digits(month, 2) && ("01"..="12").contains(&month),
+        [year, month, day] => {
+            digits(year, 4)
+                && digits(month, 2)
+                && ("01"..="12").contains(&month)
+                && digits(day, 2)
+                && ("01"..="31").contains(&day)
+        }
+        _ => false,
+    };
+    if !valid {
+        return Err(D::Error::custom(
+            "captured must be a date: YYYY-MM-DD, YYYY-MM or YYYY",
+        ));
+    }
+    Ok(Some(text))
 }
 fn timeout_ms<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
     integer(d, "timeout_ms", 1, MAX_WAIT_MS as i64).map(|n| Some(n as u64))
@@ -456,6 +677,23 @@ mod tests {
                 Request::Export {
                     path: "/tmp/e.tif".into(),
                     max_edge: Some(16384),
+                    color_space: None,
+                },
+            ),
+            (
+                json!({"cmd":"export","path":"/tmp/e.tif","color_space":"prophoto"}),
+                Request::Export {
+                    path: "/tmp/e.tif".into(),
+                    max_edge: None,
+                    color_space: Some(ColorSpace::Prophoto),
+                },
+            ),
+            (
+                json!({"cmd":"export","path":"/tmp/e.jpg","color_space":"adobe-rgb"}),
+                Request::Export {
+                    path: "/tmp/e.jpg".into(),
+                    max_edge: None,
+                    color_space: Some(ColorSpace::AdobeRgb),
                 },
             ),
             (
@@ -499,7 +737,8 @@ mod tests {
             Request::Photos {
                 query: None,
                 offset: None,
-                limit: None
+                limit: None,
+                captured: None,
             }
         );
         assert_eq!(
@@ -507,7 +746,8 @@ mod tests {
             Request::Photos {
                 query: None,
                 offset: None,
-                limit: None
+                limit: None,
+                captured: None,
             }
         );
         assert_eq!(
@@ -569,6 +809,10 @@ mod tests {
             (
                 json!({"cmd":"module","module":"map"}),
                 "module must be develop or library",
+            ),
+            (
+                json!({"cmd":"export","path":"/tmp/e.tif","color_space":"display-p3"}),
+                "color_space must be srgb, adobe-rgb or prophoto",
             ),
             (
                 json!({"cmd":"curve","channel":"luma","points":[[0,0],[1,1]]}),
@@ -651,5 +895,110 @@ mod tests {
             }
         );
         assert!(parse(json!({"cmd":"build_previews","kind":"huge"})).is_err());
+    }
+
+    /// Collections are named by their ids and photos by theirs; a capture
+    /// date must be a whole day, month or year.
+    #[test]
+    fn collection_requests_and_capture_dates_parse_strictly() {
+        assert_eq!(
+            parse(json!({"cmd":"collections"})).unwrap(),
+            Request::Collections
+        );
+        assert_eq!(
+            parse(json!({"cmd":"create_collection","name":"Kansai trip","kind":"set"})).unwrap(),
+            Request::CreateCollection {
+                kind: CollectionKind::Set,
+                name: "Kansai trip".into(),
+                parent_id: None,
+                photo_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse(
+                json!({"cmd":"create_collection","name":"09-25","parent_id":4,"photo_ids":[1,2]})
+            )
+            .unwrap(),
+            Request::CreateCollection {
+                kind: CollectionKind::Collection,
+                name: "09-25".into(),
+                parent_id: Some(4),
+                photo_ids: vec![1, 2],
+            }
+        );
+        assert_eq!(
+            parse(json!({"cmd":"set_photo_metadata","photo_id":7,"caption":"","note":"Ask"}))
+                .unwrap(),
+            Request::SetPhotoMetadata {
+                photo_id: 7,
+                title: None,
+                caption: Some(String::new()),
+                note: Some("Ask".into()),
+            }
+        );
+        assert_eq!(
+            parse(json!({"cmd":"remove_from_collection","collection_id":3,"photo_ids":[9]}))
+                .unwrap(),
+            Request::RemoveFromCollection {
+                collection_id: 3,
+                photo_ids: vec![9],
+            }
+        );
+        for (value, message) in [
+            (json!({"cmd":"create_collection"}), "missing field `name`"),
+            (
+                json!({"cmd":"create_collection","name":"a","kind":"smart"}),
+                "kind must be collection or set",
+            ),
+            (
+                json!({"cmd":"create_collection","name":"a","parent_id":"4"}),
+                "parent_id must be an integer",
+            ),
+            (
+                json!({"cmd":"add_to_collection","collection_id":3,"photo_ids":[]}),
+                "at least one photo",
+            ),
+            (
+                json!({"cmd":"add_to_collection","collection_id":3,"photo_ids":[0]}),
+                "catalog photo ids",
+            ),
+            (
+                json!({"cmd":"add_to_collection","photo_ids":[1]}),
+                "missing field `collection_id`",
+            ),
+            (
+                json!({"cmd":"set_photo_metadata","title":"a"}),
+                "missing field `photo_id`",
+            ),
+            (
+                json!({"cmd":"set_photo_metadata","photo_id":0,"title":"a"}),
+                "photo_id must be an integer",
+            ),
+            (
+                json!({"cmd":"set_photo_metadata","photo_id":1,"note":5}),
+                "note must be a string",
+            ),
+            (
+                json!({"cmd":"photos","captured":"25/09/2026"}),
+                "YYYY-MM-DD",
+            ),
+            (json!({"cmd":"photos","captured":"2026-13"}), "YYYY-MM-DD"),
+            (json!({"cmd":"photos","captured":"2026-09-5"}), "YYYY-MM-DD"),
+            (json!({"cmd":"photos","captured":20260925}), "YYYY-MM-DD"),
+        ] {
+            let error = parse(value.clone()).unwrap_err();
+            assert!(error.contains(message), "{value}: {error}");
+        }
+        for date in ["2026", "2026-09", "2026-09-25"] {
+            assert_eq!(
+                parse(json!({"cmd":"photos","captured":date})).unwrap(),
+                Request::Photos {
+                    query: None,
+                    offset: None,
+                    limit: None,
+                    captured: Some(date.into()),
+                }
+            );
+        }
     }
 }

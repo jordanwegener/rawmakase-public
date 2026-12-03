@@ -14,12 +14,15 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::pentax;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// Where a PEF's sensor data is and how it is coded, and its levels.
 #[derive(Clone, Debug)]
 pub(crate) struct PefPlan {
     pub offset: u64,
+    /// The bytes IFD0's strips hold (`StripByteCounts`); 0 when the file
+    /// doesn't say.
+    pub length: u64,
     pub width: u32,
     pub height: u32,
     pub bits: u32,
@@ -29,6 +32,14 @@ pub(crate) struct PefPlan {
     pub order: Order,
     pub black: [u32; 4],
     pub white: u32,
+}
+
+/// Whether the TIFF `t` may be a PEF before its maker note has been read in
+/// full (for partial header reads).
+pub(crate) fn may_be_pef(t: &TiffFile) -> bool {
+    let make = t.text_upto(&t.ifds[0], 271, NAME_MAX).unwrap_or_default();
+    let make = make.trim().to_ascii_uppercase();
+    make.starts_with("PENTAX") || make.starts_with("RICOH") || make.starts_with("SAMSUNG")
 }
 
 /// Whether the TIFF `t` is a PEF: Pentax's make, or a Samsung or Ricoh
@@ -106,6 +117,7 @@ pub(crate) fn open(t: TiffFile) -> Result<RawInfo> {
     info.cam_mul = notes.cam_mul;
     info.presets = notes.presets;
     info.lens_id = notes.lens_id;
+    info.camera_look = notes.image_tone;
     // The note's ISO code only without an EXIF ISO speed, which Adobe DNG
     // Converter keeps where the two differ.
     if let Some(iso) = notes.iso.filter(|_| info.iso <= 0.) {
@@ -117,6 +129,12 @@ pub(crate) fn open(t: TiffFile) -> Result<RawInfo> {
         info.frame = crate::geometry::even(crop);
     }
     let size = [width, height];
+    // A body whose note's crop is not where its JPEGs are.
+    if let Some(frame) =
+        crate::facts::camera(&info.make, &info.model, false, size).find_map(|c| c.frame)
+    {
+        info.frame = frame;
+    }
     // Rows for files of this bit depth, or any.
     let rows = || {
         crate::facts::camera(&info.make, &info.model, false, size)
@@ -139,6 +157,7 @@ pub(crate) fn open(t: TiffFile) -> Result<RawInfo> {
         .unwrap_or(full);
     info.plan = Plan::Pef(PefPlan {
         offset: t.base + u64::from(offset),
+        length: bytes,
         width,
         height,
         bits,
@@ -154,7 +173,7 @@ pub(crate) fn open(t: TiffFile) -> Result<RawInfo> {
     Ok(info)
 }
 
-/// The colour filter from EXIF's CFAPattern at the sensor's corner,
+/// The color filter from EXIF's CFAPattern at the sensor's corner,
 /// blue first when the file has none.
 fn cfa(t: &TiffFile) -> Cfa {
     let colors = super::tiff_exif::cfa_pattern(t).unwrap_or(vec![2, 1, 1, 0]);
@@ -170,7 +189,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &PefPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let (width, height) = (plan.width as usize, plan.height as usize);
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
@@ -185,7 +204,11 @@ pub(crate) fn decode(
                 .as_ref()
                 .ok_or_else(|| corrupt("PEF without its Huffman table"))?;
             let codes = crate::codec::pentax::Codes::from_note(table, *order)?;
-            crate::codec::pentax::decode(src, &codes, width, height, &mut data, cancel)?;
+            // Pixel-shift files keep three more frames after the first, and
+            // every PEF its full-size JPEG: the strip's length bounds the
+            // stream's parallel decoding (#725).
+            let strip = usize::try_from(plan.length).ok().filter(|&n| n > 0);
+            crate::codec::pentax::decode(src, strip, &codes, width, height, &mut data, cancel)?;
         }
         Variant::PefPacked => {
             let p = Packing::msb(plan.bits);
@@ -204,7 +227,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: plan.black,
         black_pattern: (0, 0, Vec::new()),
@@ -214,9 +237,10 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::container::test_tiff::{E, ascii, dir, long, offsets, point, short, shorts, tiff};
+    use std::sync::atomic::AtomicBool;
 
     const LE: Order = Order::Little;
 
@@ -231,7 +255,7 @@ mod tests {
     }
 
     /// A new-style note (`PENTAX \0II`, offsets from its start) of `entries`.
-    fn note(entries: Vec<E>) -> Vec<u8> {
+    pub(crate) fn note(entries: Vec<E>) -> Vec<u8> {
         let mut out = b"PENTAX \0II".to_vec();
         out.extend(dir(&entries, 10, LE));
         out
@@ -239,7 +263,7 @@ mod tests {
 
     /// A little-endian PEF by `make` and `model` of `width × height` coded `bps` bits with
     /// `compression`, its data `strip`, IFD0 entries `more` and a note.
-    fn pef(
+    pub(crate) fn pef(
         [make, model]: [&str; 2],
         [width, height, bps, compression]: [u32; 4],
         strip: &[u8],
@@ -271,7 +295,7 @@ mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
     }
 
@@ -293,6 +317,7 @@ mod tests {
             short(LE, 0x0038, &[3, 1]),
             short(LE, 0x0039, &[2, 2]),
             E(0x003f, 1, vec![7, 222]),
+            short(LE, 0x004f, &[7]),
             short(LE, 0x0200, &[1, 2, 3, 4]),
             short(LE, 0x0201, &[10656, 8448, 8448, 25216]),
             E(0x0220, 7, table()),
@@ -311,8 +336,9 @@ mod tests {
             (info.make.as_str(), info.model.as_str()),
             ("Pentax", "K-TEST")
         );
-        assert_eq!(&s.data[..4], &[3, 1, 3, 1]);
+        assert_eq!(&s.data.u16s()[..4], &[3, 1, 3, 1]);
         assert_eq!(info.lens_id, 7 * 256 + 222);
+        assert_eq!(info.camera_look.as_deref(), Some("Reversal Film"));
         // EXIF's 400 over the note's ISO code 13 (500), as Adobe takes it.
         assert_eq!(info.iso, 400.);
         assert_eq!(info.cam_mul, [10656., 8448., 25216., 8448.]);
@@ -364,7 +390,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(info.variant, Variant::PefPacked);
-        assert_eq!(s.data, [0x123, 0x456, 0x789, 0xabc]);
+        assert_eq!(s.data.u16s(), [0x123, 0x456, 0x789, 0xabc]);
         // A Samsung body's note is read, but not its crop.
         assert_eq!(info.cam_mul, [2., 1., 3., 1.]);
         assert_eq!(info.frame[2], 0);
@@ -379,7 +405,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(info.variant, Variant::PefUnpacked);
-        assert_eq!(s.data, [1, 2, 3, 4]);
+        assert_eq!(s.data.u16s(), [1, 2, 3, 4]);
     }
 
     #[test]
@@ -453,13 +479,13 @@ mod tests {
             let info = crate::open(&file).unwrap();
             let cancelled = AtomicBool::new(true);
             assert_eq!(
-                crate::decode(&info, &file, &cancelled).unwrap_err(),
+                crate::decode(&info, &file, Cancel::new(&cancelled)).unwrap_err(),
                 Error::Cancelled
             );
             for end in (0..file.len()).step_by(3) {
                 let _ = decode(&file[..end]);
             }
-            let mut noisy = file.clone();
+            let mut noisy = file;
             for (i, b) in noisy.iter_mut().enumerate().skip(8) {
                 *b ^= (i * 7919 % 251) as u8;
             }

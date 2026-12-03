@@ -6,9 +6,9 @@ use super::recover_tests::{before, check};
 use super::tests::{Fault, Faulty, Fx, NoTrash, Op, crashes, fixture, results};
 use super::*;
 use crate::catalog::{Catalog, RootId};
-use crate::storage::fsops;
+use crate::fsops;
 use anyhow::Result;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 fn root(fx: &Fx) -> RootId {
     fx.cat.roots().unwrap()[0].0
@@ -108,12 +108,11 @@ fn a_folder_is_never_moved_into_itself_across_roots_or_onto_a_name_taken() -> Re
     assert!(into(&fx, "day/sub").contains("into itself"));
     assert!(into(&fx, "DAY/sub").contains("into itself"));
     assert_eq!(into(&fx, ""), "It is in that folder already.");
-    // A folder of that name there, on disk and in the catalog.
-    assert!(
-        into(&fx, "trips").contains("already there"),
-        "{}",
-        into(&fx, "trips")
-    );
+    // A folder of that name there, on disk and in the catalog: it is
+    // merged with it, if the user chooses to (`merge_tests`).
+    let merging = fx.plan(move_folder(&fx, "day", "trips"));
+    assert!(merging.is_empty());
+    assert_eq!(merging.summary().merges.len(), 1);
     // A missing catalog folder of that name, or below it.
     let root_path = fx.root.clone();
     std::fs::create_dir(fx.root.join("gone"))?;
@@ -199,7 +198,7 @@ fn a_destination_taken_between_plan_and_execute_is_never_merged_into() -> Result
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &AtomicBool::new(false),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert!(
@@ -230,7 +229,7 @@ fn a_destination_located_elsewhere_since_planning_is_left_alone() -> Result<()> 
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &AtomicBool::new(false),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert!(
@@ -252,14 +251,8 @@ fn scenario(fx: &mut Fx, op: FileOp, disk: &Faulty) -> (BatchId, Recovery) {
     let batch = plan.batch().clone();
     crashes(|| {
         drop(
-            execute::execute_with(
-                &mut fx.cat,
-                plan.confirm(),
-                &NoTrash,
-                &AtomicBool::new(false),
-                disk,
-            )
-            .unwrap(),
+            execute::execute_with(&mut fx.cat, plan.confirm(), &NoTrash, Cancel::NEVER, disk)
+                .unwrap(),
         );
     });
     fx.reopen();
@@ -340,7 +333,7 @@ fn every_failed_commit_of_a_folder_move_ends_proven_and_a_restart_finishes_it() 
             &mut fx.cat,
             plan.confirm(),
             &NoTrash,
-            &AtomicBool::new(false),
+            Cancel::NEVER,
             &Faulty::default(),
         )?;
         let first = outcome.items.first().map(|i| i.result.clone());

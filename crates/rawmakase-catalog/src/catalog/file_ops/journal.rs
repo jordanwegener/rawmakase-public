@@ -1,7 +1,7 @@
 //! The journal of file operations: the `file_operations` and
 //! `file_operation_members` rows, written and read only here. Each disk step
 //! is journalled before the next one starts, so whatever a crash leaves is
-//! decided by [`super::recover`] from the journal and the disk, never
+//! decided by [`super::recover`](fn@super::recover) from the journal and the disk, never
 //! guessed.
 use super::super::PhotoId;
 use super::super::db::{Reads, Write, sql};
@@ -10,8 +10,8 @@ use super::folder::FolderState;
 use super::preconditions::Preconditions;
 use super::tree::TreeState;
 use super::tree_trash::TrashTreeState;
+use crate::fsops::{ContentHash, FileId};
 use crate::storage::Identity;
-use crate::storage::fsops::{ContentHash, FileId};
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
 
@@ -72,6 +72,21 @@ stored! {
         /// older release can't read the kind, and fails closed on an
         /// unfinished one rather than take it for a folder move.
         MoveRoot = "move_root",
+        /// Import Photos (#806): photo files copied from a card or folder
+        /// into the library, with their companions, then added to the
+        /// catalog; or the run's finishing item. An older release can't
+        /// read the kind, and fails closed on an unfinished one.
+        ImportCopy = "import_copy",
+        /// Its photo's file and companions are deleted outright, on a drive
+        /// with no Trash, then its rows (#1273). An older release can't
+        /// read the kind, and fails closed on an unfinished one.
+        DeletePhotos = "delete_photos",
+        /// A folder moves out of its root into a folder beside the
+        /// catalog's roots, and becomes a root of its own: the catalog's
+        /// folders of it join the new root. An older release can't read
+        /// the kind, and fails closed on an unfinished one rather than take
+        /// it for a move within its root.
+        NewRoot = "new_root",
     }
 }
 
@@ -117,6 +132,8 @@ stored! {
         Discarded = "discarded",
         /// Its original left at its source, the catalog following its copy.
         OriginalKept = "original_kept",
+        /// Deleted outright, as the user confirmed; nothing can put it back.
+        Deleted = "deleted",
     }
 }
 
@@ -172,7 +189,7 @@ pub(super) struct CopyRecord {
 impl Member {
     /// Where the member is once its step is done: its destination, or where
     /// the Trash put it.
-    pub fn after(&self) -> Option<&Path> {
+    pub(super) fn after(&self) -> Option<&Path> {
         self.destination.as_deref().or(self.receipt.as_deref())
     }
 }
@@ -188,12 +205,16 @@ pub(super) enum Subject {
     Tree(TreeState),
     /// A folder it puts in the Trash, with the subtree it removes.
     TrashTree(TrashTreeState),
+    /// Photos it imports, or the end of an import run.
+    Import(super::import::ImportState),
 }
 
 /// A journalled item.
 #[derive(Clone, Debug)]
 pub(super) struct Item {
     pub id: OperationId,
+    /// The run it is of.
+    pub batch: String,
     /// The computer whose files it changes, the only one to decide it.
     pub computer: String,
     pub kind: Kind,
@@ -205,17 +226,18 @@ pub(super) struct Item {
 
 impl Item {
     /// Whether it copies its files to another volume.
-    pub fn copies(&self) -> bool {
+    pub(super) fn copies(&self) -> bool {
         self.members.iter().any(|m| m.copy.is_some())
     }
     /// The catalog photos it concerns: none for a folder it makes, those
     /// in the subtree of one it renames.
-    pub fn photos(&self) -> &[PhotoId] {
+    pub(super) fn photos(&self) -> &[PhotoId] {
         match &self.subject {
             Subject::Photos(pre) => &pre.rows,
             Subject::Folder(_) => &[],
             Subject::Tree(tree) => &tree.photos,
             Subject::TrashTree(tree) => &tree.photos,
+            Subject::Import(import) => &import.committed,
         }
     }
 }
@@ -549,6 +571,53 @@ pub(super) fn insert_tree_copy(
     Ok(OperationId(id))
 }
 
+/// Journals a new import item of `batch`, `planned`, with what it is
+/// (`state`) and its members, each copied first to its partial copy
+/// `temps[ordinal]`.
+pub(super) fn insert_import(
+    w: &mut Write<'_>,
+    (batch, computer): (&str, &str),
+    state: &super::import::ImportState,
+    members: &[NewMember],
+    temps: &[PathBuf],
+) -> Result<OperationId> {
+    let id: i64 = w.insert_returning_id(
+        sql!(
+            "INSERT INTO file_operations(batch, computer, kind, state, preconditions, created_at, error)
+             VALUES (?, ?, ?, ?, ?, ?, NULL) RETURNING id"
+        ),
+        &[
+            &batch,
+            &computer,
+            &Kind::ImportCopy.as_str(),
+            &ItemState::Planned.as_str(),
+            &serde_json::to_string(state)?,
+            &crate::time::now_text(),
+        ],
+    )?;
+    insert_members(w, id, members)?;
+    insert_copies(w, OperationId(id), temps)?;
+    Ok(OperationId(id))
+}
+
+/// Replaces import item `id`'s state.
+pub(super) fn set_import(
+    w: &mut Write<'_>,
+    id: OperationId,
+    state: &super::import::ImportState,
+) -> Result<()> {
+    let changed = w.execute(
+        sql!("UPDATE file_operations SET preconditions=? WHERE id=? AND kind=?"),
+        &[
+            &serde_json::to_string(state)?,
+            &id.0,
+            &Kind::ImportCopy.as_str(),
+        ],
+    )?;
+    anyhow::ensure!(changed == 1, "unknown import operation");
+    Ok(())
+}
+
 /// A name of a folder put in the Trash, as planned.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct NewTrashMember {
@@ -768,6 +837,7 @@ pub(super) fn set_member(
 row! {
     struct ItemRow {
         id: i64,
+        batch: String,
         computer: String,
         kind: String,
         state: String,
@@ -854,12 +924,14 @@ fn read(db: &impl Reads, row: ItemRow) -> Result<Item> {
     let kind: Kind = row.kind.parse()?;
     let subject = match kind {
         Kind::CreateFolder => Subject::Folder(serde_json::from_str(&row.preconditions)?),
-        Kind::RenameFolder | Kind::MoveFolder | Kind::MoveRoot => {
+        Kind::RenameFolder | Kind::MoveFolder | Kind::MoveRoot | Kind::NewRoot => {
             let tree: TreeState = serde_json::from_str(&row.preconditions)?;
             // A root's move is journalled as one alone: the other kinds
-            // never move a whole root, nor it a folder.
+            // never move a whole root, nor it a folder; and a folder that
+            // becomes a root is journalled as one alone too.
             anyhow::ensure!(
-                tree.moves_root() == (kind == Kind::MoveRoot),
+                tree.moves_root() == (kind == Kind::MoveRoot)
+                    && tree.new_root.is_some() == (kind == Kind::NewRoot),
                 "file operation {} is a {} of {:?}, which this release never journals",
                 row.id,
                 kind.as_str(),
@@ -868,12 +940,16 @@ fn read(db: &impl Reads, row: ItemRow) -> Result<Item> {
             Subject::Tree(tree)
         }
         Kind::TrashFolder => Subject::TrashTree(serde_json::from_str(&row.preconditions)?),
-        Kind::RemoveFromCatalog | Kind::MovePhotos | Kind::TrashPhotos | Kind::RenamePhotos => {
-            Subject::Photos(serde_json::from_str(&row.preconditions)?)
-        }
+        Kind::ImportCopy => Subject::Import(serde_json::from_str(&row.preconditions)?),
+        Kind::RemoveFromCatalog
+        | Kind::MovePhotos
+        | Kind::TrashPhotos
+        | Kind::DeletePhotos
+        | Kind::RenamePhotos => Subject::Photos(serde_json::from_str(&row.preconditions)?),
     };
     Ok(Item {
         id: OperationId(row.id),
+        batch: row.batch,
         computer: row.computer,
         kind,
         state: row.state.parse()?,
@@ -887,9 +963,21 @@ fn read(db: &impl Reads, row: ItemRow) -> Result<Item> {
 pub(super) fn item(db: &impl Reads, id: OperationId) -> Result<Option<Item>> {
     let row: Option<ItemRow> = db.read_optional(
         sql!(
-            "SELECT id, computer, kind, state, preconditions, error FROM file_operations WHERE id=?"
+            "SELECT id, batch, computer, kind, state, preconditions, error FROM file_operations WHERE id=?"
         ),
         &[&id.0],
+    )?;
+    row.map(|row| read(db, row)).transpose()
+}
+
+/// The item of `batch` journalled last, if any.
+pub(super) fn last_of_batch(db: &impl Reads, batch: &str) -> Result<Option<Item>> {
+    let row: Option<ItemRow> = db.read_optional(
+        sql!(
+            "SELECT id, batch, computer, kind, state, preconditions, error FROM file_operations
+             WHERE batch=? ORDER BY id DESC LIMIT 1"
+        ),
+        &[&batch],
     )?;
     row.map(|row| read(db, row)).transpose()
 }
@@ -898,7 +986,7 @@ pub(super) fn item(db: &impl Reads, id: OperationId) -> Result<Option<Item>> {
 pub(super) fn of_batch(db: &impl Reads, batch: &str) -> Result<Vec<Item>> {
     let rows: Vec<ItemRow> = db.read(
         sql!(
-            "SELECT id, computer, kind, state, preconditions, error FROM file_operations
+            "SELECT id, batch, computer, kind, state, preconditions, error FROM file_operations
              WHERE batch=? ORDER BY id"
         ),
         &[&batch],
@@ -910,7 +998,7 @@ pub(super) fn of_batch(db: &impl Reads, batch: &str) -> Result<Vec<Item>> {
 pub(super) fn unresolved(db: &impl Reads, computer: &str) -> Result<Vec<Item>> {
     let rows: Vec<ItemRow> = db.read(
         sql!(
-            "SELECT id, computer, kind, state, preconditions, error FROM file_operations
+            "SELECT id, batch, computer, kind, state, preconditions, error FROM file_operations
              WHERE computer=? AND state IN ('planned', 'restoring', 'committed', 'needs_recovery')
              ORDER BY id"
         ),
@@ -923,7 +1011,7 @@ pub(super) fn unresolved(db: &impl Reads, computer: &str) -> Result<Vec<Item>> {
 pub(super) fn unresolved_anywhere(db: &impl Reads) -> Result<Vec<Item>> {
     let rows: Vec<ItemRow> = db.read(
         sql!(
-            "SELECT id, computer, kind, state, preconditions, error FROM file_operations
+            "SELECT id, batch, computer, kind, state, preconditions, error FROM file_operations
              WHERE state IN ('planned', 'restoring', 'committed', 'needs_recovery')
              ORDER BY id"
         ),

@@ -14,6 +14,12 @@ use std::{
 pub(crate) struct LoadedHeader {
     pub id: u64,
     pub path: PathBuf,
+    /// What the photo was opened from: its original, or its editable preview.
+    pub from: OpenedFrom,
+    /// The file as read before it was opened: what the header, and every image
+    /// of this load, are of. For a photo opened from its editable preview, the
+    /// original's identity the catalog recorded for the copy.
+    pub file: Option<crate::storage::Identity>,
     pub metadata: Metadata,
     pub recipe: Recipe,
     pub export: ExportOptions,
@@ -47,6 +53,8 @@ pub(crate) enum Pane {
     #[default]
     After,
     Before,
+    /// The reference photo, in its panel beside the edit.
+    Reference,
     Magnifier,
 }
 
@@ -57,29 +65,63 @@ pub(crate) enum AutoKind {
     Settings,
     /// White balance alone, the WB menu's Auto.
     WhiteBalance,
+    /// A scanned negative's levels, the Negative panel's Auto: the conversion's
+    /// density bounds measured from the frame.
+    Negative,
+    /// One of the sliders [`Self::Settings`] sets, alone: Lightroom's
+    /// Shift-double-click on a Basic slider. Measured as Auto Settings is.
+    Slider(crate::app::develop::auto::AutoSlider),
 }
 pub(crate) enum Event {
+    /// A file dialog or background work of Preferences > Extensions.
+    Extensions(Box<crate::app::extensions::Done>),
+    /// Merge to HDR's merge, or its import, reported back.
+    MergeHdr(Box<crate::app::merge_hdr::Done>),
+    /// Merge to Panorama's solve, stitch or import reported back.
+    MergePano(Box<crate::app::merge_pano::Done>),
+    /// Edit In's import of a TIFF reported back.
+    EditIn(Box<crate::app::edit_in::Added>),
+    /// Files sent to an editor may have changed: the system said so, or the
+    /// slow look found it.
+    EditInChanged(Vec<PathBuf>),
+    /// Files sent to an editor whose folder can't be watched.
+    EditInUnwatched(Vec<PathBuf>),
+    /// Edit In's look at the files sent to an editor came back.
+    EditInLooked(Box<crate::app::edit_in::Looked>),
+    /// Edit In's editor was started, or could not be.
+    EditInLaunched(Box<crate::app::edit_in::Launched>),
+    /// A verified camera profile was installed into the library, or why not.
+    ProfileDownloaded {
+        id: u64,
+        result: Result<PathBuf, String>,
+    },
     DialogClosed,
-    /// The system report's probe answered, or stopped (see `app::report_issue`).
+    /// The system report's probe answered, or stopped (see `app::shell::report_issue`).
     SystemProbed {
         generation: u64,
         system: Box<crate::diagnostics::System>,
     },
     /// A Subject or Background selection finished (or failed).
-    Selection(Box<crate::app::subject_mask::Done>),
-    /// The selection model finished installing, or why not.
-    ModelInstalled(crate::app::subject_mask::Pack, Result<(), String>),
-    ModelRemoved(crate::app::subject_mask::Pack, Result<(), String>),
-    /// A Lensfun database job finished (`app::lensfun`).
+    Selection(Box<crate::app::develop::tools::subject_mask::Done>),
+    /// An extension's mask request has its input rendered, ready to send.
+    MaskPrepared(Box<crate::app::extensions::mask_generator::Prepared>),
+    /// An AI Remove request's region, rendered into its buffers, or why it
+    /// couldn't be.
+    RetouchPrepared(Box<crate::app::extensions::retouch_generator::Prepared>),
+    /// An AI Remove request ended: its patch kept, or why not.
+    AiRemoved(Box<crate::app::develop::tools::ai_remove::Done>),
+    /// News of AI Denoise for a photo Develop asked for (`app::develop::ai_denoise`).
+    AiDenoise(Box<crate::ai_denoise::Update>),
+    /// An AI Denoise result was stored for the photo at this path, by any job.
+    AiDenoiseStored(std::path::PathBuf),
+    /// AI Denoise's model finished installing, or why not.
+    ModelInstalled(Result<(), crate::model_install::InstallError>),
+    ModelRemoved(Result<(), String>),
+    /// A Lensfun database job finished (`app::develop::lensfun`).
     Lensfun {
         generation: u64,
-        job: crate::app::lensfun::Job,
-        result: Result<crate::app::lensfun::Done, crate::app::lensfun::Failure>,
-    },
-    /// A catalog upgrade for raster masks finished: the backup it made, or why not.
-    CatalogUpgraded {
-        generation: u64,
-        result: Result<Option<PathBuf>, String>,
+        job: crate::app::develop::lensfun::Job,
+        result: Result<crate::app::develop::lensfun::Done, crate::app::develop::lensfun::Failure>,
     },
     /// A catalog import or open is under way, as a status line.
     CatalogWorking(String),
@@ -90,22 +132,23 @@ pub(crate) enum Event {
         source: Vec<String>,
     },
     /// A Synchronize Folder scan finished, or failed.
-    FolderSyncScanned(Box<crate::app::folder_sync::Scanned>),
+    FolderSyncScanned(Box<crate::app::catalog::folder_sync::Scanned>),
     /// Find on Disk's file picked for a photo.
     FileOnDiskPicked(crate::catalog::PhotoId, PathBuf),
+    /// Import from Another Catalog's catalog file picked by the user.
+    CatalogImportPicked(PathBuf),
     /// Applying a synchronization finished: the catalog opened again.
-    FolderSyncApplied(Result<Box<crate::app::folder_sync::Synced>, String>),
+    FolderSyncApplied(Result<Box<crate::app::catalog::folder_sync::Synced>, String>),
     /// A folder change waiting for the user's answer.
-    FolderQuestion(Box<crate::app::folder_locations::FolderQuestion>),
+    FolderQuestion(Box<crate::app::catalog::folder_locations::FolderQuestion>),
     /// Export as Catalog finished: what it wrote, nothing when the user
     /// chose no file, or why it failed.
-    CatalogExported(Box<Result<Option<crate::app::export_catalog::Exported>, String>>),
-    /// A file operation was planned (see `app::file_ops`).
+    CatalogExported(Box<Result<Option<crate::app::catalog::export_catalog::Exported>, String>>),
     /// What export file names need from the photos' files, for the read
-    /// `request` (see `app::naming::read`).
+    /// `request` (see `app::export::naming::read`).
     NamesRead {
         request: u64,
-        read: Result<crate::app::naming::read::Reads, String>,
+        read: Result<crate::app::export::naming::read::Reads, String>,
     },
     /// Rename Photo(s)' photos in the order they are numbered in, for the
     /// catalog they were read from.
@@ -117,17 +160,24 @@ pub(crate) enum Event {
     ),
     /// A plan of the rename dialog's names (see `app::file_ops::rename`).
     RenamePlanned(Box<crate::app::file_ops::RenamePlanned>),
-    /// The plan, and Delete's Move to Trash beside it.
-    FileOpPlanned(
-        Box<
-            Result<
-                (
-                    crate::catalog::file_ops::Plan,
-                    Option<crate::catalog::file_ops::Plan>,
-                ),
-                String,
-            >,
-        >,
+    /// A file operation was planned (see `app::file_ops`): the plan, with
+    /// Delete's Move to Trash and Delete Permanently… beside it.
+    FileOpPlanned(Box<Result<crate::app::file_ops::Planned, String>>),
+    /// Import Photos' attached drives, for dialog `.0` (see
+    /// `app::file_ops::import`).
+    ImportVolumes(u64, Vec<crate::app::file_ops::Drive>),
+    /// What Import Photos' scan of its source found next, as it reads it.
+    ImportFound(Box<crate::app::file_ops::ImportFound>),
+    /// Import Photos' scan of its source finished, or failed.
+    ImportScanned(Box<crate::app::file_ops::ImportScanned>),
+    /// One of the scan's photos' thumbnails.
+    ImportThumbnail(Box<crate::app::file_ops::ImportThumbnail>),
+    /// A plan of Import Photos' choices.
+    ImportPlanned(Box<crate::app::file_ops::ImportPlanned>),
+    /// Import Photos' run `.0` ended, its thread's report of it.
+    ImportDone(
+        u64,
+        Box<Result<crate::catalog::file_ops::ImportOutcome, String>>,
     ),
     /// A file operation's run ended, its thread's report of it.
     FileOpDone(
@@ -149,16 +199,25 @@ pub(crate) enum Event {
     Monitor(PathBuf),
     /// The folder chosen for decoded images.
     DecodeCacheFolder(PathBuf),
+    /// The program chosen with Preferences' Add Editor….
+    ExternalEditor(PathBuf),
     /// Files and folders chosen to import profiles or presets from.
-    Import(crate::app::bulk_import::ImportKind, Vec<PathBuf>),
-    Imported(Box<crate::app::bulk_import::Summary>),
+    Import(crate::import::ImportKind, Vec<PathBuf>),
+    Imported(Box<crate::import::Summary>),
+    /// A Manage Profiles change, or listing, finished.
+    ProfilesManaged(Box<crate::app::presets::profile_manager::Managed>),
+    /// Compatible camera profiles listed for Preferences > Raw Defaults.
+    RawDefaultProfiles(Box<crate::app::preferences::raw_defaults::ListedCameraProfiles>),
     /// A Sync Settings finished.
-    Synced(Box<crate::app::sync::SyncResult>),
+    Synced(Box<crate::app::library::sync::SyncResult>),
     Profiles {
         id: u64,
         profiles: Vec<Arc<crate::camera_profiles::CameraProfile>>,
         errors: Vec<String>,
         groups: crate::camera_profiles::Groups,
+        /// Listed again after Adobe profiles were imported, which changes what
+        /// the defaults of the Library's photos without an edit resolve to.
+        imported: bool,
     },
     PresetLoad(PathBuf),
     /// Point Color's dropper sample for the photo loaded as `id`, taken with
@@ -180,11 +239,13 @@ pub(crate) enum Event {
         sampled: Box<Recipe>,
         result: Result<crate::develop::targeted::TargetSample, String>,
     },
-    /// An Auto estimate for the photo loaded as `id`.
+    /// An Auto estimate for the photo loaded as `id`; for the Negative panel's, whether
+    /// the crop seems to hold part of the film holder.
     Auto {
         id: u64,
         kind: AutoKind,
         result: Result<Box<Recipe>, String>,
+        holder_in_crop: bool,
     },
     /// Upright's corrections for the photo loaded as `id`, analysed from `analysed`.
     Upright {
@@ -218,7 +279,7 @@ pub(crate) enum Event {
     /// The setup assistant's scan for cameras, profiles and presets.
     OnboardingScanned {
         generation: u64,
-        found: Box<crate::app::onboarding::Found>,
+        found: Box<crate::app::catalog::onboarding::Found>,
     },
     XmpLibrary {
         scan: u64,
@@ -229,16 +290,21 @@ pub(crate) enum Event {
         error: String,
     },
     PresetSave(PathBuf),
+    /// Export in Manage Presets, done: what to tell the user.
+    PresetsExported(Result<String, String>),
     Header(Box<LoadedHeader>),
     Embedded {
         id: u64,
         image: image::RgbImage,
     },
     /// A stored Standard preview, read for a load or a neighbour.
-    StandIn(Box<crate::app::stand_in::StandIn>),
+    StandIn(Box<crate::app::develop::stand_in::StandIn>),
     Ready {
         id: u64,
         full: Arc<CameraImage>,
+        /// The file as it was before `full` was decoded from it (`None` for a photo
+        /// opened ahead of time): what AI Denoise's result must be made from.
+        file: Option<crate::storage::Identity>,
         status: String,
     },
     Rendered {
@@ -250,13 +316,18 @@ pub(crate) enum Event {
         thumbnail: Option<image::RgbImage>,
         /// The shown pixels without overlays or monitor profile, when the job asked.
         samples: Option<image::RgbImage>,
+        /// The whole photo for the vectorscope, when the job asked and this is a
+        /// render of the whole photo.
+        scope: Option<ScopeFrame>,
         stage: RenderStage,
         status: String,
     },
-    /// The whole photo's histogram, for a render that showed a 100% region.
+    /// The whole photo's histogram, for a render that showed a 100% region, and
+    /// its frame for the vectorscope when the job asked.
     Histogram {
         id: u64,
         histogram: Box<crate::rendered::Histogram>,
+        scope: Option<ScopeFrame>,
     },
     Failed {
         id: u64,
@@ -266,6 +337,13 @@ pub(crate) enum Event {
     /// The renderer recovered from a failure and no longer uses the textures its
     /// previews were presented into: stop drawing them, then drop this to free them.
     RendererReset(RetiredTextures),
+    /// A photo of an export batch has its outcome, its file in place if it
+    /// was exported; before its batch's `BatchExported`.
+    PhotoExported {
+        ticket: u64,
+        index: usize,
+        outcome: crate::export::batch::Outcome,
+    },
     /// A batch of the export queue finished: each photo's outcome, in order.
     BatchExported {
         ticket: u64,
@@ -305,18 +383,71 @@ pub(crate) enum Preview {
         id: egui::TextureId,
         size: [usize; 2],
         navigator: Option<(egui::TextureId, [usize; 2])>,
+        /// The HDR master's preview of the same view, when the job asked for it
+        /// (`RenderJob::hdr`) and the GPU renders it.
+        hdr: Option<HdrTexture>,
     },
+}
+/// An HDR master's preview presented on the GPU (`PreviewRenderer::render_hdr_to`):
+/// extended sRGB half floats held to `headroom`, the display headroom it was
+/// rendered for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct HdrTexture {
+    pub id: egui::TextureId,
+    pub size: [usize; 2],
+    pub headroom: f32,
 }
 pub(crate) struct LoadJob {
     pub id: u64,
+    /// The photo's original, which an editable preview stands in for.
     pub path: PathBuf,
+    /// What to open: the original, or its editable preview while the original
+    /// is absent.
+    pub from: OpenedFrom,
+    /// Opens an editable preview's file.
+    pub copies: editable_preview::Copies,
     pub cancel: Arc<AtomicBool>,
-    /// The photo to decode ahead of time once this one is fully developed.
-    pub prefetch: Option<Prefetch>,
     /// What the photo starts from when it has no edit.
     pub defaults: Arc<crate::raw_defaults::DevelopDefaults>,
     /// The demosaic of the full-size decode and of its decode-cache key.
     pub demosaic: crate::camera_data::Demosaic,
+}
+/// What a photo in Develop was opened from, which belongs to the document, not
+/// to its pixels: only the loader sets it, from what the Library chose
+/// ([`crate::app::library::Library::develop_from`]).
+///
+/// An editable preview is a reduced image, but unlike the half-size decode,
+/// which a full-size decode replaces, it is final: nothing is decoded after it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum OpenedFrom {
+    #[default]
+    Original,
+    EditablePreview(EditablePreviewSource),
+}
+impl OpenedFrom {
+    /// What Develop calls a photo opened from its editable preview.
+    pub(crate) const EDITABLE_PREVIEW: &'static str = "Editable Preview";
+    /// What that means, on hover.
+    pub(crate) const EDITABLE_PREVIEW_DETAIL: &'static str = "Editing its editable preview: the original is offline. Edits are saved for the original and render from it once it is back and the photo is opened again. AI masks, AI Denoise, Fit Camera Look and Export need the original.";
+    /// The editable preview opened, if it was one.
+    pub(crate) fn editable_preview(&self) -> Option<&EditablePreviewSource> {
+        match self {
+            Self::Original => None,
+            Self::EditablePreview(source) => Some(source),
+        }
+    }
+}
+/// A photo's editable preview, as the catalog recorded it when the Library
+/// chose to open the photo from it. The file's name is made from `original`
+/// when the row is recorded (`catalog::editable_previews`), so the file is a
+/// copy of that original for as long as it is there.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct EditablePreviewSource {
+    /// The copy's file.
+    pub file: PathBuf,
+    /// The original's identity when the copy was built: what the photo's edit
+    /// is loaded and saved against while the original is absent.
+    pub original: crate::storage::Identity,
 }
 /// A photo to develop into the decode cache ahead of time, so opening it next
 /// skips decoding. It has its own cancel flag: the photo on screen finishing
@@ -326,22 +457,71 @@ pub(crate) struct Prefetch {
     pub cancel: Arc<AtomicBool>,
     pub demosaic: crate::camera_data::Demosaic,
 }
+/// The open photo's neighbour, to develop ahead of time ([`Loader::prefetch`]).
+/// Its inputs are captured as the photo starts opening and held here until the
+/// photo's first full-size render is done; then the job is handed over, once.
+/// Opening another photo, or quitting, cancels it wherever it is by then:
+/// waiting here, in the loader's mailbox, or decoding.
+#[derive(Default)]
+pub(crate) struct NeighbourPrefetch {
+    /// Shared with the job made for the photo now open.
+    cancel: Arc<AtomicBool>,
+    waiting: Option<Prefetch>,
+}
+impl NeighbourPrefetch {
+    /// A photo starts opening: the prefetch made for the last one is cancelled,
+    /// and `neighbour` (this photo's, when it has one) waits for this photo's
+    /// first full-size render, to be decoded with `demosaic`.
+    pub(crate) fn open(
+        &mut self,
+        neighbour: Option<PathBuf>,
+        demosaic: crate::camera_data::Demosaic,
+    ) {
+        self.cancel();
+        self.waiting = neighbour.map(|path| Prefetch {
+            path,
+            cancel: self.cancel.clone(),
+            demosaic,
+        });
+    }
+    /// The job to start now that the open photo's first full-size render is
+    /// done: `None` when it has been taken, was cancelled, or the photo has no
+    /// neighbour.
+    pub(crate) fn take(&mut self) -> Option<Prefetch> {
+        self.waiting.take()
+    }
+    /// Cancels the open photo's prefetch, waiting or handed over.
+    pub(crate) fn cancel(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        self.cancel = Default::default();
+        self.waiting = None;
+    }
+    /// The neighbour still waiting for the open photo's first full-size render.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> Option<&std::path::Path> {
+        self.waiting.as_ref().map(|job| job.path.as_path())
+    }
+}
 /// What is drawn over (or instead of) the rendered photo.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum Overlay {
+    /// A transient Film Effects light diagnostic.
+    Film(crate::develop::film::View),
     #[default]
     None,
     /// Visualize Spots with its threshold (0–1).
     Spots(f32),
-    /// Film-only diagnostics are rendered by the shared spatial effect stage.
-    Film(crate::develop::film::View),
-    /// The mask at this index of the recipe's masks, tinted with this colour and
+    /// The mask at this index of the recipe's masks, tinted with this color and
     /// opacity.
     Mask {
         index: usize,
         color: [u8; 3],
         opacity: f32,
     },
+    /// A Sharpening slider's grayscale view while it is held with Alt, in place
+    /// of the photo.
+    Sharpening(crate::develop::sharpening::SharpeningPreview),
 }
 impl Overlay {
     pub(in crate::app) fn film_view(self) -> crate::develop::film::View {
@@ -368,15 +548,34 @@ pub(crate) struct RenderJob {
     pub thumbnail: bool,
     /// Also return the shown pixels, for the white balance selector's loupe.
     pub samples: bool,
+    /// Also return the whole photo reduced for the vectorscope
+    /// ([`ScopeFrame`]), with every frame of it and with a 100% region's
+    /// whole-photo histogram.
+    pub scope: bool,
     pub overlay: Overlay,
+    /// The photo's AI Denoise source when the recipe renders it, as the job started.
+    pub ai: Option<crate::develop::AiSource>,
     /// Presented textures the viewport draws until this job's preview arrives.
     pub drawn: Vec<egui::TextureId>,
+    /// Also present the HDR master's preview, held to this display headroom: where
+    /// the viewport is due to show the master (`Editor::hdr_preview_due`).
+    pub hdr: Option<f32>,
+    /// Crop override for negative measurements while the Crop tool renders uncropped.
+    pub measure_crop: Option<crate::develop::MeasureCrop>,
 }
+/// A rendered frame of the whole photo as the vectorscope measures it: the finished
+/// SDR rendition, encoded sRGB without overlays or monitor profile, box-reduced to
+/// [`crate::app::develop::vectorscope::EDGE`] (`quality::reduced`, or the GPU's
+/// reduction of the presented frame). Shared, as one frame is kept by the renderer,
+/// the preview and the vectorscope's job.
+pub(crate) type ScopeFrame = Arc<crate::rendered::Rendered>;
+
 fn send(tx: &Sender<Event>, ctx: &egui::Context, event: Event) {
     let _ = tx.send(event);
     ctx.request_repaint();
 }
 
+pub(crate) mod editable_preview;
 mod latest;
 mod loader;
 #[cfg(test)]
@@ -389,5 +588,55 @@ pub(crate) use loader::Loader;
 pub(in crate::app) use reference::{ReferenceImage, ReferenceJob, Resolution, reference_loader};
 pub(crate) use renderer::Renderer;
 #[cfg(test)]
-pub(super) use renderer::holding;
-pub(super) use renderer::{RenderBackend, renderer_with_backend};
+pub(in crate::app) use renderer::holding;
+pub(in crate::app) use renderer::{RenderBackend, renderer_with_backend};
+
+#[cfg(test)]
+mod neighbour_prefetch_tests {
+    use super::NeighbourPrefetch;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn the_neighbour_is_handed_over_once() {
+        let mut ahead = NeighbourPrefetch::default();
+        assert!(ahead.take().is_none(), "nothing before a photo opens");
+        ahead.open(Some(PathBuf::from("b.arw")), Default::default());
+        assert_eq!(ahead.waiting(), Some(Path::new("b.arw")));
+        let job = ahead.take().expect("the neighbour, at the first render");
+        assert_eq!(job.path, Path::new("b.arw"));
+        assert!(!job.cancel.load(Ordering::Relaxed));
+        assert!(ahead.take().is_none(), "later renders start nothing");
+    }
+
+    /// Stale work: the job of a photo moved past must not decode, whether the
+    /// loader has it by then or not.
+    #[test]
+    fn opening_another_photo_cancels_the_last_one_s_neighbour() {
+        let mut ahead = NeighbourPrefetch::default();
+        ahead.open(Some(PathBuf::from("b.arw")), Default::default());
+        let handed_over = ahead.take().unwrap();
+        ahead.open(Some(PathBuf::from("c.arw")), Default::default());
+        assert!(handed_over.cancel.load(Ordering::Relaxed));
+        // Moved on again before this photo's first render: it never starts.
+        ahead.open(None, Default::default());
+        assert!(ahead.take().is_none());
+        // The job made next has a flag of its own.
+        ahead.open(Some(PathBuf::from("d.arw")), Default::default());
+        let next = ahead.take().unwrap();
+        assert!(!next.cancel.load(Ordering::Relaxed));
+        assert_eq!(next.path, Path::new("d.arw"));
+    }
+
+    #[test]
+    fn cancelling_stops_it_waiting_or_handed_over() {
+        let mut ahead = NeighbourPrefetch::default();
+        ahead.open(Some(PathBuf::from("b.arw")), Default::default());
+        ahead.cancel();
+        assert!(ahead.take().is_none());
+        ahead.open(Some(PathBuf::from("b.arw")), Default::default());
+        let job = ahead.take().unwrap();
+        ahead.cancel();
+        assert!(job.cancel.load(Ordering::Relaxed));
+    }
+}

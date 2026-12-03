@@ -3,7 +3,7 @@
 use crate::error::{Error, Result};
 use crate::info::RawInfo;
 use crate::sensor::Sensor;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// A RAW variant: a container with one encoding and layout of its sensor
 /// data. A file of a recognised container in a variant not listed here is
@@ -16,6 +16,10 @@ pub enum Variant {
     DngLosslessJpeg,
     /// DNG, Deflate-compressed (integer or floating point).
     DngDeflate,
+    /// DNG, lossy JPEG tiles (compression 34892): 8-bit DCT JPEG of linear
+    /// raw, as Adobe DNG Converter wrote lossy DNGs before JPEG XL and
+    /// Lightroom Classic writes DNGs of JPEGs.
+    DngLossyJpeg,
     /// DNG, uncompressed floating-point samples.
     DngUncompressedFloat,
     /// DNG, JPEG XL tiles (integer or floating point, lossless or lossy).
@@ -47,7 +51,7 @@ pub enum Variant {
     ArwUncompressed,
     /// Sony ARW, packed 12-bit samples.
     ArwPacked,
-    /// Sony ARW, lossless JPEG tiles of 2 × 2 colour cells.
+    /// Sony ARW, lossless JPEG tiles of 2 × 2 color cells.
     ArwLosslessJpeg,
     /// Sony ARW's small RAWs: lossless JPEG tiles of luma and chroma.
     ArwYcbcr,
@@ -162,11 +166,13 @@ pub enum Variant {
 }
 
 impl Variant {
+    /// A short name for the variant ("dng-ljpeg"), for messages.
     pub fn name(self) -> &'static str {
         match self {
             Variant::DngUncompressed => "dng-uncompressed",
             Variant::DngLosslessJpeg => "dng-ljpeg",
             Variant::DngDeflate => "dng-deflate",
+            Variant::DngLossyJpeg => "dng-lossy-jpeg",
             Variant::DngUncompressedFloat => "dng-float",
             Variant::DngJpegXl => "dng-jxl",
             Variant::DngVc5 => "dng-vc5",
@@ -265,6 +271,15 @@ pub(crate) enum Plan {
 /// Reads the header facts of the RAW file in `bytes`.
 pub(crate) fn open(bytes: &[u8]) -> Result<RawInfo> {
     let mut info = probe(bytes)?;
+    // A container saved as a TIFF is one a file named as a TIFF is asked
+    // about by its mark: one opened without the mark would be shown as its
+    // thumbnail under a `.tif` name.
+    debug_assert!(
+        !crate::saved_as_rendered::saved_as_tiff(&info)
+            || crate::may_be_raw_tiff(std::io::Cursor::new(bytes)),
+        "a {:?} without the mark `may_be_raw_tiff` looks for",
+        info.variant
+    );
     crate::names::apply(&mut info);
     if let Plan::Cr2(plan) = &info.plan {
         info.levels = crate::container::cr2::levels(&info, plan, bytes);
@@ -273,6 +288,49 @@ pub(crate) fn open(bytes: &[u8]) -> Result<RawInfo> {
     crate::geometry::camera_frame(&mut info, bytes);
     crate::color::apply(&mut info);
     Ok(info)
+}
+
+/// The longest value of a TIFF's directories read for [`header_parts`] where
+/// the container's reader names no parts of its own: names, rationals and
+/// small tables. Longer ones (maker notes, which may hold a preview; XMP;
+/// profiles) are read only where they are in the file's start or end.
+const SHORT_VALUE: u64 = 64 << 10;
+
+/// Where the file in `bytes` keeps what [`open`] reads beyond its start and
+/// end, as offset and length, for a file read in pieces (`partial`), by what
+/// is read of it so far: a part read may show where the next is, so this is
+/// asked again until it names nothing new. A RAF's, a CR3's and a CR2's
+/// readers name theirs; of any other TIFF, the directories followed and
+/// their short values, wherever the file keeps them (an older PEF's or SRW's
+/// and a Nikon 1's are megabytes in, after an image), and what a NEF's or an
+/// ORF's reader names besides. `None` when the container can't be read in
+/// pieces.
+pub(crate) fn header_parts(bytes: &[u8]) -> Option<Vec<(u64, u64)>> {
+    use crate::container::{arw, cr2, cr3, dng, nef, orf, pef, raf, tiff};
+    if raf::is_raf(bytes) {
+        return Some(raf::header_parts(bytes));
+    }
+    if cr3::is_cr3(bytes) {
+        return Some(cr3::header_parts(bytes));
+    }
+    if cr2::is_cr2(bytes) {
+        return cr2::header_parts(bytes);
+    }
+    let mut parts = tiff::parts(bytes, 0, SHORT_VALUE);
+    if let Some(t) = tiff::TiffFile::parse(bytes, 0) {
+        if t.ifds[0].has(50706) {
+            parts.extend(dng::header_parts(bytes, &t));
+        } else if arw::is_sony(&t) {
+            parts.extend(crate::vendor::sony::header_parts(&t));
+        } else if nef::is_nef(&t) {
+            parts.extend(nef::header_parts(&t));
+        } else if orf::is_orf(bytes, &t) {
+            parts.extend(orf::header_parts(t));
+        } else if pef::may_be_pef(&t) {
+            parts.extend(crate::vendor::pentax::header_parts(&t));
+        }
+    }
+    Some(parts)
 }
 
 /// The container's own reading of the file, names as the file writes them.
@@ -364,8 +422,8 @@ fn probe(bytes: &[u8]) -> Result<RawInfo> {
     // Files of a known non-RAW kind are not RAW whatever their size: JPEG
     // (without Broadcom's block), PNG, GIF, RIFF, PDF and ZIP.
     const NOT_RAW: [&[u8]; 7] = [
-        &[0xff, 0xd8, 0xff],
-        b"\x89PNG\r\n\x1a\n",
+        JPEG,
+        PNG,
         b"GIF87a",
         b"GIF89a",
         b"RIFF",
@@ -379,14 +437,33 @@ fn probe(bytes: &[u8]) -> Result<RawInfo> {
     crate::container::headerless::open(bytes).ok_or(Error::NotRaw)
 }
 
+/// A JPEG's first bytes: its start of image marker and the next marker's.
+const JPEG: &[u8] = &[0xff, 0xd8, 0xff];
+/// A PNG's signature.
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Whether a file starting with `head` may be a rendered file by
+/// [`is_rendered`], which then needs the whole file.
+pub(crate) fn may_be_rendered(head: &[u8]) -> bool {
+    head.starts_with(JPEG) || head.starts_with(PNG)
+}
+
+/// Whether the file in `bytes` is a JPEG or a PNG, and so no RAW: [`open`]
+/// says such a file is not RAW. A JPEG followed by Broadcom's raw block is a
+/// Raspberry Pi's RAW, not a rendered file.
+pub(crate) fn is_rendered(bytes: &[u8]) -> bool {
+    may_be_rendered(bytes) && !crate::container::brcm::is_brcm(bytes)
+}
+
 /// Decodes the sensor data `info` describes.
-pub(crate) fn decode(info: &RawInfo, bytes: &[u8], cancel: &AtomicBool) -> Result<Sensor> {
+pub(crate) fn decode(info: &RawInfo, bytes: &[u8], cancel: Cancel<'_>) -> Result<Sensor> {
     match (&info.plan, info.variant) {
         (
             Plan::Dng(plan),
             Variant::DngUncompressed
             | Variant::DngLosslessJpeg
             | Variant::DngDeflate
+            | Variant::DngLossyJpeg
             | Variant::DngUncompressedFloat
             | Variant::DngJpegXl,
         ) => crate::container::dng::decode(info, plan, bytes, cancel),
@@ -489,5 +566,37 @@ pub(crate) fn decode(info: &RawInfo, bytes: &[u8], cancel: &AtomicBool) -> Resul
             "{} with another container's plan",
             variant.name()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A JPEG or a PNG is a rendered file, which `open` says is not RAW.
+    /// A TIFF, a file of another kind or an empty one is not rendered.
+    #[test]
+    fn a_jpeg_or_png_is_rendered_and_not_raw() {
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 0, 16];
+        jpeg.extend(b"JFIF\0");
+        jpeg.resize(4096, 0);
+        let mut png = PNG.to_vec();
+        png.resize(4096, 0);
+        for bytes in [&jpeg[..], &png, JPEG] {
+            assert!(may_be_rendered(bytes));
+            assert!(is_rendered(bytes));
+            assert!(matches!(open(bytes), Err(Error::NotRaw)));
+        }
+        for bytes in [
+            &b"II*\0\x08\0\0\0"[..],
+            b"MM\0*\0\0\0\x08",
+            b"FUJIFILMCCD-RAW ",
+            b"GIF89a",
+            b"not a photo at all",
+            &[0xff, 0xd8],
+            b"",
+        ] {
+            assert!(!is_rendered(bytes), "{bytes:?}");
+        }
     }
 }

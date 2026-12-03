@@ -6,10 +6,10 @@ use super::recover_tests::{before, check};
 use super::tests::{Fault, Faulty, Fx, NoTrash, Op, bytes, crashes, fixture, results};
 use super::*;
 use crate::catalog::{Catalog, RootId};
-use crate::storage::fsops;
+use crate::fsops;
 use anyhow::Result;
+use rawmakase_cancel::Cancel;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 /// The fixture's root, and a second root `elsewhere/` beside it holding
 /// `files` (a name ending in `/` a folder with a photo `keep.dng`).
@@ -144,9 +144,11 @@ fn a_folder_moves_into_another_roots_root_folder() -> Result<()> {
 #[test]
 fn a_move_into_another_root_is_refused_where_a_move_within_one_would_be() -> Result<()> {
     let (mut fx, other, there) = two_roots(&["trips/day/", "busy/x.NEF"]);
-    // A folder of that name there, on disk and in the catalog.
-    let why = refusal(&fx, across(&fx, "day", other, "trips"));
-    assert!(why.contains("already there"), "{why}");
+    // A folder of that name there, on disk and in the catalog: it is
+    // merged with it, if the user chooses to.
+    let merging = fx.plan(across(&fx, "day", other, "trips"));
+    assert!(merging.is_empty());
+    assert_eq!(merging.summary().merges.len(), 1);
     // A missing catalog folder of that name there, or below it.
     std::fs::create_dir(there.join("gone"))?;
     fx.add_row(&there, "gone/day/below", "y.NEF");
@@ -223,14 +225,8 @@ fn scenario(fx: &mut Fx, op: FileOp, disk: &Faulty) -> (BatchId, Recovery) {
     let batch = plan.batch().clone();
     crashes(|| {
         drop(
-            execute::execute_with(
-                &mut fx.cat,
-                plan.confirm(),
-                &NoTrash,
-                &AtomicBool::new(false),
-                disk,
-            )
-            .unwrap(),
+            execute::execute_with(&mut fx.cat, plan.confirm(), &NoTrash, Cancel::NEVER, disk)
+                .unwrap(),
         );
     });
     fx.reopen();
@@ -301,7 +297,7 @@ fn every_failed_commit_of_a_move_into_another_root_is_finished_by_a_restart() ->
             &mut fx.cat,
             plan.confirm(),
             &NoTrash,
-            &AtomicBool::new(false),
+            Cancel::NEVER,
             &Faulty::default(),
         )?;
         assert!(
@@ -339,7 +335,7 @@ fn a_destination_root_relocated_since_planning_is_left_alone() -> Result<()> {
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &AtomicBool::new(false),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert!(

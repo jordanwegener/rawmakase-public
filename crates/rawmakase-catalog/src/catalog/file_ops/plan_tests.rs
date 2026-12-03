@@ -5,10 +5,11 @@ use super::tests::{FakeTrash, Faulty, NoTrash, bytes, fixture, results};
 use super::*;
 use crate::catalog::{Catalog, HistoryUpdate};
 use crate::export_settings::ExportOptions;
+use crate::fsops;
 use crate::model::recipe::Recipe;
 use crate::storage::Identity;
-use crate::storage::fsops;
 use anyhow::Result;
+use rawmakase_cancel::Cancel;
 
 fn moved(to: FolderId) -> ItemResult {
     ItemResult::Moved { to }
@@ -138,6 +139,7 @@ fn a_move_keeps_the_file_object_its_time_identity_edit_and_checksum() -> Result<
     fx.cat.save_edit(
         a,
         &source,
+        &crate::storage::Identity::read(&source)?,
         &Recipe::default(),
         &ExportOptions::default(),
         HistoryUpdate::Keep,
@@ -275,7 +277,7 @@ fn background_reads_between_plan_and_execute_strand_nothing() -> Result<()> {
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &Default::default(),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert_eq!(results(&outcome), [moved(to)]);
@@ -303,7 +305,7 @@ fn a_family_changed_by_another_connection_after_planning_is_left_alone() -> Resu
             &mut fx.cat,
             plan.confirm(),
             &NoTrash,
-            &Default::default(),
+            Cancel::NEVER,
             &Faulty::default(),
         )?;
         let done = match remove {
@@ -340,7 +342,8 @@ fn a_photo_removed_and_added_again_with_new_edits_is_refused() -> Result<()> {
         to: fx.logical(to),
     });
     // Another connection removes it and adds the same file again, under
-    // the same id (SQLite reuses the largest), with an edit of its own.
+    // the same id (as a release that reuses ids gives it), with an edit of
+    // its own.
     let other = Catalog::open(&fx.catalog)?;
     let row: (i64, String) = other.db_for_tests().query_row(
         "SELECT folder, original_path FROM photos WHERE id=?1",
@@ -356,7 +359,7 @@ fn a_photo_removed_and_added_again_with_new_edits_is_refused() -> Result<()> {
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &Default::default(),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert!(matches!(
@@ -382,7 +385,7 @@ fn a_destination_created_between_plan_and_execute_is_left_alone() -> Result<()> 
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &Default::default(),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert!(matches!(
@@ -411,6 +414,13 @@ fn a_destination_created_just_before_the_rename_is_never_replaced() -> Result<()
         }
         fn identity(&self, p: &std::path::Path) -> anyhow::Result<Identity> {
             self.0.identity(p)
+        }
+        fn settle_rename(
+            &self,
+            a: &std::path::Path,
+            b: &std::path::Path,
+        ) -> Result<(), fsops::FsError> {
+            self.0.settle_rename(a, b)
         }
         fn rename(&self, a: &std::path::Path, b: &std::path::Path) -> Result<(), fsops::FsError> {
             if b.ends_with("a.xmp") {
@@ -666,24 +676,143 @@ fn two_folders_over_one_directory_make_its_files_shared() -> Result<()> {
         root: fx.root_of(to),
         to: fx.logical(to),
     });
-    assert_eq!(plan.skipped()[0].reason, Skip::Refused(Refusal::Shared));
+    // The refusal names the other photo, so it can be found (#1027).
+    assert_eq!(
+        plan.skipped()[0].reason,
+        Skip::Refused(Refusal::Shared(alias.join("a.NEF")))
+    );
     // Or a duplicate row of the same file in its own folder.
     let mut fx = fixture(&["b.NEF", "sub/"]);
     let b = fx.photo("b.NEF");
     let root = fx.root.clone();
     fx.add_row(&root, "", "B.nef");
     let plan = fx.plan(FileOp::TrashPhotos { photos: vec![b] });
-    assert_eq!(plan.skipped()[0].reason, Skip::Refused(Refusal::Shared));
+    assert_eq!(
+        plan.skipped()[0].reason,
+        Skip::Refused(Refusal::Shared(root.join("B.nef")))
+    );
     Ok(())
 }
 
+/// A file with a second name outside the catalog isn't moved, and is
+/// refused as a hard link, not as another catalog photo's file (#1027).
 #[test]
-fn a_hard_linked_file_is_shared() -> Result<()> {
-    let fx = fixture(&["a.NEF"]);
+fn a_hard_linked_file_is_not_moved() -> Result<()> {
+    let fx = fixture(&["a.NEF", "sub/"]);
     let a = fx.photo("a.NEF");
     std::fs::hard_link(fx.root.join("a.NEF"), fx.dir.path().join("elsewhere.NEF"))?;
+    let to = fx.folder("sub");
+    let plan = fx.plan(FileOp::MovePhotos {
+        photos: vec![a],
+        root: fx.root_of(to),
+        to: fx.logical(to),
+    });
+    assert_eq!(plan.skipped()[0].reason, Skip::Refused(Refusal::HardLinked));
+    assert!(
+        !plan.skipped()[0].reason.to_string().contains("catalog"),
+        "{}",
+        plan.skipped()[0].reason
+    );
+    Ok(())
+}
+
+/// The Trash takes a photo whose file has another name outside the
+/// catalog, as Lightroom does, and leaves that name (#1027).
+#[test]
+fn a_hard_linked_file_goes_to_the_trash_and_its_other_name_stays() -> Result<()> {
+    let mut fx = fixture(&["a.NEF", "b.NEF"]);
+    let (a, b) = (fx.photo("a.NEF"), fx.photo("b.NEF"));
+    let elsewhere = fx.dir.path().join("elsewhere.NEF");
+    std::fs::hard_link(fx.root.join("a.NEF"), &elsewhere)?;
+    let trash = FakeTrash::new(&fx);
+    let outcome = fx.run(
+        FileOp::TrashPhotos { photos: vec![a] },
+        &trash,
+        &Faulty::default(),
+    );
+    assert_eq!(results(&outcome), [ItemResult::Trashed]);
+    assert_eq!(fx.rows().into_keys().collect::<Vec<_>>(), [b]);
+    assert!(!fx.root.join("a.NEF").exists());
+    assert_eq!(std::fs::read(&elsewhere)?, bytes("a.NEF"));
+    Ok(())
+}
+
+/// A catalog photo's file made another name of it after the plan, such
+/// as another master replaced by a hard link to it, keeps it out of the
+/// Trash: the run finds more names than were planned (#1027).
+#[test]
+fn a_name_added_to_a_hard_linked_file_after_the_plan_stops_its_trash() -> Result<()> {
+    let mut fx = fixture(&["a.NEF", "sub/b.NEF"]);
+    let (a, b) = (fx.photo("a.NEF"), fx.photo("sub/b.NEF"));
+    std::fs::hard_link(fx.root.join("a.NEF"), fx.dir.path().join("elsewhere.NEF"))?;
     let plan = fx.plan(FileOp::TrashPhotos { photos: vec![a] });
-    assert_eq!(plan.skipped()[0].reason, Skip::Refused(Refusal::Shared));
+    assert!(plan.skipped().is_empty(), "{:?}", plan.skipped());
+    std::fs::remove_file(fx.root.join("sub/b.NEF"))?;
+    std::fs::hard_link(fx.root.join("a.NEF"), fx.root.join("sub/b.NEF"))?;
+    let trash = FakeTrash::new(&fx);
+    let outcome = execute::execute_with(
+        &mut fx.cat,
+        plan.confirm(),
+        &trash,
+        Cancel::NEVER,
+        &Faulty::default(),
+    )?;
+    assert!(
+        matches!(&results(&outcome)[..], [ItemResult::Unchanged(Some(why))] if why.contains("changed since it was planned")),
+        "{:?}",
+        results(&outcome)
+    );
+    assert!(fx.root.join("a.NEF").is_file());
+    assert!(fx.rows().contains_key(&a) && fx.rows().contains_key(&b));
+    Ok(())
+}
+
+/// Another catalog photo's file that can't be looked at might be the
+/// hard-linked file's other name, so the photo stays and the refusal says
+/// which (#1027). A missing one can't be, and doesn't stop it.
+#[cfg(unix)]
+#[test]
+fn a_photo_that_cant_be_checked_keeps_a_hard_linked_file_out_of_the_trash() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fx = fixture(&["a.NEF", "locked/b.NEF", "gone.NEF"]);
+    let a = fx.photo("a.NEF");
+    std::fs::remove_file(fx.root.join("gone.NEF"))?;
+    std::fs::hard_link(fx.root.join("a.NEF"), fx.dir.path().join("elsewhere.NEF"))?;
+    let locked = fx.root.join("locked");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))?;
+    // Run as root, the folder is searched all the same.
+    let blocked = fsops::entry(&locked.join("b.NEF")).is_err();
+    let plan = fx.plan(FileOp::TrashPhotos { photos: vec![a] });
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755))?;
+    if !blocked {
+        return Ok(());
+    }
+    assert!(
+        matches!(&plan.skipped()[0].reason, Skip::Refused(Refusal::LinkUnchecked(p)) if p.ends_with("locked/b.NEF")),
+        "{:?}",
+        plan.skipped()
+    );
+    // With it readable, the missing photo doesn't stop it.
+    let plan = fx.plan(FileOp::TrashPhotos { photos: vec![a] });
+    assert!(plan.skipped().is_empty(), "{:?}", plan.skipped());
+    Ok(())
+}
+
+/// Unless another catalog photo, in another folder, is that file through
+/// its other name: the refusal names it (#1027).
+#[test]
+fn a_hard_linked_file_another_photo_is_stays_out_of_the_trash() -> Result<()> {
+    let mut fx = fixture(&["a.NEF"]);
+    let a = fx.photo("a.NEF");
+    let other = fx.dir.path().join("other");
+    std::fs::create_dir(&other)?;
+    std::fs::hard_link(fx.root.join("a.NEF"), other.join("copy.NEF"))?;
+    fx.add_row(&other, "", "copy.NEF");
+    let plan = fx.plan(FileOp::TrashPhotos { photos: vec![a] });
+    assert_eq!(
+        plan.skipped()[0].reason,
+        Skip::Refused(Refusal::Shared(other.join("copy.NEF")))
+    );
     Ok(())
 }
 
@@ -739,7 +868,7 @@ fn cancelling_stops_between_items() -> Result<()> {
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &cancel,
+        Cancel::new(&cancel),
         &Faulty::default(),
     )?;
     assert!(outcome.items.is_empty());
@@ -758,7 +887,7 @@ fn a_plan_runs_only_in_its_own_catalog() -> Result<()> {
         &mut other.cat,
         plan.confirm(),
         &NoTrash,
-        &Default::default(),
+        Cancel::NEVER,
         &Faulty::default(),
     );
     assert!(matches!(run, Err(FileOpError::WrongCatalog)));
@@ -779,7 +908,7 @@ fn the_outcome_reads_the_same_from_the_journal_afterwards() -> Result<()> {
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &Default::default(),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     fx.reopen();
@@ -823,7 +952,7 @@ fn a_sidecar_reader_appearing_after_planning_leaves_the_photo_alone() -> Result<
             &mut fx.cat,
             plan.confirm(),
             &NoTrash,
-            &Default::default(),
+            Cancel::NEVER,
             &Faulty::default(),
         )?;
         assert!(
@@ -853,7 +982,7 @@ fn a_destination_replaced_by_a_link_after_planning_is_not_followed() -> Result<(
         &mut fx.cat,
         plan.confirm(),
         &NoTrash,
-        &Default::default(),
+        Cancel::NEVER,
         &Faulty::default(),
     )?;
     assert!(matches!(
@@ -906,7 +1035,10 @@ fn a_second_row_naming_the_same_file_by_an_alias_makes_it_shared() -> Result<()>
         root: fx.root_id(),
         to: "sub".into(),
     });
-    assert_eq!(plan.skipped()[0].reason, Skip::Refused(Refusal::Shared));
+    assert_eq!(
+        plan.skipped()[0].reason,
+        Skip::Refused(Refusal::Shared(root.join("SS.NEF")))
+    );
     Ok(())
 }
 

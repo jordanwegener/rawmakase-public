@@ -43,7 +43,7 @@ fn run(fx: &mut Fx, op: FileOp) -> (Outcome, Cost) {
     let commits = Arc::new(AtomicUsize::new(0));
     let counted = commits.clone();
     fx.cat
-        .db_for_tests()
+        .db_mut_for_tests()
         .commit_hook(Some(move || {
             counted.fetch_add(1, Ordering::Relaxed);
             false
@@ -52,7 +52,7 @@ fn run(fx: &mut Fx, op: FileOp) -> (Outcome, Cost) {
     let disk = Faulty::default();
     let outcome = fx.run(op, &NoTrash, &disk);
     fx.cat
-        .db_for_tests()
+        .db_mut_for_tests()
         .commit_hook(None::<fn() -> bool>)
         .unwrap();
     let cost = Cost {
@@ -124,14 +124,14 @@ fn a_folders_photos_read_once_follow_the_transactions_own_moves() -> anyhow::Res
     use super::plan::{Folders, occupied, shared};
     use crate::catalog::db::sql;
     use crate::catalog::folder_sync::locate_folders;
-    use crate::storage::fsops;
+    use crate::fsops;
     use std::ffi::OsStr;
     let mut fx = fixture(&["a.NEF", "b.NEF", "sub/"]);
     let a = fx.photo("a.NEF");
     let copy = fx.cat.create_virtual_copy(a)?;
     let b = fx.photo("b.NEF");
     let sub = fx.folder("sub");
-    let computer = fx.cat.computer.id.clone();
+    let computer = fx.cat.opener.computer.id.clone();
     let folders = Folders::index(&fx.cat.db.snapshot(|s| locate_folders(s, &computer))?);
     let (root, below) = (fx.root.clone(), fx.root.join("sub"));
     let b_file = fsops::entry(&root.join("b.NEF"))?.id;

@@ -17,7 +17,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::nikon::{Coolpix, Curve, Notes};
-use std::sync::atomic::{AtomicBool, Ordering};
+use rawmakase_cancel::Cancel;
 
 /// Where a NEF's raw image is and how it is coded.
 #[derive(Clone, Debug)]
@@ -68,6 +68,21 @@ pub(crate) enum Layout {
 pub(crate) fn is_nef(t: &TiffFile) -> bool {
     t.text_upto(&t.ifds[0], 271, NAME_MAX)
         .is_some_and(|m| m.trim().to_ascii_uppercase().starts_with("NIKON"))
+}
+
+/// Where a NEF keeps what [`open`] reads beyond its directories, as offset
+/// and length in the file, for a file read in pieces (`partial`): the maker
+/// note and its PictureControlData values, plus the first four bytes of its
+/// sensor data, which say whether it is High Efficiency's JPEG XS.
+pub(crate) fn header_parts(t: &TiffFile) -> Vec<(u64, u64)> {
+    let mut parts = crate::vendor::nikon::header_parts(t);
+    if let Some((at, _)) = raw_directory(t)
+        .and_then(|raw| strips(t, &t.ifds[raw]).ok())
+        .and_then(|strips| strips.first().copied())
+    {
+        parts.push((at, 4));
+    }
+    parts
 }
 
 /// Reads a NEF's header facts.
@@ -171,6 +186,7 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
     }
     info.presets = notes.presets;
     info.lens_id = notes.lens_id;
+    info.lens_info = notes.lens_info;
     info.preview_space = notes.color_space;
     info.camera_look = notes.picture_control.clone();
     let inside =
@@ -295,12 +311,12 @@ fn strips(t: &TiffFile, ifd: &Ifd) -> Result<Vec<(u64, u64)>> {
         .collect())
 }
 
-/// The 2 × 2 colour filter from CFAPattern (red, green and blue as 0, 1, 2);
+/// The 2 × 2 color filter from CFAPattern (red, green and blue as 0, 1, 2);
 /// the usual red-first Bayer pattern when the file has none.
 fn cfa(t: &TiffFile, ifd: &Ifd) -> Result<Cfa> {
     let pattern = match t.bytes_of(ifd, 33422) {
         Some(p) if p.len() >= 4 && p[..4].iter().all(|&c| c < 3) => p[..4].to_vec(),
-        Some(_) => return Err(Error::Unsupported("NEF with a four-colour CFA".into())),
+        Some(_) => return Err(Error::Unsupported("NEF with a four-color CFA".into())),
         None => vec![0, 1, 1, 2],
     };
     Ok(crate::info::second_green(Cfa {
@@ -348,7 +364,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &NefPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let (width, height) = (plan.width as usize, plan.height as usize);
     let file = Bytes::new(
@@ -398,7 +414,7 @@ pub(crate) fn decode(
         }
         Variant::NefHighEfficiency => {
             let mut out = vec![0u16; crate::io::samples(plan.width, plan.height, 1)?];
-            nikon_he::decode_cancellable(&data, &mut out, width, height, width, cancel)?;
+            nikon_he::decode(&data, &mut out, width, height, width, cancel)?;
             (1, out)
         }
         Variant::NefUnpacked | Variant::NefPacked | Variant::NefPacked14 => {
@@ -412,7 +428,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels,
-        data: samples,
+        data: samples.into(),
         area: [left, top, info.width, info.height],
         black: plan.black,
         black_pattern: (0, 0, Vec::new()),
@@ -427,9 +443,9 @@ fn strip_data<'a>(
     file: &Bytes<'a>,
     strips: &[(u64, u64)],
     budget: u64,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<std::borrow::Cow<'a, [u8]>> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
     if let [(at, len)] = strips {
@@ -446,7 +462,7 @@ fn strip_data<'a>(
     out.try_reserve_exact(usize::try_from(total).map_err(|_| Error::TooLarge("NEF strips"))?)
         .map_err(|_| Error::TooLarge("NEF strips"))?;
     for (i, &(at, len)) in strips.iter().enumerate() {
-        if i % 64 == 0 && cancel.load(Ordering::Relaxed) {
+        if i % 64 == 0 && cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         out.extend_from_slice(file.slice(at, len)?);
@@ -460,13 +476,13 @@ fn uncompressed(
     width: usize,
     height: usize,
     plan: &NefPlan,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Vec<u16>> {
     let mut out = vec![0u16; crate::io::samples(width as u32, height as u32, 1)?];
     let bits = plan.bits;
     let mut words32 = Vec::new();
     for (y, row) in out.chunks_exact_mut(width).enumerate() {
-        if y % 64 == 0 && cancel.load(Ordering::Relaxed) {
+        if y % 64 == 0 && cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         // The stored row this row is.
@@ -539,6 +555,7 @@ fn uncompressed(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     /// A little-endian TIFF directory at `at` with its long values after it.
     fn directory(entries: &[(u16, u16, Vec<u8>)], at: usize) -> Vec<u8> {
@@ -696,8 +713,11 @@ pub(crate) mod tests {
         assert_eq!(info.cam_mul, [600. / 256., 1., 400. / 256., 1.]);
         // The crop starts on an even column, keeping its far edge.
         assert_eq!(info.frame, [2, 0, 2, 2]);
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.data, [2017, 2079, 2017, 3102, 2048, 2048, 2018, 2048]);
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
+        assert_eq!(
+            s.data.u16s(),
+            [2017, 2079, 2017, 3102, 2048, 2048, 2018, 2048]
+        );
         // BlackLevel is at 14 bits; the data at 12. White is Adobe's for
         // the Z 7's 12-bit files.
         assert_eq!((s.black, s.white), ([150; 4], 3880));
@@ -717,12 +737,12 @@ pub(crate) mod tests {
         plan.strips = vec![(at, 65_536); 1024];
         let cancel = AtomicBool::new(false);
         assert!(matches!(
-            crate::decode(&info, &file, &cancel),
+            crate::decode(&info, &file, Cancel::new(&cancel)),
             Err(Error::Corrupt(_))
         ));
         cancel.store(true, Ordering::Relaxed);
         assert_eq!(
-            crate::decode(&info, &file, &cancel).unwrap_err(),
+            crate::decode(&info, &file, Cancel::new(&cancel)).unwrap_err(),
             Error::Cancelled
         );
     }
@@ -738,9 +758,7 @@ pub(crate) mod tests {
                 let file = nef_in_strips("NIKON Z 7", 2, 10_000, bits, 34713, &[], &data, strips);
                 let info = crate::open(&file).unwrap();
                 assert_eq!(info.variant, variant);
-                crate::decode(&info, &file, &AtomicBool::new(false))
-                    .unwrap()
-                    .data
+                crate::decode(&info, &file, Cancel::NEVER).unwrap().data
             };
             assert_eq!(decode(1), decode(2), "{bits} bits");
         }
@@ -774,7 +792,7 @@ pub(crate) mod tests {
 
     #[test]
     fn high_efficiency_data_is_recognised_by_its_codestream() {
-        // A Z 9's, or a body LibRaw reads as Huffman-coded: the codestream's
+        // A Z 9's, or a body LibRaw read as Huffman-coded: the codestream's
         // start says what it is.
         for model in ["NIKON Z 9", "NIKON Z5_2"] {
             let stream = crate::codec::nikon_he::tests::blank_codestream(64, 64);
@@ -782,9 +800,9 @@ pub(crate) mod tests {
             let file = nef(model, 64, 64, 14, 34713, &note, &stream);
             let info = crate::open(&file).unwrap();
             assert_eq!(info.variant, Variant::NefHighEfficiency, "{model}");
-            let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
+            let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
             let value = crate::codec::nikon_he::tests::blank_value();
-            assert!(s.data.iter().all(|&v| v == value), "{model}");
+            assert!(s.data.u16s().iter().all(|&v| v == value), "{model}");
             // Adobe's white for both bodies' 14-bit files.
             assert_eq!((s.black, s.white), ([1008; 4], 15892));
         }
@@ -805,7 +823,7 @@ pub(crate) mod tests {
             white: 0,
         };
         let run = |data: &[u8], p: &NefPlan, width| {
-            uncompressed(data, width, 2, p, &AtomicBool::new(false)).unwrap()
+            uncompressed(data, width, 2, p, Cancel::NEVER).unwrap()
         };
         let data = [0x34, 0x12, 0xab, 0x56, 0x78, 0x9a];
         assert_eq!(
@@ -844,7 +862,7 @@ pub(crate) mod tests {
         groups.extend([0xff, 0x12, 0x30]);
         let mut p = plan(Layout::Groups, 12, 18, false);
         p.height = 1;
-        let out = uncompressed(&groups, 11, 1, &p, &AtomicBool::new(false)).unwrap();
+        let out = uncompressed(&groups, 11, 1, &p, Cancel::NEVER).unwrap();
         assert_eq!(out[10], 0x123);
     }
 
@@ -862,9 +880,9 @@ pub(crate) mod tests {
             (info.variant, info.sraw, info.balanced, info.cfa.is_none()),
             (Variant::NefSmallRaw, true, true, true)
         );
-        let s = crate::decode(&info, &file, &AtomicBool::new(false)).unwrap();
+        let s = crate::decode(&info, &file, Cancel::NEVER).unwrap();
         assert_eq!((s.channels, s.white, s.black), (4, 16383, [0; 4]));
-        assert_eq!(s.data[..4], [3214, 3214, 3214, 0]);
+        assert_eq!(s.data.u16s()[..4], [3214, 3214, 3214, 0]);
     }
 
     #[test]
@@ -872,14 +890,14 @@ pub(crate) mod tests {
         let file = huffman_nef();
         for len in 0..file.len() {
             if let Ok(info) = crate::open(&file[..len]) {
-                let _ = crate::decode(&info, &file[..len], &AtomicBool::new(false));
+                let _ = crate::decode(&info, &file[..len], Cancel::NEVER);
             }
         }
         let mut damaged = file.clone();
         for at in (8..file.len()).step_by(3) {
             damaged[at] ^= 0x5a;
             if let Ok(info) = crate::open(&damaged) {
-                let _ = crate::decode(&info, &damaged, &AtomicBool::new(false));
+                let _ = crate::decode(&info, &damaged, Cancel::NEVER);
             }
         }
     }

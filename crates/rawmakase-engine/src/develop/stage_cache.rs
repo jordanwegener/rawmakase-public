@@ -26,7 +26,10 @@ const BUDGET: usize = 512 << 20;
 pub(crate) struct StageCache {
     pub(crate) samples: Lru<SampleKey, Samples>,
     /// A photo's measurement copy (`Toned::measured`), per full-resolution image.
-    pub(crate) measured: Lru<Same<CameraImage>, CameraImage>,
+    pub(crate) measured: Lru<MeasuredKey, CameraImage>,
+    /// A photo's signed `MAX_EDGE` measurement copy (`Toned::signed_measured`), per
+    /// highlight-recovered image before noise reduction and retouching.
+    pub(crate) signed_measured: Lru<MeasuredKey, CameraImage>,
     /// The measured Texture's detail of a camera image, and the image with an amount.
     pub(crate) texture_detail: Lru<TextureKey, super::texture::TextureDetail>,
     pub(crate) textured: Lru<TextureKey, CameraImage>,
@@ -37,6 +40,38 @@ pub(crate) struct StageCache {
     /// The scene tone stage's measures of a measurement copy, shared with the renders
     /// that read them (`Toned::measures`).
     pub(crate) measures: Arc<MeasuresCache>,
+}
+impl StageCache {
+    /// Lets go of every entry made from an image that is gone: a photo the document
+    /// has left, a pyramid level of one, an image an edit replaced. Such an entry can
+    /// never be asked for again (its key names an image by identity), yet it stayed
+    /// until newer entries of its stage pushed it out, which a photo that doesn't use
+    /// the stage never makes: a 61-megapixel photo's Texture detail (526 MB) outlived
+    /// it for as long as the photos opened next had no Texture.
+    ///
+    /// An entry's value can be the image another entry is keyed by (the textured
+    /// image its samples are made from), so this goes round until nothing more goes.
+    pub(crate) fn forget_gone(&mut self) {
+        loop {
+            let mut gone = self.measured.forget_gone()
+                + self.signed_measured.forget_gone()
+                + self.texture_detail.forget_gone()
+                + self.textured.forget_gone()
+                + self.samples.forget_gone()
+                + self.masks.forget_gone();
+            if let Ok(mut measures) = self.measures.lock() {
+                gone += measures.forget_gone();
+            }
+            if gone == 0 {
+                break;
+            }
+        }
+    }
+}
+/// A cache key that names the image its entry was made from.
+pub(crate) trait Keyed {
+    /// Whether that image is gone, so the entry can never be asked for again.
+    fn gone(&self) -> bool;
 }
 /// The scene tone stage's measures (`pipeline::tone::photo_measures`) and, once a render
 /// needs it, the photo's haze (`pipeline::tone::photo_haze`), per measurement copy and
@@ -97,6 +132,15 @@ impl<K: PartialEq, V> Lru<K, V> {
             }
         }
     }
+    /// Removes the entries whose image is gone; how many went.
+    fn forget_gone(&mut self) -> usize
+    where
+        K: Keyed,
+    {
+        let before = self.entries.len();
+        self.entries.retain(|(key, ..)| !key.gone());
+        before - self.entries.len()
+    }
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
@@ -108,8 +152,27 @@ impl<K: PartialEq, V> Lru<K, V> {
     }
 }
 
-/// Identity of a shared value. Keys hold the value, so its address stays unique.
-pub(crate) struct Same<T>(pub(crate) Arc<T>);
+/// Identity of a shared value. Keys hold it weakly: its address stays unique while the
+/// key exists (the allocation outlives the last strong reference), but its pixels are
+/// freed once nothing else uses it, so an entry never keeps an image of an earlier edit
+/// alive (an AI Denoise blend per Amount, a retouched image per spot).
+pub(crate) struct Same<T>(std::sync::Weak<T>);
+impl<T> Same<T> {
+    pub(crate) fn of(value: &Arc<T>) -> Self {
+        Self(Arc::downgrade(value))
+    }
+    pub(crate) fn is(&self, value: &Arc<T>) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(value))
+    }
+    pub(crate) fn as_ptr(&self) -> *const T {
+        self.0.as_ptr()
+    }
+}
+impl<T> Keyed for Same<T> {
+    fn gone(&self) -> bool {
+        self.0.strong_count() == 0
+    }
+}
 impl<T> Clone for Same<T> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -117,19 +180,73 @@ impl<T> Clone for Same<T> {
 }
 impl<T> PartialEq for Same<T> {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        std::sync::Weak::ptr_eq(&self.0, &other.0)
     }
 }
 
-/// The recipe as the cached stages read it: the samples, and the photo's measures.
+/// Identity of an image kept solely on the GPU (no full-resolution CPU `CameraImage`),
+/// held weakly by cache keys so dropping the GPU buffer marks every stage keyed by it
+/// as gone.
+pub(crate) struct GpuImageTag;
+
+/// Weak identity of a camera image on either the CPU (`CameraImage`) or the GPU only
+/// (`GpuImageTag`). Keys never keep pixel buffers alive.
+#[derive(Clone, PartialEq)]
+pub(crate) enum ImageKey {
+    Cpu(Same<CameraImage>),
+    Gpu(Same<GpuImageTag>),
+}
+impl ImageKey {
+    pub(crate) fn cpu(image: &Arc<CameraImage>) -> Self {
+        Self::Cpu(Same::of(image))
+    }
+    pub(crate) fn gpu(tag: &Arc<GpuImageTag>) -> Self {
+        Self::Gpu(Same::of(tag))
+    }
+    pub(crate) fn is_cpu(&self, image: &Arc<CameraImage>) -> bool {
+        matches!(self, Self::Cpu(s) if s.is(image))
+    }
+    pub(crate) fn cpu_ptr(&self) -> Option<*const CameraImage> {
+        match self {
+            Self::Cpu(s) => Some(s.as_ptr()),
+            Self::Gpu(_) => None,
+        }
+    }
+}
+impl Keyed for ImageKey {
+    fn gone(&self) -> bool {
+        match self {
+            Self::Cpu(s) => s.gone(),
+            Self::Gpu(s) => s.gone(),
+        }
+    }
+}
+
+/// A measurement copy's key: the full-resolution image it is reduced from, and
+/// whether it carries the file's own lens shading
+/// ([`Recipe::file_lens_correction_left_out`], see `pipeline::measurement_source`).
+#[derive(Clone, PartialEq)]
+pub(crate) struct MeasuredKey {
+    pub(crate) image: ImageKey,
+    pub(crate) file_correction: bool,
+}
+impl Keyed for MeasuredKey {
+    fn gone(&self) -> bool {
+        self.image.gone()
+    }
+}
+
+/// The recipe as the cached stages read it: the samples, camera color, and the photo's
+/// measures.
 struct StageRecipes {
     samples: Recipe,
+    color: Recipe,
     measures: Recipe,
 }
-/// The recipe as the camera colour (S1: white balance, the profile's matrix and
-/// HueSatMap, Camera Calibration) reads it: the measures' fields, which hold them.
+/// The recipe as the camera color (S1: a negative's conversion, white balance, the
+/// profile's matrix and HueSatMap, Camera Calibration) reads it.
 pub(crate) fn color_recipe(r: &Recipe) -> Recipe {
-    stage_recipes(r).measures
+    stage_recipes(r).color
 }
 /// Splits `r` into what each cached stage reads. `Recipe` and `Effects` are taken
 /// apart without `..`, so adding a field to either is a compile error here until it is
@@ -137,12 +254,17 @@ pub(crate) fn color_recipe(r: &Recipe) -> Recipe {
 fn stage_recipes(r: &Recipe) -> StageRecipes {
     let Recipe {
         lens_builtin,
+        lens_file_correction,
         lens_profile,
         lens_profile_choice,
         lens_distortion,
         lens_vignetting,
         lens_manual_distortion,
         lens_ca,
+        // The film negative conversion renders first in the per-pixel stage, and the
+        // photo's measures read the positive it makes. The samples are of the camera
+        // image before it, and don't.
+        negative,
         crop,
         rotation,
         straighten,
@@ -155,6 +277,7 @@ fn stage_recipes(r: &Recipe) -> StageRecipes {
         upright,
         noise_luma,
         noise_chroma,
+        ai_denoise,
         effects,
         // White balance, the profile and the camera's exposure render in the per-pixel
         // stage, and the photo's measures read them (Temperature and Tint set the
@@ -196,11 +319,15 @@ fn stage_recipes(r: &Recipe) -> StageRecipes {
         sharpening_detail: _,
         sharpening_masking: _,
         masks: _,
+        // Not read by the cached stages: every render through them is SDR (an HDR
+        // edit renders its SDR rendition, `Recipe::resolved`), and the HDR master
+        // (`quality::render_hdr`) runs without the stage cache. HDR reads begin after
+        // the scene tone stage's measures, in the per-pixel stage.
+        hdr: _,
         // Not read when rendering: switched-off panels are bypassed before the stages
         // (see `Recipe::as_rendered`).
         panels: _,
         preset_name: _,
-        preset_settings: _,
         unknown: _,
     } = r;
     let Effects {
@@ -243,6 +370,44 @@ fn stage_recipes(r: &Recipe) -> StageRecipes {
         defringe: _,
         defringe_ranges: _,
     } = effects;
+    let color = Recipe {
+        negative: negative.clone(),
+        wb: *wb,
+        temperature: *temperature,
+        tint: *tint,
+        incremental_temperature: *incremental_temperature,
+        incremental_tint: *incremental_tint,
+        auto_white_balance: *auto_white_balance,
+        profile: profile.clone(),
+        profile_amount: *profile_amount,
+        camera_exposure: *camera_exposure,
+        effects: Effects {
+            calibration: *calibration,
+            shadow_tint: *shadow_tint,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // For a converted negative, measurements exclude pixels outside the crop so a
+    // cropped-out film holder does not bias tone, haze or contrast statistics.
+    let mut measures = color.clone();
+    if negative.is_some() {
+        measures.crop = *crop;
+        measures.rotation = *rotation;
+        measures.straighten = *straighten;
+        measures.constrain_crop = *constrain_crop;
+        measures.flip_x = *flip_x;
+        measures.flip_y = *flip_y;
+        measures.transform = *transform;
+        measures.upright = upright.clone();
+        measures.lens_builtin = *lens_builtin;
+        measures.lens_file_correction = *lens_file_correction;
+        measures.lens_profile = *lens_profile;
+        measures.lens_profile_choice = lens_profile_choice.clone();
+        measures.lens_distortion = *lens_distortion;
+        measures.lens_manual_distortion = *lens_manual_distortion;
+        measures.lens_ca = *lens_ca;
+    }
     StageRecipes {
         // Geometry, lens correction and noise reduction.
         samples: Recipe {
@@ -255,6 +420,7 @@ fn stage_recipes(r: &Recipe) -> StageRecipes {
             transform: *transform,
             upright: upright.clone(),
             lens_builtin: *lens_builtin,
+            lens_file_correction: *lens_file_correction,
             lens_profile: *lens_profile,
             lens_profile_choice: lens_profile_choice.clone(),
             lens_distortion: *lens_distortion,
@@ -263,6 +429,7 @@ fn stage_recipes(r: &Recipe) -> StageRecipes {
             lens_ca: *lens_ca,
             noise_luma: *noise_luma,
             noise_chroma: *noise_chroma,
+            ai_denoise: *ai_denoise,
             effects: Effects {
                 luma_detail: *luma_detail,
                 luma_contrast: *luma_contrast,
@@ -274,24 +441,10 @@ fn stage_recipes(r: &Recipe) -> StageRecipes {
             },
             ..Default::default()
         },
-        // White balance, the profile's colour and calibration, at the camera's exposure.
-        measures: Recipe {
-            wb: *wb,
-            temperature: *temperature,
-            tint: *tint,
-            incremental_temperature: *incremental_temperature,
-            incremental_tint: *incremental_tint,
-            auto_white_balance: *auto_white_balance,
-            profile: profile.clone(),
-            profile_amount: *profile_amount,
-            camera_exposure: *camera_exposure,
-            effects: Effects {
-                calibration: *calibration,
-                shadow_tint: *shadow_tint,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+        // The negative conversion, white balance, the profile's color and calibration,
+        // at the camera's exposure.
+        color,
+        measures,
     }
 }
 
@@ -302,20 +455,29 @@ pub(crate) struct MeasuresKey {
     copy: Same<CameraImage>,
     /// The copy without retouching, which the darkest level is measured on.
     unretouched: Option<Same<CameraImage>>,
+    /// The signed `MAX_EDGE` copy, which a raw photo's Contrast pivot is measured on.
+    signed: Option<Same<CameraImage>>,
     matrix: [[u32; 3]; 3],
     clip: [u32; 3],
     recipe: Recipe,
+}
+impl Keyed for MeasuresKey {
+    fn gone(&self) -> bool {
+        self.copy.gone()
+    }
 }
 impl MeasuresKey {
     pub(crate) fn new(
         copy: &Arc<CameraImage>,
         unretouched: Option<&Arc<CameraImage>>,
+        signed: Option<&Arc<CameraImage>>,
         r: &Recipe,
         camera: crate::develop::Camera,
     ) -> Self {
         Self {
-            copy: Same(copy.clone()),
-            unretouched: unretouched.map(|u| Same(u.clone())),
+            copy: Same::of(copy),
+            unretouched: unretouched.map(Same::of),
+            signed: signed.map(Same::of),
             matrix: camera.matrix.map(|row| row.map(f32::to_bits)),
             clip: camera.clip.map(f32::to_bits),
             recipe: stage_recipes(r).measures,
@@ -331,10 +493,15 @@ pub(crate) struct TextureKey {
     scale: u32,
     amount: u32,
 }
+impl Keyed for TextureKey {
+    fn gone(&self) -> bool {
+        self.image.gone()
+    }
+}
 impl TextureKey {
     pub(crate) fn new(image: &Arc<CameraImage>, scale: f32, amount: f32) -> Self {
         Self {
-            image: Same(image.clone()),
+            image: Same::of(image),
             scale: scale.to_bits(),
             amount: amount.to_bits(),
         }
@@ -343,11 +510,16 @@ impl TextureKey {
 /// Samples of an output region: geometry, lens correction and noise reduction.
 #[derive(PartialEq)]
 pub(crate) struct SampleKey {
-    image: Same<CameraImage>,
+    image: ImageKey,
     size: [u32; 2],
     region: [u32; 4],
     spread: u32,
     recipe: Recipe,
+}
+impl Keyed for SampleKey {
+    fn gone(&self) -> bool {
+        self.image.gone()
+    }
 }
 impl SampleKey {
     pub(crate) fn new(
@@ -357,8 +529,17 @@ impl SampleKey {
         region: [u32; 4],
         spread: f32,
     ) -> Self {
+        Self::for_image(ImageKey::cpu(&toned.image), r, g, region, spread)
+    }
+    pub(crate) fn for_image(
+        image: ImageKey,
+        r: &Recipe,
+        g: &Geometry,
+        region: [u32; 4],
+        spread: f32,
+    ) -> Self {
         Self {
-            image: Same(toned.image.clone()),
+            image,
             size: [g.width, g.height],
             region,
             spread: spread.to_bits(),
@@ -369,15 +550,23 @@ impl SampleKey {
 
 /// Mask weights of a region: where its samples come from, and the shapes of the
 /// masks that render (not their sliders, which apply later). Range components read
-/// the developed colours, so then the rest of the recipe counts too.
+/// the developed colors, so then the rest of the recipe counts too.
 #[derive(PartialEq)]
 pub(crate) struct MaskKey {
     samples: SampleKey,
     masks: Vec<(Vec<crate::model::masks::MaskComponent>, bool)>,
     recipe: Option<Recipe>,
+    /// Range masks read developed colors, which depend on `measure_crop` for negatives.
+    measure_crop: Option<crate::develop::MeasureCrop>,
+}
+impl Keyed for MaskKey {
+    fn gone(&self) -> bool {
+        self.samples.gone()
+    }
 }
 impl MaskKey {
-    pub(crate) fn new(
+    pub(crate) fn for_image(
+        image: ImageKey,
         toned: &Toned,
         r: &Recipe,
         g: &Geometry,
@@ -386,7 +575,7 @@ impl MaskKey {
         ranges: bool,
     ) -> Self {
         Self {
-            samples: SampleKey::new(toned, r, g, region, spread),
+            samples: SampleKey::for_image(image, r, g, region, spread),
             masks: r
                 .masks
                 .iter()
@@ -397,6 +586,9 @@ impl MaskKey {
                 masks: Vec::new(),
                 ..r.clone()
             }),
+            measure_crop: (ranges && r.negative.is_some())
+                .then_some(toned.measure_crop)
+                .flatten(),
         }
     }
 }
@@ -416,8 +608,21 @@ mod tests {
         };
         let changes = |r: &Recipe| stage_recipes(&base).samples != stage_recipes(r).samples;
         // (edit, changes the samples)
-        let cases: [(&str, Recipe, bool); 15] = [
+        let negative = Some(crate::model::negative::NegativeConversion::new(
+            crate::model::negative::FilmType::Colour,
+        ));
+        let cases: [(&str, Recipe, bool); 17] = [
             ("temperature", edit(&|r| r.temperature = 3000.), false),
+            (
+                "negative conversion",
+                edit(&|r| r.negative = negative.clone()),
+                false,
+            ),
+            (
+                "file's lens correction",
+                edit(&|r| r.lens_file_correction = false),
+                true,
+            ),
             ("lens vignetting", edit(&|r| r.lens_vignetting = 0.5), true),
             (
                 "manual vignetting",
@@ -450,7 +655,25 @@ mod tests {
         }
         // (edit, changes the photo's measures)
         let measures = |r: &Recipe| stage_recipes(&base).measures != stage_recipes(r).measures;
-        let cases: [(&str, Recipe, bool); 14] = [
+        let cases: [(&str, Recipe, bool); 16] = [
+            (
+                "negative conversion",
+                edit(&|r| r.negative = negative.clone()),
+                true,
+            ),
+            (
+                "film base",
+                edit(&|r| {
+                    r.negative =
+                        negative
+                            .clone()
+                            .map(|n| crate::model::negative::NegativeConversion {
+                                base: [0.9, 0.55, 0.3],
+                                ..n
+                            })
+                }),
+                true,
+            ),
             ("white balance", edit(&|r| r.wb = [1.2, 1., 0.8]), true),
             ("temperature", edit(&|r| r.temperature = 3000.), true),
             ("tint", edit(&|r| r.tint = 10.), true),
@@ -477,6 +700,44 @@ mod tests {
         ];
         for (name, r, changed) in cases {
             assert_eq!(measures(&r), changed, "{name}");
+        }
+        // With a negative conversion active, crop and geometry changes invalidate the
+        // photo's measures (so cropped-out film holders are excluded) without changing
+        // the per-pixel camera color recipe.
+        let mut neg_base = base.clone();
+        neg_base.negative = negative;
+        let neg_edit = |f: &dyn Fn(&mut Recipe)| {
+            let mut r = neg_base.clone();
+            f(&mut r);
+            r
+        };
+        for (name, r) in [
+            (
+                "negative crop",
+                neg_edit(&|r| r.crop = [0.1, 0.1, 0.9, 0.9]),
+            ),
+            ("negative straighten", neg_edit(&|r| r.straighten = 2.)),
+            ("negative rotation", neg_edit(&|r| r.rotation = 1)),
+            ("negative flip", neg_edit(&|r| r.flip_x = true)),
+            (
+                "negative transform",
+                neg_edit(&|r| r.transform.vertical = 0.2),
+            ),
+            (
+                "negative lens distortion",
+                neg_edit(&|r| r.lens_manual_distortion = -0.2),
+            ),
+        ] {
+            assert_ne!(
+                stage_recipes(&neg_base).measures,
+                stage_recipes(&r).measures,
+                "{name} changes measures"
+            );
+            assert_eq!(
+                color_recipe(&neg_base),
+                color_recipe(&r),
+                "{name} keeps camera color"
+            );
         }
     }
     #[test]
@@ -509,5 +770,62 @@ mod tests {
         );
         assert_eq!(lru.len(), ENTRIES);
         Ok(())
+    }
+    #[test]
+    fn mask_key_tracks_measure_crop_for_negative_range_masks() {
+        let im = Arc::new(CameraImage {
+            width: 32,
+            height: 24,
+            pixels: vec![[0.5; 3]; 32 * 24].into(),
+            metadata: Default::default(),
+            recovered: Default::default(),
+            hdr: Default::default(),
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+        });
+        let toned = |measure_crop| Toned {
+            image: im.clone(),
+            scale: 1.,
+            untextured: None,
+            measured: None,
+            unretouched: None,
+            signed_measured: None,
+            measures: None,
+            measure_crop,
+        };
+        let mut r = Recipe {
+            negative: Some(crate::model::negative::NegativeConversion::new(
+                crate::model::negative::FilmType::Colour,
+            )),
+            ..Default::default()
+        };
+        let g = Geometry::new(&im, &r, 0);
+        let region = [0, 0, g.width, g.height];
+        let a = Some(crate::develop::MeasureCrop {
+            crop: [0.1, 0.1, 0.9, 0.9],
+            constrain_crop: false,
+        });
+        let b = Some(crate::develop::MeasureCrop {
+            crop: [0.2, 0.2, 0.8, 0.8],
+            constrain_crop: false,
+        });
+        let key = ImageKey::cpu(&im);
+        assert!(
+            MaskKey::for_image(key.clone(), &toned(a), &r, &g, region, 0., true)
+                != MaskKey::for_image(key.clone(), &toned(b), &r, &g, region, 0., true),
+            "range mask on a negative must invalidate when measure_crop changes"
+        );
+        assert!(
+            MaskKey::for_image(key.clone(), &toned(a), &r, &g, region, 0., false)
+                == MaskKey::for_image(key.clone(), &toned(b), &r, &g, region, 0., false),
+            "non-range mask does not depend on measure_crop"
+        );
+        r.negative = None;
+        assert!(
+            MaskKey::for_image(key.clone(), &toned(a), &r, &g, region, 0., true)
+                == MaskKey::for_image(key, &toned(b), &r, &g, region, 0., true),
+            "positive photo range mask does not depend on measure_crop"
+        );
     }
 }

@@ -1,13 +1,13 @@
 //! Pairs of a photo's render and its embedded JPEG: which preview may be used,
-//! its colour, its alignment with the render and the pixels a fit may not learn
+//! its color, its alignment with the render and the pixels a fit may not learn
 //! from.
 use super::{PROXY_EDGE, RENDER_FACTOR, Refusal, Rgb, refuse};
 use crate::raster::PreviewSpace;
+use rawmakase_cancel::Cancel;
 use rawmakase_interop::exif::ColourFacts;
 use rawmakase_model::color::srgb_encode;
 use rayon::prelude::*;
 use serde::Serialize;
-use std::sync::atomic::AtomicBool;
 
 /// The largest camera-written JPEG preview, upright, as linear ProPhoto RGB.
 pub(super) struct Preview {
@@ -19,7 +19,7 @@ pub(super) struct Preview {
     pub space: &'static str,
 }
 
-/// The colour space an embedded preview's file states for it, and whether it is a DNG
+/// The color space an embedded preview's file states for it, and whether it is a DNG
 /// Adobe software wrote.
 struct Stated {
     adobe_dng: bool,
@@ -70,7 +70,7 @@ fn stated_space(path: &std::path::Path, raw: &crate::raw::Raw, bytes: &[u8]) -> 
             Some((PreviewSpace::AdobeRgb, "adobe-rgb"))
         }
         // Nikon writes no EXIF ColorSpace and Olympus "uncalibrated" for Adobe RGB:
-        // their maker notes say it.
+        // their maker notes say it. Google's HDR+ DNGs state none: theirs is sRGB.
         _ => match raw.maker_preview_space() {
             Some(crate::raw::MakerPreviewSpace::Srgb) => {
                 Some((PreviewSpace::Srgb, "srgb-maker-note"))
@@ -89,7 +89,7 @@ fn stated_space(path: &std::path::Path, raw: &crate::raw::Raw, bytes: &[u8]) -> 
 }
 
 /// The embedded preview of the RAW at `path`, upright, as linear ProPhoto RGB in the
-/// colour space its file states, whatever a fit would make of it; `None` when none is
+/// color space its file states, whatever a fit would make of it; `None` when none is
 /// stated, so it can only be taken as it is.
 pub(super) fn preview_pro(
     path: &std::path::Path,
@@ -107,7 +107,7 @@ pub(super) fn preview_pro(
 
 /// The preview of the RAW at `path`, or why it can't be used: not a JPEG (JPEG XL
 /// previews are Lightroom's), too small, written by Adobe software into a DNG (its
-/// preview is Adobe's render), or of a colour space the file does not state.
+/// preview is Adobe's render), or of a color space the file does not state.
 pub(super) fn preview(
     path: &std::path::Path,
     raw: &mut crate::raw::Raw,
@@ -128,7 +128,7 @@ pub(super) fn preview(
     }
     let (space, name) = stated
         .space()
-        .ok_or_else(|| refuse("The preview's colour space is not stated"))?;
+        .ok_or_else(|| refuse("The preview's color space is not stated"))?;
     let image = crate::raw::thumbnail(raw).map_err(|e| refuse(format!("{e:#}")))?;
     let (width, height) = image.dimensions();
     if width.max(height) < 2 * PROXY_EDGE {
@@ -217,6 +217,37 @@ pub(super) fn reduce(pixels: &[Rgb], width: u32, height: u32) -> (u32, u32, Vec<
         }
     }
     (w, h, out)
+}
+
+/// `pixels` of size `from` at size `to`, each pixel the one its centre falls in: a
+/// render a pixel or two off its stages' size, from its whole-pixel crop, is the same
+/// picture, and is brought to their size before it is reduced in their boxes.
+/// Reduced first, the boxes drop its last rows and the rest is stretched over them:
+/// a 16:9 frame came out 0.7% taller, a pixel off at its foot, and a look that
+/// matched the camera's was refused for it. `None` when the sizes differ by more
+/// than two proxy pixels: another picture.
+pub(super) fn to_size(
+    pixels: &[Rgb],
+    from: [u32; 2],
+    to: [u32; 2],
+) -> Option<std::borrow::Cow<'_, [Rgb]>> {
+    if from == to {
+        return Some(pixels.into());
+    }
+    if (0..2).any(|c| from[c].abs_diff(to[c]) > 2 * RENDER_FACTOR) {
+        return None;
+    }
+    let at = |i: u32, from: u32, to: u32| {
+        ((u64::from(i) * 2 + 1) * u64::from(from) / (2 * u64::from(to))) as u32
+    };
+    Some(
+        (0..to[1])
+            .flat_map(|y| (0..to[0]).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                pixels[(at(y, from[1], to[1]) * from[0] + at(x, from[0], to[0])) as usize]
+            })
+            .collect(),
+    )
 }
 
 /// The proxy of the camera input stage: valid pixels, and those a sample of which
@@ -355,6 +386,25 @@ fn sample(
     Sampled { pro, clipped }
 }
 
+/// The preview on a `width` × `height` grid of any size, where `alignment`, found at
+/// the proxy's size, puts it: NaN outside it.
+pub(super) fn sample_aligned(
+    p: &Preview,
+    [width, height]: [u32; 2],
+    alignment: &Alignment,
+) -> Vec<Rgb> {
+    let per_proxy = width.max(height) as f32 / PROXY_EDGE as f32;
+    sample(
+        p,
+        &Integral::new(p),
+        [width, height],
+        alignment.scale,
+        alignment.radial,
+        alignment.shift.map(|v| v * per_proxy),
+    )
+    .pro
+}
+
 /// Log luminance less its 5 × 5 mean: the detail two renders of one scene share
 /// whatever their tone curves.
 fn detail(lum: &[f32], width: u32, height: u32) -> Vec<f32> {
@@ -422,7 +472,7 @@ fn correlation(a: &[f32], b: &[f32], width: u32, [x0, y0, x1, y1]: [u32; 4]) -> 
 /// quadrant at `MIN_CORRELATION`, which also ends the search; else the centre at
 /// `MIN_CENTRE` and each quadrant at `MIN_QUADRANT`: a quadrant of sky
 /// or blurred background has little detail to correlate, and a few pixels off in it
-/// matter little to a colour fit, which the held-out tiles judge anyway. A fit that
+/// matter little to a color fit, which the held-out tiles judge anyway. A fit that
 /// also fits the matrix (`strict`) could bend it to wrong pairs: its quadrants must
 /// reach the centre's.
 const MIN_CORRELATION: f32 = 0.85;
@@ -436,7 +486,7 @@ pub(super) fn align(
     p: &Preview,
     proxy: &Proxy,
     strict: bool,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<(Sampled, Alignment), Refusal> {
     let (w, h) = (proxy.width, proxy.height);
     let ratio = (p.width as f32 / p.height as f32) / (w as f32 / h as f32);
@@ -641,6 +691,41 @@ pub(super) fn monochrome(target: &[Rgb], usable: &[bool]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// A shift found at the proxy's size lands in the same place of a larger grid.
+    #[test]
+    fn an_alignment_carries_to_a_larger_grid() {
+        let (w, h) = (960u32, 640u32);
+        let pro: Vec<Rgb> = (0..w * h)
+            .map(|i| [(i % w) as f32 / w as f32, (i / w) as f32 / h as f32, 0.5])
+            .collect();
+        let p = Preview {
+            width: w,
+            height: h,
+            clipped: vec![false; pro.len()],
+            pro,
+            space: "srgb",
+        };
+        let alignment = Alignment {
+            scale: 1.,
+            shift: [2., -1.],
+            ..Default::default()
+        };
+        let (gw, gh) = (480u32, 320u32);
+        let out = sample_aligned(&p, [gw, gh], &alignment);
+        // 480 is 2.5 proxy pixels each: 5 and -2.5 here, 10 and -5 in the preview.
+        let at = out[(100 * gw + 200) as usize];
+        assert!(
+            (at[0] - (200.5 * 2. - 10.) / w as f32).abs() < 2. / w as f32,
+            "{at:?}"
+        );
+        assert!(
+            (at[1] - (100.5 * 2. + 5.) / h as f32).abs() < 2. / h as f32,
+            "{at:?}"
+        );
+        assert!(out[0][0].is_nan(), "outside the JPEG");
+    }
 
     fn preview(width: u32, height: u32, f: impl Fn(u32, u32) -> f32) -> Preview {
         Preview {
@@ -674,8 +759,8 @@ mod tests {
     fn a_shifted_and_scaled_preview_is_found_where_it_is() {
         let p = preview(960, 640, |x, y| scene(x as f32 / 5., y as f32 / 5.));
         let proxy = proxy_of(&p, 192, 128, 1.02, [1., -2.]);
-        let (_, a) = align(&p, &proxy, false, &AtomicBool::new(false))
-            .unwrap_or_else(|e| panic!("{}", e.reason));
+        let (_, a) =
+            align(&p, &proxy, false, Cancel::NEVER).unwrap_or_else(|e| panic!("{}", e.reason));
         assert_eq!((a.scale, a.shift), (1.02, [1., -2.]), "{a:?}");
         assert!(a.regions.iter().all(|r| *r > 0.99), "{a:?}");
     }
@@ -693,8 +778,8 @@ mod tests {
             sensor_clipped: vec![false; (w * h) as usize],
             camera: bent.pro,
         };
-        let (_, a) = align(&p, &proxy, false, &AtomicBool::new(false))
-            .unwrap_or_else(|e| panic!("{}", e.reason));
+        let (_, a) =
+            align(&p, &proxy, false, Cancel::NEVER).unwrap_or_else(|e| panic!("{}", e.reason));
         assert_ne!(a.radial, [0., 0.], "{a:?}");
         assert!(a.regions.iter().all(|r| *r >= MIN_CORRELATION), "{a:?}");
     }
@@ -713,22 +798,22 @@ mod tests {
                 *q = q.map(|v| v * gain);
             }
         }
-        let (_, a) = align(&p, &proxy, false, &AtomicBool::new(false))
-            .unwrap_or_else(|e| panic!("{}", e.reason));
+        let (_, a) =
+            align(&p, &proxy, false, Cancel::NEVER).unwrap_or_else(|e| panic!("{}", e.reason));
         assert!(a.regions[0] >= MIN_CORRELATION, "{a:?}");
         assert!(
             a.regions[1] < MIN_CORRELATION && a.regions[1] > MIN_QUADRANT,
             "{a:?}"
         );
         // Not where the matrix is fitted to these pairs too.
-        assert!(align(&p, &proxy, true, &AtomicBool::new(false)).is_err());
+        assert!(align(&p, &proxy, true, Cancel::NEVER).is_err());
     }
 
     #[test]
     fn a_cancelled_search_stops() {
         let p = preview(960, 640, |x, y| scene(x as f32 / 5., y as f32 / 5.));
         let proxy = proxy_of(&p, 192, 128, 1., [0., 0.]);
-        let refused = align(&p, &proxy, false, &AtomicBool::new(true))
+        let refused = align(&p, &proxy, false, Cancel::new(&AtomicBool::new(true)))
             .err()
             .expect("cancelled");
         assert!(refused.reason.contains("cancelled"), "{}", refused.reason);
@@ -767,10 +852,10 @@ mod tests {
         let p = preview(960, 640, |x, y| scene(x as f32 / 5., y as f32 / 5.));
         let other = preview(960, 640, |x, y| scene(y as f32 / 3. + 40., x as f32 / 7.));
         let proxy = proxy_of(&other, 192, 128, 1., [0., 0.]);
-        assert!(align(&p, &proxy, false, &AtomicBool::new(false)).is_err());
+        assert!(align(&p, &proxy, false, Cancel::NEVER).is_err());
         let cropped = preview(900, 640, |x, y| scene(x as f32 / 5., y as f32 / 5.));
         let proxy = proxy_of(&p, 192, 128, 1., [0., 0.]);
-        let refused = align(&cropped, &proxy, false, &AtomicBool::new(false))
+        let refused = align(&cropped, &proxy, false, Cancel::NEVER)
             .err()
             .expect("refused");
         assert!(refused.reason.contains("aspect"), "{}", refused.reason);
@@ -790,7 +875,7 @@ mod tests {
         assert!(was_cut);
         assert_eq!([cut.width, cut.height], [720, 720]);
         let proxy = proxy_of(&cut, 128, 128, 1., [0., 0.]);
-        assert!(align(&cut, &proxy, false, &AtomicBool::new(false)).is_ok());
+        assert!(align(&cut, &proxy, false, Cancel::NEVER).is_ok());
         // The same aspect ratio is left alone.
         let p = preview(960, 640, |x, y| scene(x as f32, y as f32));
         assert!(!to_aspect(p, 192, 128).1);
@@ -821,6 +906,36 @@ mod tests {
         let s = sample(&p, &integral, [24, 16], 1., [0., 0.], [0., 0.]);
         let u = usable(&proxy, &s);
         assert!(u[8 * 24 + 11] && u[8 * 24 + 12]);
+    }
+
+    /// A render a row short of its stages: sized before the boxes, its foot lands
+    /// where theirs does, to a quarter of a proxy pixel (reduced first and stretched,
+    /// it is three quarters off).
+    #[test]
+    fn a_render_a_row_short_is_sized_before_it_is_reduced() {
+        let (w, full, short) = (768u32, 432u32, 431u32);
+        // One picture at both sizes: a ramp down the frame.
+        let picture = |h: u32| -> Vec<Rgb> {
+            (0..w * h)
+                .map(|i| [((i / w) as f32 + 0.5) / h as f32; 3])
+                .collect()
+        };
+        let (pw, rows, stages) = reduce(&picture(full), w, full);
+        let cut = picture(short);
+        let sized = to_size(&cut, [w, short], [w, full]).expect("a row short");
+        let (_, _, render) = reduce(&sized, w, full);
+        for y in [0, rows / 2, rows - 1] {
+            let i = (y * pw) as usize;
+            let off = (render[i][0] - stages[i][0]).abs() * rows as f32;
+            assert!(off < 0.25, "row {y}: {off} proxy pixels off");
+        }
+        // The same size is left as it is, and another picture's is no size of this one.
+        assert!(matches!(
+            to_size(&sized, [w, full], [w, full]),
+            Some(std::borrow::Cow::Borrowed(_))
+        ));
+        let other = picture(400);
+        assert!(to_size(&other, [w, 400], [w, full]).is_none());
     }
 
     #[test]

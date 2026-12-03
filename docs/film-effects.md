@@ -56,3 +56,12 @@ Grain uses each output axis's actual size relative to native geometry, including
 when a very thin image keeps one pixel on its short axis. Preview filtering
 integrates broad clumps through the same Lanczos3 footprint as reduced exports;
 unresolved finer bands use bounded statistical filtering.
+
+The 0.11 renderer applies film after sharpening and masked noise reduction, before
+legacy vignette and grain. SDR exports use their selected output primaries and
+encoding; HDR finishing uses ProPhoto primaries with an extended sRGB curve.
+Halation and Bloom retain HDR highlight headroom. Active film exports use CPU
+finishing; GPU decoding and earlier preview stages remain available. Film
+diagnostics are SDR views and are excluded from saved Library thumbnails.
+Active film also uses the SDR viewport fallback on HDR displays; HDR exports
+retain the HDR master.

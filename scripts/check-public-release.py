@@ -3,6 +3,7 @@
 from pathlib import Path
 import re
 import subprocess
+import tomllib
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +43,14 @@ def check():
     for name in ['LICENSE', 'THIRD_PARTY_NOTICES.txt', 'docs/provenance.md']:
         if not (ROOT / name).is_file():
             errors.append(f'Missing distribution notice: {name}')
+    notices = (ROOT / 'THIRD_PARTY_NOTICES.txt').read_text()
+    blocks = re.split(r'\n\n(?=[A-Za-z0-9_-]+ [0-9])', notices.split('LICENSE AND COPYRIGHT TEXTS', 1)[0])
+    for package in tomllib.loads((ROOT / 'Cargo.lock').read_text())['package']:
+        if 'source' not in package:
+            continue
+        name = f"{package['name']} {package['version']}"
+        if not any(block.startswith(name + '\n') and '\n  Cargo source: ' + package['source'] + '\n' in block + '\n' for block in blocks):
+            errors.append(f'Missing current dependency notice: {name}')
     if errors:
         raise SystemExit('\n'.join(errors))
     print('Public film source, preset and signing-material checks passed')

@@ -44,8 +44,9 @@ pub fn analysis_image(im: &CameraImage, r: &Recipe) -> (Vec<f32>, usize, usize) 
     let step = (iw.max(ih) as f32 / w.max(h) as f32).max(1.);
     let taps = (step.round() as usize).clamp(1, 4);
     let mut out = vec![0f32; w * h];
-    // Taps with no photo behind them (manual Distortion's white border), which render
-    // white; they are set to white once the white level is known.
+    // Taps with no photo behind them (manual Distortion's white border, a
+    // panorama's empty corners), which render white; they are set to white
+    // once the white level is known.
     let mut blank = vec![0u8; w * h];
     for y in 0..h {
         for x in 0..w {
@@ -60,6 +61,10 @@ pub fn analysis_image(im: &CameraImage, r: &Recipe) -> (Vec<f32>, usize, usize) 
                         continue;
                     }
                     let [sx, sy] = lens.as_ref().map_or([sx, sy], |l| l.forward(sx, sy));
+                    if im.empty_at(sx, sy) {
+                        blank[y * w + x] += 1;
+                        continue;
+                    }
                     // Clamped to the edge, as rendering samples.
                     sum += at(sx.max(0.) as usize, sy.max(0.) as usize);
                 }
@@ -493,7 +498,8 @@ pub fn straighten_angle(im: &CameraImage, r: &Recipe) -> Option<f32> {
     (angle.abs() <= 45.).then_some(angle)
 }
 
-/// Lightroom's rotations for each Upright mode, indexed by [`super::UprightMode::code`]:
+/// Lightroom's rotations for each Upright mode, indexed by
+/// [`UprightMode::code`](crate::model::transform::UprightMode::code):
 /// Level rolls, Vertical also tilts, Full also pans, Auto corrects part of the tilt and
 /// only a slight pan.
 pub fn rotations(v: &Vanishing) -> [Mat; 5] {
@@ -630,7 +636,8 @@ fn framing(g: Mat, width: f32, height: f32, level: bool) -> Mat {
 }
 
 /// Lightroom's Upright corrections for every mode, indexed by
-/// [`super::UprightMode::code`], as [`super::Upright::corrections`] stores them: forward
+/// [`UprightMode::code`](crate::model::transform::UprightMode::code), as
+/// [`Upright::corrections`](crate::model::transform::Upright::corrections) stores them: forward
 /// homographies in 0–1 coordinates of the photo as recorded. Guided needs guides drawn
 /// on the photo, so there is none for it.
 pub fn analyse(im: &CameraImage, r: &Recipe) -> Vec<[f32; 9]> {
@@ -890,6 +897,7 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
             recovered: Default::default(),
         };
         let r = Recipe {
@@ -925,6 +933,7 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
             recovered: Default::default(),
         }
     }

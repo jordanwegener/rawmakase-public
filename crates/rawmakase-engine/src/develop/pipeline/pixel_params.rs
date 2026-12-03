@@ -4,107 +4,172 @@
 use super::{Camera, CurveSet, Source, camera_stage};
 use crate::develop::local_tone::LocalToneMap;
 use crate::model::recipe::Recipe;
+use std::ops::Range;
 
-/// Named slots of the parameter array and their lengths. `wgsl_prelude` turns them into
-/// `P_*` index constants for the shader.
-const FIELDS: &[(&str, usize)] = &[
-    ("CAMERA", 9),
-    // `Camera::clip`, each channel's.
-    ("CAMERA_CLIP", 3),
-    ("WB", 3),
-    ("HUE", 5),
-    ("HUE2", 1),
-    ("HUE_WEIGHT", 1),
-    ("PROFILE_SCALE", 1),
-    ("CALIBRATION", 9),
-    ("SHADOW_TINT", 1),
-    ("EXPOSURE", 1),
-    // The scene tone stage's white curves (`GlobalTone::gpu_curves`), its default
-    // black and its blacks curve, or -1 each.
-    ("SCENE_WHITE", 1),
-    ("SCENE_DEFAULT_BLACK", 1),
-    ("SCENE_SHADOW_BLACK", 2),
-    ("SCENE_BLACKS", 1),
-    // For masks' Whites and Blacks: their curves (`gpu_mask_table`), or -1; and
-    // `GlobalTone::gpu_keys`.
-    ("SCENE_TABLES", 1),
-    ("SCENE_KEYS", 6),
-    // Dehaze and the level negative Dehaze's response is relative to
-    // (`SceneTone::dehaze_key`).
-    ("DEHAZE", 2),
-    // Positive Dehaze's haze (`scene_tone::Dehazing`): its density's table, or -1, the
-    // grid's size and scale, then the airlight at the render's Exposure.
-    ("HAZE", 5),
-    ("HAZE_AIR", 3),
-    ("LOOK", 5),
-    ("ENH", 5),
-    ("ENH_CURVE", 1),
-    ("TONE", 1),
-    ("TONE_COUNT", 1),
-    ("LOCAL", 1),
-    ("LOCAL_SIZE", 2),
-    ("LOCAL_SCALE", 2),
-    ("LOCAL_A", 3),
-    // The fine mean's offset into the grid (`local_tone::MapGrid::fine_at`).
-    ("LOCAL_FINE", 1),
-    ("SHADOWS", 4),
-    ("HIGHLIGHTS", 4),
-    // Positive Shadows' detail and region curves (as SHADOWS), and the regional level's
-    // grid or -1 (see `local_tone::LocalToneMap::lift`).
-    ("LIFT", 8),
-    // The photo's global rule at full strength: positive Shadows' and negative
-    // Highlights' curves (as SHADOWS), for masks (`local_tone::LocalToneMap::rule`).
-    ("RULE", 8),
-    ("LOCAL_REGION", 1),
-    ("BASIC", 1),
-    ("LEVELS", 3),
-    // The measured parametric curve's table, or -1 (see `parametric::ParametricCurve`).
-    ("PARAMETRIC_LUT", 1),
-    ("MASTER", 1),
-    ("REFINE_SATURATION", 1),
-    ("CHANNELS", 3),
-    ("MIXER", 1),
-    // `black_white::gray_grid`, or -1.
-    ("GRAY_GRID", 1),
-    // `ColorMixer::saturation_gray`: how far colors fade to their luminance.
-    ("SATURATION_GRAY", 1),
-    // `ColorMixer::gray_source`: its grid, or -1.
-    ("GRAY_SOURCE", 1),
-    // Point Color: table offset and number of swatches (see `point_color::params`).
-    ("POINT", 2),
-    // A look's RGB table: samples offset, dimensions, divisions, gamma, gamut and
-    // amount, then the matrices into its primaries and back.
-    ("RGB", 6),
-    ("RGB_INTO", 9),
-    ("RGB_BACK", 9),
-    // Color grading: gain tables and samples (see `color_grade::ColorGrade`).
-    ("GRADE", 2),
-    ("ADJUST", 1),
-    ("DEFRINGE", 2),
-    ("DEFRINGE_RANGES", 4),
-    // Masks (see `masks::local`): how many, weight words per pixel, their deltas.
-    ("MASKS", 1),
-    ("MASK_WORDS", 1),
-    ("MASK_DELTAS", 1),
-    ("EXPOSURE_EV", 1),
-    ("LOCAL_WB", 6),
-    ("LOCAL_TONE", 1),
-    // The masks' Contrast pivot.
-    ("LOCAL_PIVOT", 1),
-    ("LOCAL_FAMILIES", 1),
-    ("LOCAL_KEYS", 3),
-    ("GLOBAL_SH", 2),
-];
+/// Named slots of the parameter array and their ranges in it. `wgsl_prelude` turns them
+/// into `P_*` index constants for the shader.
+pub(crate) mod slot {
+    use crate::develop::slots::slots;
+
+    slots! {
+        CAMERA: 9,
+        // `Camera::clip`, each channel's.
+        CAMERA_CLIP: 3,
+        // A scanned negative's conversion (`negative::Inversion::gpu`): on, black &
+        // white, the film base's log2, the black point in base-2 units, the stretch,
+        // the white and the scale; 0 when off.
+        NEGATIVE: 17,
+        WB: 3,
+        HUE: 5,
+        HUE2: 1,
+        HUE_WEIGHT: 1,
+        PROFILE_SCALE: 1,
+        CALIBRATION: 9,
+        SHADOW_TINT: 1,
+        EXPOSURE: 1,
+        // The scene tone stage's white curves (`GlobalTone::gpu_curves`), its SDR
+        // negative-Whites L255 transfer, its default black and its blacks curve, or -1
+        // each.
+        SCENE_WHITE: 1,
+        SCENE_NEG_WHITES: 1,
+        SCENE_DEFAULT_BLACK: 1,
+        SCENE_SHADOW_BLACK: 2,
+        SCENE_BLACKS: 1,
+        // For masks' Whites and Blacks: their curves (`gpu_mask_table`), or -1; and
+        // `GlobalTone::gpu_keys`.
+        SCENE_TABLES: 1,
+        SCENE_KEYS: 6,
+        // A print's shoulder (`GlobalTone::gpu_shoulder`): its knee and curvature; 0
+        // without one.
+        SCENE_PRINT: 2,
+        // Global Dehaze slider amount (`SceneTone::dehaze`).
+        DEHAZE: 1,
+        // Dehaze's haze model (`scene_tone::Dehazing`): its density's table, or -1, the
+        // grid's size and scale, the airlight at the render's Exposure, and whether the
+        // haze is for an SDR rendered file (1) or RAW/HDR (0).
+        HAZE: 5,
+        HAZE_AIR: 3,
+        HAZE_RENDERED: 1,
+        LOOK: 5,
+        ENH: 5,
+        ENH_CURVE: 1,
+        // RAW SDR Saturation (applied before `LOOK`/`ENH`) and pre-tone-curve Vibrance
+        // grid offset (applied after `LOOK`/`ENH`, before `TONE`), or 0 / -1.
+        RAW_SATURATION: 1,
+        RAW_VIBRANCE: 1,
+        // An HDR master's look channel curves (`tone::LookChannels`): their samples,
+        // or -1 each.
+        ENH_CHANNELS: 3,
+        // The profile's tone curve: its points, and how many.
+        TONE: 1,
+        TONE_COUNT: 1,
+        // 1 when the SDR profile stage applies that curve, 0 for a print, which leaves
+        // it out (`CurveSet::print`).
+        PROFILE_TONE: 1,
+        // 1 for SDR rendered files using PV2012's profile tone operator, else 0.
+        RENDERED_TONE: 1,
+        LOCAL: 1,
+        LOCAL_SIZE: 2,
+        LOCAL_SCALE: 2,
+        LOCAL_A: 3,
+        SHADOWS: 3,
+        HIGHLIGHTS: 3,
+        // Combined global pixel-level contrast curve (`local_tone::LocalToneMap::pix`).
+        PIX: 3,
+        // Positive Clarity's base and pixel curves (`local_tone::LocalToneMap::clarity_pos`),
+        // and optional 1×1 local Laplacian base grid offset (`MapGrid::clarity_base_at`, or -1).
+        CLARITY_BASE: 3,
+        CLARITY_PIX: 3,
+        CLARITY_MAP: 1,
+        // The photo's global rule at full strength: the curves (as SHADOWS) of Shadows
+        // +100, Highlights −100, Shadows −100 and Highlights +100, for masks
+        // (`local_tone::LocalToneMap::rule`).
+        RULE: 12,
+        // Full-strength pixel-level contrast curves in `RULE`'s order, for masks
+        // (`local_tone::LocalToneMap::rule_pix`).
+        RULE_PIX: 12,
+        // How Shadows and Highlights act together, for masks (`local_tone_rule::Pair`):
+        // the four unit curves' extremes in `RULE`'s order, then Shadows' and Highlights'
+        // blend fractions for each sign combination, then the four uniform log2 shifts.
+        // All 0 without one: nothing is blended or shifted.
+        PAIR: 16,
+        BASIC: 1,
+        LEVELS: 3,
+        // The measured parametric curve's table, or -1 (see `parametric::curve`).
+        PARAMETRIC_LUT: 1,
+        MASTER: 1,
+        REFINE_SATURATION: 1,
+        CHANNELS: 3,
+        MIXER: 1,
+        // `black_white::gray_grid`, or -1.
+        GRAY_GRID: 1,
+        // `ColorMixer::saturation_gray`: how far colors fade to their luminance.
+        SATURATION_GRAY: 1,
+        // `ColorMixer::gray_source`: its grid, or -1.
+        GRAY_SOURCE: 1,
+        // Point Color: table offset and number of swatches (see `point_color::params`).
+        POINT: 2,
+        // A look's RGB table: samples offset, dimensions, divisions, gamma, gamut and
+        // amount, then the matrices into its primaries and back.
+        RGB: 6,
+        RGB_INTO: 9,
+        RGB_BACK: 9,
+        // Color grading: gain tables and samples (see `color_grade::ColorGrade`).
+        GRADE: 2,
+        ADJUST: 1,
+        DEFRINGE: 2,
+        DEFRINGE_RANGES: 4,
+        // Masks (see `masks::local`): how many, weight words per pixel, their deltas.
+        MASKS: 1,
+        MASK_WORDS: 1,
+        MASK_DELTAS: 1,
+        EXPOSURE_EV: 1,
+        LOCAL_WB: 6,
+        LOCAL_TONE: 1,
+        // The masks' Contrast pivot.
+        LOCAL_PIVOT: 1,
+        GLOBAL_SH: 2,
+        // An HDR master's (`pixel_params_hdr`): the Whites gains over log2 scene value
+        // (`GlobalTone::hdr_gains`) and the profile's HDR tone curve sampled over log2
+        // scene value (`hdr_tone_table`; -1 for an HDR profile, whose curve maps
+        // overrange-encoded values as it is), or -1 each for an SDR render.
+        HDR: 2,
+        // 1 for an HDR profile (`ProfileDynamicRange` 1), whose tables look up and whose
+        // curve maps overrange-encoded values (`camera_profiles::overrange`), else 0.
+        HDR_PROFILE: 1,
+        // An HDR master's look curve (`hdr_look::LookTone`): 0 without a look, 1 Lifted
+        // (until, lift), 2 Extended (slope, 0).
+        HDR_LOOK: 3,
+        // An HDR master's look channel curves, after the user's (`tone::LookChannels`):
+        // per channel as `HDR_LOOK`, all 0 where the curve is the identity; their samples
+        // are `ENH_CHANNELS`'.
+        HDR_LOOK_CHANNELS: 9,
+        // An HDR master's Contrast (`basic_tone::HdrContrast`): its table, or -1, the
+        // output at its top and the slope beyond.
+        HDR_CONTRAST: 3,
+        // An HDR master's tone curves (`tone::HdrCurves`): 1 when they apply, 1 when
+        // Levels do (from `LEVELS`), where the master curve's extension starts (white,
+        // or its last point left of white), its value there and slope beyond (its
+        // samples are `MASTER`'s; the parametric curve's `PARAMETRIC_LUT`), and 1 when
+        // its output is held above four stops over white (`hdr_curve::hold`).
+        HDR_CURVES: 6,
+        // An HDR master's channel curves (`tone::HdrCurves`), per channel: 1 when its
+        // curve applies (an identity curve leaves the channel alone), and where the
+        // curve's extension starts, its value there and slope beyond (its samples are
+        // `CHANNELS`').
+        HDR_CHANNELS: 12,
+        // An HDR master's color mixer (`ColorMixer::hdr_fading`): the fading Vibrance
+        // value factors of its changes' grid and of its gray source (one float a cell),
+        // then band Luminance's whole changes (three floats a cell), or -1 each; its grids are `MIXER`'s and `GRAY_SOURCE`'s, and black
+        // & white's `GRAY_GRID`.
+        HDR_MIXER: 4,
+    }
+}
 pub(crate) fn wgsl_prelude() -> String {
     use crate::develop::point_color::{CONSTANT_PARAMS, SWATCH_PARAMS};
-    let mut at = 0;
-    let fields: String = FIELDS
+    let fields: String = slot::ALL
         .iter()
-        .map(|(name, len)| {
-            let line = format!("const P_{name}: u32 = {at}u;\n");
-            at += len;
-            line
-        })
+        .map(|(name, range)| format!("const P_{name}: u32 = {}u;\n", range.start))
         .collect();
     use crate::develop::scene_tone::{
         MASK_VALUES, SLIDER_STEP, SLIDERS, T_FIRST, T_SAMPLES, T_STEP, U_FIRST, U_SAMPLES, U_STEP,
@@ -120,11 +185,48 @@ pub(crate) fn wgsl_prelude() -> String {
              const SCENE_U: vec3<f32> = vec3({U_FIRST:?}, {U_STEP:?}, {U_SAMPLES}.0);\n\
              const SCENE_S: vec3<f32> = vec3(-1.0, {SLIDER_STEP:?}, {SLIDERS}.0);\n\
              const MASK_VALUES = array<f32, {}>({});\n\
-             const LOCAL_FLOOR: f32 = {:?};\n",
+             const LOCAL_FLOOR: f32 = {:?};\nconst LAPLACIAN_SIGMA: f32 = {:?};\n\
+             const PAIR_SAME_POWER: f32 = {:?};\nconst PAIR_OPPOSITE_RATE: f32 = {:?};\n",
             MASK_VALUES.len(),
             MASK_VALUES.map(|v| format!("{v:?}")).join(", "),
-            crate::develop::local_tone::FLOOR
+            crate::develop::local_tone::FLOOR,
+            crate::develop::local_tone::LAPLACIAN_SIGMA,
+            crate::develop::local_tone_rule::PAIR_SAME_POWER,
+            crate::develop::local_tone_rule::PAIR_OPPOSITE_RATE
         )
+        + &{
+            use crate::develop::scene_tone::hdr_whites::{GRID, IDENTITY_FROM, SAMPLES};
+            let [first, step] = GRID;
+            format!(
+                "const SCENE_H: vec3<f32> = vec3({first:?}, {step:?}, {SAMPLES}.0);\n\
+                 const HDR_IDENTITY_FROM: f32 = {IDENTITY_FROM:?};\n\
+                 const HDR_TONE: vec3<f32> = vec3({:?}, {:?}, {}.0);\n\
+                 const LOOK_SLOPE: f32 = {:?};\nconst LOOK_BEND: f32 = {:?};\nconst LOOK_PEAK: f32 = {:?};\n\
+                 const HDR_CONTRAST_SAMPLES: f32 = {}.0;\nconst HDR_CONTRAST_TOP: f32 = {:?};\nconst HDR_CURVE_CEILING: f32 = {:?};\nconst HDR_CURVE_HOLD: f32 = {:?};\n\
+                 const HDR_MIX_VALUE: f32 = {:?};\nconst HDR_MIX_FADE: f32 = {:?};\nconst HDR_LUMINANCE_FADE: f32 = {:?};\nconst HDR_LUMINANCE_VALUE: f32 = {:?};\n\
+                 const HDR_LUMINANCE_DARKEN: f32 = {:?};\nconst HDR_LUMINANCE_DARKEN_FROM: f32 = {:?};\n\
+                 const HDR_LUMINANCE_LIFT: f32 = {:?};\nconst HDR_LUMINANCE_LIFT_FROM: f32 = {:?};\nconst HDR_LUMINANCE_LIFT_CURVE: f32 = {:?};\n",
+                HDR_TONE_FIRST,
+                HDR_TONE_STEP,
+                HDR_TONE_SAMPLES,
+                crate::camera_profiles::hdr_look::SLOPE,
+                crate::camera_profiles::hdr_look::BEND,
+                crate::camera_profiles::hdr_look::PEAK,
+                crate::develop::basic_tone::HDR_CONTRAST_SAMPLES,
+                crate::develop::basic_tone::HDR_CONTRAST_TOP,
+                crate::color::hdr_curve::CEILING,
+                crate::color::hdr_curve::HOLD,
+                crate::develop::color_mixer::HDR_VALUE,
+                crate::develop::color_mixer::HDR_FADE,
+                crate::develop::color_mixer::HDR_LUMINANCE_FADE,
+                crate::develop::color_mixer::HDR_LUMINANCE_VALUE,
+                crate::develop::color_mixer::HDR_LUMINANCE_DARKEN,
+                crate::develop::color_mixer::HDR_LUMINANCE_DARKEN_FROM,
+                crate::develop::color_mixer::HDR_LUMINANCE_LIFT,
+                crate::develop::color_mixer::HDR_LUMINANCE_LIFT_FROM,
+                crate::develop::color_mixer::HDR_LUMINANCE_LIFT_CURVE,
+            )
+        }
 }
 pub(crate) struct PixelParams {
     pub(crate) params: Vec<f32>,
@@ -133,51 +235,36 @@ pub(crate) struct PixelParams {
     /// without masks.
     pub(crate) weights: Vec<u32>,
     /// The Shadows/Highlights map's grids, which the shader reads from a buffer of their
-    /// own (`LOCAL_A`, `LOCAL_FINE` and `LOCAL_REGION` offsets into it; Clarity's into `tables`).
+    /// own (`LOCAL_A` offsets into it; Clarity's into `tables`).
     pub(crate) grid: Option<crate::develop::local_tone::MapGrid>,
-    /// The recipe as the camera colour reads it (`stage_cache::color_recipe`), when the
-    /// develop pass may keep that colour for its samples and reuse it while the stages
+    /// The recipe as the camera color reads it (`stage_cache::color_recipe`), when the
+    /// develop pass may keep that color for its samples and reuse it while the stages
     /// after it change (see `gpu::develop::Kept`). `None` computes it every time.
     pub(crate) color: Option<Recipe>,
 }
 impl PixelParams {
     /// Parameters of zeros but for `values`, without tables.
     #[cfg(test)]
-    pub(crate) fn with(values: &[(&str, &[f32])]) -> Self {
+    pub(crate) fn with(values: &[(Range<usize>, &[f32])]) -> Self {
         let mut p = Self {
-            params: vec![0.; FIELDS.iter().map(|f| f.1).sum()],
+            params: vec![0.; slot::HEADER],
             tables: Vec::new(),
             weights: Vec::new(),
             grid: None,
             color: None,
         };
-        for (name, v) in values {
-            p.set(name, v);
+        for (at, v) in values {
+            p.set(at.clone(), v);
         }
         p
     }
-    fn set(&mut self, name: &str, values: &[f32]) {
-        let mut at = 0;
-        for (field, len) in FIELDS {
-            if *field == name {
-                assert_eq!(values.len(), *len, "{name}");
-                self.params[at..at + len].copy_from_slice(values);
-                return;
-            }
-            at += len;
-        }
-        unreachable!("Unknown parameter {name}");
+    /// Sets the slot `at` (one of [`slot`]'s) to `values`, which must fill it.
+    fn set(&mut self, at: Range<usize>, values: &[f32]) {
+        self.params[at].copy_from_slice(values);
     }
-    /// The values of parameter `name`.
-    pub(crate) fn get(&self, name: &str) -> &[f32] {
-        let mut at = 0;
-        for (field, len) in FIELDS {
-            if *field == name {
-                return &self.params[at..at + len];
-            }
-            at += len;
-        }
-        unreachable!("Unknown parameter {name}");
+    /// The values of the slot `at` (one of [`slot`]'s).
+    pub(crate) fn get(&self, at: Range<usize>) -> &[f32] {
+        &self.params[at]
     }
     /// Appends a table and returns its offset as a parameter value.
     fn push(&mut self, values: impl IntoIterator<Item = f32>) -> f32 {
@@ -185,21 +272,175 @@ impl PixelParams {
         self.tables.extend(values);
         at as f32
     }
-    fn table(&mut self, name: &str, table: Option<&crate::camera_profiles::Table>) {
+    fn table(&mut self, at: Range<usize>, table: Option<&crate::camera_profiles::Table>) {
         let Some(t) = table else {
-            return self.set(name, &[-1., 0., 0., 0., 0.]);
+            return self.set(at, &[-1., 0., 0., 0., 0.]);
         };
-        let at = self.push(t.data().iter().flatten().copied());
+        let offset = self.push(t.data().iter().flatten().copied());
         let [a, b, c] = t.dims();
         self.set(
-            name,
-            &[at, a as f32, b as f32, c as f32, t.srgb() as u8 as f32],
+            at,
+            &[offset, a as f32, b as f32, c as f32, t.srgb() as u8 as f32],
         );
     }
 }
-/// Whether the GPU port renders this (resolved) recipe.
+/// Whether the GPU port renders this (resolved) recipe's SDR rendition. An HDR edit
+/// reaches it as its SDR rendition (`Recipe::resolved`), or as its master through
+/// [`pixel_params_hdr`]. An HDR profile's 3D tables, which look up overrange-encoded
+/// values (`CameraProfile::camera_color`), render on the CPU.
 pub(crate) fn supported(r: &Recipe) -> bool {
-    r.profile.is_some()
+    r.profile.as_ref().is_some_and(|p| !p.is_hdr())
+        && !r.hdr.is_active()
+        // The SDR rendition's sliders render on the CPU.
+        && crate::develop::sdr_rendition::SdrRenditionTone::new(&r.hdr.sdr).is_none()
+}
+/// Whether the GPU port renders the HDR master of this recipe (resolved with HDR on,
+/// `Recipe::resolved_hdr`) of a photo with `metadata`: one whose master renders
+/// (`model::hdr::check_resolved_recipe`): what the SDR port samples (Texture's image among it), an
+/// ordinary profile's tables and HDR tone curve, an HDR profile's overrange-encoded ones, a look's table and curve
+/// (`CameraProfile::finish_hdr`), then Contrast, the tone curves and the color stage
+/// (`tone::HdrFinish`). An HDR file's master renders from the pseudo-scene of its
+/// light with its own recipe (`quality::hdr_file_recipe`), as `render_hdr` renders
+/// it; `PreviewRenderer::render_hdr_file` gives the port nothing else of one. Other
+/// rendered files have no master.
+pub(crate) fn supported_hdr(r: &Recipe, metadata: &crate::camera_data::Metadata) -> bool {
+    r.hdr.is_active()
+        && !r.effects.film.active()
+        && (metadata.hdr_source.is_some() || !metadata.is_rendered())
+        // The post-crop vignette and grain of a master render on the CPU only.
+        && r.effects.grain == 0.
+        && r.effects.vignette == 0.
+        // So does its Defringe, which reads the luminance around each pixel.
+        && r.effects.defringe == [0.; 2]
+        // A master with masks renders on the CPU only.
+        && !r.masks.iter().any(crate::model::masks::MaskGroup::is_active)
+        // So does its Point Color.
+        && r.point_colors.is_empty()
+        // `r` is resolved: its look's settings are its own already.
+        && crate::model::hdr::check_resolved_recipe(r).is_ok()
+        && r.profile.as_ref().is_some_and(|p| p.hdr_tone().is_ok())
+}
+/// The HDR tone curve's samples over log2 scene value: from 2^-16, a 32nd of a stop
+/// apart, to 2^12. Below the first the curve is linear; above the last it goes on
+/// with the last samples' slope in log2–log2, where the measured extension is a power.
+const HDR_TONE_FIRST: f32 = -16.;
+const HDR_TONE_STEP: f32 = 1. / 32.;
+const HDR_TONE_SAMPLES: usize = 28 * 32 + 1;
+/// log2 of `profile`'s HDR tone curve (`tone`) at [`HDR_TONE_FIRST`] and every
+/// [`HDR_TONE_STEP`] after it, for `develop.wgsl`'s `hdr_curve`.
+fn hdr_tone_table(
+    tone: &crate::camera_profiles::hdr_tone::HdrTone,
+    points: &[[f32; 2]],
+) -> impl Iterator<Item = f32> {
+    (0..HDR_TONE_SAMPLES).map(move |k| {
+        let x = (HDR_TONE_FIRST + k as f32 * HDR_TONE_STEP).exp2();
+        tone.evaluate(points, x).max(f32::MIN_POSITIVE).log2()
+    })
+}
+/// Parameters for the per-pixel stage of `im`'s HDR master with the recipe `r`
+/// (resolved with HDR on), or `None` when the GPU port does not cover it
+/// ([`supported_hdr`]). The pass writes the master before its limit: linear
+/// ProPhoto, 1 = graphics white, not negative, as `CurveSet`'s `HdrFinish` does.
+pub(crate) fn pixel_params_hdr(im: Source, r: &Recipe) -> Option<PixelParams> {
+    if !supported_hdr(r, &im.metadata) {
+        return None;
+    }
+    let profile = r.profile.as_ref()?;
+    let tone = profile.hdr_tone().ok()?;
+    let camera = camera_stage(&im.metadata, r);
+    let lut = CurveSet::for_image(im, r, camera, false);
+    let gains: Vec<f32> = lut.scene.global.hdr_gains()?.to_vec();
+    let finish = lut.hdr.as_ref()?.gpu();
+    let contrast = finish
+        .contrast
+        .map(|(table, top, slope)| (table.to_vec(), top, slope));
+    let curves = finish.curves;
+    let channels = finish.channels;
+    let look = finish
+        .look
+        .map(|(curves, tones)| (Box::new(curves.clone()), tones));
+    let fading = lut
+        .mixer
+        .as_ref()
+        .and_then(|m| m.hdr_fading())
+        .map(|[grid, source]| {
+            let flat = |l: &Option<Vec<[f32; 3]>>| l.as_ref().map(|l| l.as_flattened().to_vec());
+            [grid.vibrance.clone(), source.vibrance.clone()]
+                .map(Some)
+                .into_iter()
+                .chain([flat(&grid.luminance), flat(&source.luminance)])
+                .collect::<Vec<_>>()
+        });
+    let mut p = fill(r, lut, camera)?;
+    let fading: [f32; 4] = match fading {
+        Some(grids) => {
+            let mut slots = [-1.; 4];
+            for (slot, grid) in slots.iter_mut().zip(grids) {
+                if let Some(grid) = grid {
+                    *slot = p.push(grid);
+                }
+            }
+            slots
+        }
+        None => [-1.; 4],
+    };
+    p.set(slot::HDR_MIXER, &fading);
+    let contrast = match contrast {
+        Some((table, top, slope)) => [p.push(table), top, slope],
+        None => [-1., 0., 0.],
+    };
+    p.set(slot::HDR_CONTRAST, &contrast);
+    let curves = match curves {
+        Some(c) => match c.master {
+            Some(([start, value, slope], holds)) => [
+                1.,
+                c.levels as u8 as f32,
+                start,
+                value,
+                slope,
+                holds as u8 as f32,
+            ],
+            None => [1., c.levels as u8 as f32, -1., 0., 0., 0.],
+        },
+        None => [0.; 6],
+    };
+    p.set(slot::HDR_CURVES, &curves);
+    // Per channel: 1 when its curve applies, where its extension starts, its value
+    // there and slope beyond.
+    let channels: [f32; 12] = match channels {
+        Some(curves) => std::array::from_fn(|i| match curves[i / 4] {
+            Some([start, value, slope]) => [1., start, value, slope][i % 4],
+            None => 0.,
+        }),
+        None => [0.; 12],
+    };
+    p.set(slot::HDR_CHANNELS, &channels);
+    let gains = p.push(gains);
+    // An HDR profile's curve is applied as it is, on encoded values (`hdr_finish`).
+    let curve = match tone {
+        crate::camera_profiles::hdr_tone::HdrTone::Overrange => -1.,
+        _ => p.push(hdr_tone_table(
+            &tone,
+            profile.gpu_tables(r.temperature).tone,
+        )),
+    };
+    p.set(slot::HDR, &[gains, curve]);
+    use crate::camera_profiles::hdr_look::LookTone;
+    let tone = |t: Option<LookTone>| match t {
+        None => [0., 0., 0.],
+        Some(LookTone::Lifted { until, lift }) => [1., until, lift],
+        Some(LookTone::Extended { slope }) => [2., slope, 0.],
+    };
+    p.set(slot::HDR_LOOK, &tone(profile.hdr_look()));
+    // The look's channel curves follow the user's (`tone::LookChannels`).
+    if let Some((curves, tones)) = look {
+        let samples = curves
+            .each_ref()
+            .map(|c| p.push(c.values().iter().copied()));
+        p.set(slot::ENH_CHANNELS, &samples);
+        p.set(slot::HDR_LOOK_CHANNELS, tones.map(tone).as_flattened());
+    }
+    Some(p)
 }
 /// Parameters for `im`'s per-pixel stage with the resolved recipe `r`, or `None` when
 /// the GPU port does not cover it.
@@ -221,48 +462,65 @@ fn masks_need_map(r: &Recipe) -> bool {
         .any(|m| m.is_active() && (m.adjust.shadows != 0. || m.adjust.highlights != 0.))
 }
 fn set_local(p: &mut PixelParams, local: &LocalToneMap) {
-    p.set("LOCAL", &[1.]);
-    p.set("LOCAL_KEYS", &local.keys);
-    p.set("LOCAL_SIZE", &[local.width as f32, local.height as f32]);
-    p.set("LOCAL_SCALE", &local.scale);
+    p.set(slot::LOCAL, &[1.]);
+    p.set(slot::LOCAL_SIZE, &[local.width as f32, local.height as f32]);
+    p.set(slot::LOCAL_SCALE, &local.scale);
     let grid = local.grid();
     let clarity = match &local.clarity {
         Some(c) => p.push(c.values()),
         None => -1.,
     };
-    p.set("LOCAL_A", &[0., grid.cells() as f32, clarity]);
-    p.set("LOCAL_FINE", &[grid.fine_at() as f32]);
     p.set(
-        "LOCAL_REGION",
-        &[grid.region_at().map_or(-1., |at| at as f32)],
+        slot::LOCAL_A,
+        &[0., grid.guided_at().map_or(-1., |at| at as f32), clarity],
+    );
+    p.set(
+        slot::CLARITY_MAP,
+        &[grid.clarity_base_at().map_or(-1., |at| at as f32)],
     );
     p.grid = Some(grid);
     let mut curve = |c: Option<&crate::develop::local_tone::Curve>| match c {
-        // The table, then its tail (`local_curve` reads it after the 48 columns).
-        Some(c) => [
-            p.push(c.table.into_iter().chain([c.tail])),
-            c.key,
-            c.lo,
-            c.hi,
-        ],
-        None => [-1., 0., 0., 0.],
+        Some(c) => [p.push(c.table), c.lo, c.hi],
+        None => [-1., 0., 0.],
     };
     let shadows = curve(local.shadows.as_ref());
     let highlights = curve(local.highlights.as_ref());
-    let [detail, region] = match &local.lift {
-        Some([d, r]) => [curve(Some(d)), curve(Some(r))],
+    let pix = curve(local.pix.as_ref());
+    let [clarity_base, clarity_pix] = match &local.clarity_pos {
+        Some([cb, cp]) => [curve(Some(cb)), curve(Some(cp))],
         None => [curve(None), curve(None)],
     };
-    let [rule_s, rule_h] = [curve(local.rule[0].as_ref()), curve(local.rule[1].as_ref())];
-    p.set("SHADOWS", &shadows);
-    p.set("HIGHLIGHTS", &highlights);
-    p.set("LIFT", &[detail, region].concat());
-    p.set("RULE", &[rule_s, rule_h].concat());
+    let rule: Vec<f32> = local
+        .rule
+        .iter()
+        .flat_map(|unit| curve(unit.as_ref()))
+        .collect();
+    let rule_pix: Vec<f32> = local
+        .rule_pix
+        .iter()
+        .flat_map(|unit| curve(unit.as_ref()))
+        .collect();
+    p.set(slot::SHADOWS, &shadows);
+    p.set(slot::HIGHLIGHTS, &highlights);
+    p.set(slot::PIX, &pix);
+    p.set(slot::CLARITY_BASE, &clarity_base);
+    p.set(slot::CLARITY_PIX, &clarity_pix);
+    p.set(slot::RULE, &rule);
+    p.set(slot::RULE_PIX, &rule_pix);
+    if let Some(pair) = &local.pair {
+        let values: Vec<f32> = pair
+            .extremes
+            .into_iter()
+            .chain(pair.fractions.into_iter().flatten())
+            .chain(pair.shifts)
+            .collect();
+        p.set(slot::PAIR, &values);
+    }
 }
 fn set_rgb_table(p: &mut PixelParams, look: Option<&crate::camera_profiles::RgbLook>) {
     use crate::camera_profiles::{Dimensions, Gamut};
     let Some(look) = look else {
-        return p.set("RGB", &[-1., 0., 0., 0., 0., 0.]);
+        return p.set(slot::RGB, &[-1., 0., 0., 0., 0., 0.]);
     };
     let t = look.table();
     let at = p.push(t.samples().iter().flatten().copied());
@@ -275,7 +533,7 @@ fn set_rgb_table(p: &mut PixelParams, look: Option<&crate::camera_profiles::RgbL
         Gamut::Extend => 1.,
     };
     p.set(
-        "RGB",
+        slot::RGB,
         &[
             at,
             dimensions,
@@ -286,36 +544,48 @@ fn set_rgb_table(p: &mut PixelParams, look: Option<&crate::camera_profiles::RgbL
         ],
     );
     let [into, back] = t.matrices();
-    p.set("RGB_INTO", into.as_flattened());
-    p.set("RGB_BACK", back.as_flattened());
+    p.set(slot::RGB_INTO, into.as_flattened());
+    p.set(slot::RGB_BACK, back.as_flattened());
 }
 fn fill(r: &Recipe, lut: CurveSet, camera: Camera) -> Option<PixelParams> {
     let profile = r.profile.as_ref()?;
-    let len = FIELDS.iter().map(|f| f.1).sum();
+    // A rendered file's conversion reads its linear values, which the port doesn't
+    // reconstruct from the pseudo-scene: it renders on the CPU.
+    if camera.negative.is_some_and(|n| !n.on_gpu()) {
+        return None;
+    }
     let mut p = PixelParams {
-        params: vec![0.; len],
+        params: vec![0.; slot::HEADER],
         tables: Vec::new(),
         weights: Vec::new(),
         grid: None,
         color: None,
     };
-    p.set("CAMERA", camera.matrix.as_flattened());
-    p.set("CAMERA_CLIP", &camera.clip);
-    p.set("WB", &r.wb);
+    p.set(slot::CAMERA, camera.matrix.as_flattened());
+    p.set(slot::CAMERA_CLIP, &camera.clip);
+    p.set(
+        slot::NEGATIVE,
+        &camera.negative.map_or([0.; 17], |n| n.gpu()),
+    );
+    p.set(slot::WB, &r.wb);
     let t = profile.gpu_tables(r.temperature);
-    p.table("HUE", t.hue.map(|h| h.0));
+    p.table(slot::HUE, t.hue.map(|h| h.0));
     let hue2 = match t.hue.and_then(|h| h.1) {
         Some(table) => p.push(table.data().iter().flatten().copied()),
         None => -1.,
     };
-    p.set("HUE2", &[hue2]);
-    p.set("HUE_WEIGHT", &[t.hue.map_or(0., |h| h.2)]);
-    p.set("PROFILE_SCALE", &[t.exposure_scale]);
-    p.set("CALIBRATION", lut.calibration.matrix.as_flattened());
-    p.set("SHADOW_TINT", &[lut.calibration.shadow]);
-    p.set("EXPOSURE", &[lut.exposure_gain]);
+    p.set(slot::HUE2, &[hue2]);
+    p.set(slot::HUE_WEIGHT, &[t.hue.map_or(0., |h| h.2)]);
+    p.set(slot::PROFILE_SCALE, &[t.exposure_scale]);
+    p.set(slot::CALIBRATION, lut.calibration.matrix.as_flattened());
+    p.set(slot::SHADOW_TINT, &[lut.calibration.shadow]);
+    p.set(slot::EXPOSURE, &[lut.exposure_gain]);
     let global = &lut.scene.global;
     let white = p.push(global.gpu_curves());
+    let neg_whites = match global.neg_whites_samples() {
+        Some(n) => p.push(n.iter().copied()),
+        None => -1.,
+    };
     let default_black = match global.default_black_samples() {
         Some(b) => p.push(b.iter().copied()),
         None => -1.,
@@ -324,22 +594,24 @@ fn fill(r: &Recipe, lut: CurveSet, camera: Camera) -> Option<PixelParams> {
         Some(b) => p.push(b.iter().copied()),
         None => -1.,
     };
-    p.set("SCENE_WHITE", &[white]);
-    p.set("SCENE_DEFAULT_BLACK", &[default_black]);
+    p.set(slot::SCENE_WHITE, &[white]);
+    p.set(slot::SCENE_NEG_WHITES, &[neg_whites]);
+    p.set(slot::SCENE_DEFAULT_BLACK, &[default_black]);
     let shadow_black = match global.shadow_black_samples() {
         Some((s, rows)) => [p.push(rows.iter().copied()), s],
         None => [-1., 0.],
     };
-    p.set("SCENE_SHADOW_BLACK", &shadow_black);
-    p.set("SCENE_BLACKS", &[blacks]);
-    p.set("SCENE_KEYS", &global.gpu_keys());
-    p.set("SCENE_TABLES", &[-1.]);
-    p.set("DEHAZE", &[lut.scene.dehaze, lut.scene.dehaze_key]);
+    p.set(slot::SCENE_SHADOW_BLACK, &shadow_black);
+    p.set(slot::SCENE_BLACKS, &[blacks]);
+    p.set(slot::SCENE_KEYS, &global.gpu_keys());
+    p.set(slot::SCENE_PRINT, &global.gpu_shoulder());
+    p.set(slot::SCENE_TABLES, &[-1.]);
+    p.set(slot::DEHAZE, &[lut.scene.dehaze]);
     match &lut.scene.haze {
         Some(h) => {
             let density = p.push(h.haze.density.iter().copied());
             p.set(
-                "HAZE",
+                slot::HAZE,
                 &[
                     density,
                     h.haze.width as f32,
@@ -348,74 +620,91 @@ fn fill(r: &Recipe, lut: CurveSet, camera: Camera) -> Option<PixelParams> {
                     h.scale[1],
                 ],
             );
-            p.set("HAZE_AIR", &h.air);
+            p.set(slot::HAZE_AIR, &h.air);
+            p.set(
+                slot::HAZE_RENDERED,
+                &[if h.haze.rendered { 1. } else { 0. }],
+            );
         }
-        None => p.set("HAZE", &[-1., 0., 0., 0., 0.]),
+        None => {
+            p.set(slot::HAZE, &[-1., 0., 0., 0., 0.]);
+            p.set(slot::HAZE_RENDERED, &[0.]);
+        }
     }
-    let families = p.push(crate::develop::local_tone::gpu_families());
-    p.set("LOCAL_FAMILIES", &[families]);
-    p.table("LOOK", t.look);
-    p.table("ENH", t.enhanced);
+    p.table(slot::LOOK, t.look);
+    p.table(slot::ENH, t.enhanced);
     let curve = match t.enhanced_curve {
         Some(curve) => p.push(curve.values().iter().copied()),
         None => -1.,
     };
-    p.set("ENH_CURVE", &[curve]);
+    p.set(slot::ENH_CURVE, &[curve]);
+    p.set(slot::RAW_SATURATION, &[lut.raw_saturation]);
+    let raw_vibrance = match &lut.raw_vibrance {
+        Some(v) => p.push(v.factors.iter().flatten().copied()),
+        None => -1.,
+    };
+    p.set(slot::RAW_VIBRANCE, &[raw_vibrance]);
+    p.set(slot::ENH_CHANNELS, &[-1.; 3]);
     let tone = p.push(t.tone.iter().flatten().copied());
-    p.set("TONE", &[tone]);
-    p.set("TONE_COUNT", &[t.tone.len() as f32]);
-    p.set("EXPOSURE_EV", &[r.exposure + r.camera_exposure]);
-    p.set("GLOBAL_SH", &[r.shadows, r.highlights]);
+    p.set(slot::TONE, &[tone]);
+    p.set(slot::TONE_COUNT, &[t.tone.len() as f32]);
+    p.set(slot::PROFILE_TONE, &[!lut.print as u8 as f32]);
+    p.set(slot::RENDERED_TONE, &[lut.rendered_tone as u8 as f32]);
+    p.set(slot::EXPOSURE_EV, &[r.exposure + r.camera_exposure]);
+    p.set(slot::GLOBAL_SH, &[r.shadows, r.highlights]);
     if let Some(local) = &lut.local {
         set_local(&mut p, local);
     }
     let basic = match &lut.basic {
-        Some(b) => p.push(b.lut.iter().copied()),
+        Some(b) => p.push(b.values().iter().copied()),
         None => -1.,
     };
-    p.set("BASIC", &[basic]);
+    p.set(slot::BASIC, &[basic]);
     let tone = p.push(crate::develop::basic_tone::gpu_tables());
-    p.set("LOCAL_TONE", &[tone]);
-    p.set("LOCAL_PIVOT", &[lut.photo.contrast_pivot]);
-    p.set("LEVELS", &[r.black_point, r.white_point, r.midtone]);
+    p.set(slot::LOCAL_TONE, &[tone]);
+    p.set(slot::LOCAL_PIVOT, &[lut.photo.contrast_pivot]);
+    p.set(slot::LEVELS, &[r.black_point, r.white_point, r.midtone]);
     let e = &r.effects;
     let parametric = match &lut.parametric {
         Some(c) => p.push(c.values().iter().copied()),
         None => -1.,
     };
-    p.set("PARAMETRIC_LUT", &[parametric]);
-    let master = p.push(lut.master.values().iter().copied());
-    p.set("MASTER", &[master]);
-    p.set("REFINE_SATURATION", &[r.curve_saturation.clamp(0., 1.)]);
+    p.set(slot::PARAMETRIC_LUT, &[parametric]);
+    let master = match &lut.master {
+        Some(c) => p.push(c.values().iter().copied()),
+        None => -1.,
+    };
+    p.set(slot::MASTER, &[master]);
+    p.set(slot::REFINE_SATURATION, &[r.curve_saturation.clamp(0., 1.)]);
     let channels = lut
         .channels
         .each_ref()
         .map(|c| p.push(c.values().iter().copied()));
-    p.set("CHANNELS", &channels);
+    p.set(slot::CHANNELS, &channels);
     let mixer = match &lut.mixer {
         Some(m) => p.push(m.delta.iter().flatten().copied()),
         None => -1.,
     };
-    p.set("MIXER", &[mixer]);
+    p.set(slot::MIXER, &[mixer]);
     let gray_grid = match &lut.gray_grid {
         Some(g) => p.push(g.iter().flatten().copied()),
         None => -1.,
     };
-    p.set("GRAY_GRID", &[gray_grid]);
+    p.set(slot::GRAY_GRID, &[gray_grid]);
     p.set(
-        "SATURATION_GRAY",
+        slot::SATURATION_GRAY,
         &[lut.mixer.as_ref().map_or(0., |m| m.saturation_gray)],
     );
     let gray_source = match lut.mixer.as_ref().and_then(|m| m.gray_source.as_ref()) {
         Some(g) => p.push(g.iter().flatten().copied()),
         None => -1.,
     };
-    p.set("GRAY_SOURCE", &[gray_source]);
+    p.set(slot::GRAY_SOURCE, &[gray_source]);
     let point = match &lut.point_colors {
         Some(pc) => [p.push(pc.params()), pc.len() as f32],
         None => [-1., 0.],
     };
-    p.set("POINT", &point);
+    p.set(slot::POINT, &point);
     set_rgb_table(&mut p, lut.rgb_table.as_ref());
     let grade = match &lut.grade {
         Some(g) => [
@@ -424,10 +713,18 @@ fn fill(r: &Recipe, lut: CurveSet, camera: Camera) -> Option<PixelParams> {
         ],
         None => [-1., 0.],
     };
-    p.set("GRADE", &grade);
-    p.set("ADJUST", &[lut.color_adjustments as u8 as f32]);
-    p.set("DEFRINGE", &e.defringe);
-    p.set("DEFRINGE_RANGES", e.defringe_ranges.as_flattened());
+    p.set(slot::GRADE, &grade);
+    p.set(slot::ADJUST, &[lut.color_adjustments as u8 as f32]);
+    p.set(slot::DEFRINGE, &e.defringe);
+    p.set(slot::DEFRINGE_RANGES, e.defringe_ranges.as_flattened());
+    p.set(slot::HDR, &[-1., -1.]);
+    p.set(slot::HDR_PROFILE, &[profile.is_hdr() as u8 as f32]);
+    p.set(slot::HDR_LOOK, &[0., 0., 0.]);
+    p.set(slot::HDR_LOOK_CHANNELS, &[0.; 9]);
+    p.set(slot::HDR_CONTRAST, &[-1., 0., 0.]);
+    p.set(slot::HDR_CURVES, &[0.; 6]);
+    p.set(slot::HDR_CHANNELS, &[0.; 12]);
+    p.set(slot::HDR_MIXER, &[-1.; 4]);
     Some(p)
 }
 impl PixelParams {
@@ -457,15 +754,15 @@ impl PixelParams {
             return false;
         }
         let words = n.div_ceil(4);
-        self.set("MASKS", &[n as f32]);
-        self.set("MASK_WORDS", &[words as f32]);
+        self.set(slot::MASKS, &[n as f32]);
+        self.set(slot::MASK_WORDS, &[words as f32]);
         let deltas = self.push(w.deltas.iter().flatten().copied());
-        self.set("MASK_DELTAS", &[deltas]);
+        self.set(slot::MASK_DELTAS, &[deltas]);
         let math = local::LocalMath::new(&im.metadata, r);
-        self.set("LOCAL_WB", math.white_balance.as_flattened());
+        self.set(slot::LOCAL_WB, math.white_balance.as_flattened());
         if w.deltas.iter().any(|d| local::uses(d, &local::SCENE_SLOTS)) {
             let masks = self.push(crate::develop::scene_tone::gpu_mask_table());
-            self.set("SCENE_TABLES", &[masks]);
+            self.set(slot::SCENE_TABLES, &[masks]);
         }
         let pixels = w.data.len() / n;
         self.weights = vec![0; pixels * words];
@@ -475,5 +772,23 @@ impl PixelParams {
             }
         }
         true
+    }
+    /// Replaces only the packed per-pixel mask weights for a new band of the same
+    /// photo and recipe, reusing the mask header and tables installed by [`Self::set_masks`].
+    pub(crate) fn update_mask_weights(&mut self, w: &crate::develop::masks::MaskWeights) {
+        let n = w.groups();
+        if n == 0 {
+            self.weights.clear();
+            return;
+        }
+        let words = n.div_ceil(4);
+        let pixels = w.data.len() / n;
+        self.weights.clear();
+        self.weights.resize(pixels * words, 0);
+        for (i, pixel) in w.data.chunks_exact(n).enumerate() {
+            for (k, v) in pixel.iter().enumerate() {
+                self.weights[i * words + k / 4] |= u32::from(*v) << (8 * (k % 4));
+            }
+        }
     }
 }

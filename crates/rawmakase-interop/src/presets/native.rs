@@ -13,6 +13,7 @@ use std::{fs::File, path::Path};
 struct Preset {
     schema: u32,
     pipeline: u32,
+    #[serde(serialize_with = "crate::model::saved_format::serialize_envelope_recipe")]
     recipe: Recipe,
     /// Masks, kept outside the recipe so releases before them read the rest (the
     /// envelope accepts unknown keys in every release).
@@ -32,12 +33,15 @@ pub struct LoadedPreset {
 /// Saves `r`, the edit of a photo `m` describes, as a preset.
 pub fn save_preset(path: &Path, r: &Recipe, m: &Metadata) -> Result<()> {
     r.validate()?;
-    anyhow::ensure!(
-        !r.masks
-            .iter()
-            .any(crate::model::masks::MaskGroup::has_raster),
-        "A preset cannot hold masks made from a selection; leave Masking out of it"
-    );
+    if r.masks
+        .iter()
+        .any(crate::model::masks::MaskGroup::has_raster)
+    {
+        return Err(rawmakase_model::error::Invalid::new(
+            "A preset cannot hold masks made from a selection; leave Masking out of it",
+        )
+        .into());
+    }
     // Spot removal is specific to its photo; Lightroom presets never include it.
     let (mut recipe, local) = r.split_local();
     // Auto white balance was estimated for this photo; applied elsewhere its values are
@@ -45,11 +49,17 @@ pub fn save_preset(path: &Path, r: &Recipe, m: &Metadata) -> Result<()> {
     recipe.auto_white_balance = None;
     // Upright's corrections were analysed from this photo; the mode stays.
     recipe.upright.clear_analysis();
+    // The masks are saved beside the recipe, but the version is of both: one
+    // with a Color Range area sample needs its own.
+    let schema = schema_for(&Recipe {
+        masks: local.masks.clone(),
+        ..recipe.clone()
+    });
     atomic_json(
         path,
         &Preset {
-            schema: schema_for(&recipe),
-            pipeline: schema_for(&recipe),
+            schema,
+            pipeline: schema,
             recipe,
             masks: local.masks,
             rendered: m.is_rendered(),
@@ -85,7 +95,12 @@ pub fn load_preset(path: &Path) -> Result<LoadedPreset> {
 /// or red eye, so the photo keeps its own and their panel switches; the preset's masks
 /// replace the photo's only when it has any, as in Lightroom. Between a RAW and a
 /// rendered file the photo keeps its white balance and profile, as with Copy and Sync.
-pub fn applied_to(preset: LoadedPreset, photo: &Recipe, m: &Metadata) -> Recipe {
+pub fn applied_to(
+    preset: LoadedPreset,
+    photo: &Recipe,
+    m: &Metadata,
+    lensfun: &crate::lens::lensfun::installed::Handle,
+) -> Recipe {
     use crate::model::panels::Panel;
     let LoadedPreset {
         recipe: mut preset,
@@ -103,7 +118,7 @@ pub fn applied_to(preset: LoadedPreset, photo: &Recipe, m: &Metadata) -> Recipe 
         preset.keep_white_balance_and_profile(photo);
     }
     // A Lensfun lens takes this photo's camera.
-    preset.lens_profile_choice.for_photo(m);
+    preset.lens_profile_choice.for_photo(m, lensfun);
     preset
 }
 
@@ -116,8 +131,7 @@ mod tests {
         use crate::lens::lensfun::fixture;
         let mut r = Recipe::default();
         r.lens_profile_choice.choose_lensfun(fixture::choice());
-        let mut m = fixture::other_camera();
-        m.lensfun = fixture::installed(-0.02, 1_793_180_205);
+        let m = fixture::other_camera();
         let applied = applied_to(
             LoadedPreset {
                 recipe: r,
@@ -125,6 +139,7 @@ mod tests {
             },
             &Recipe::default(),
             &m,
+            &fixture::installed(-0.02, 1_793_180_205),
         );
         let camera = applied
             .lens_profile_choice
@@ -161,6 +176,7 @@ mod tests {
             },
             &photo,
             &Metadata::default(),
+            &crate::lens::lensfun::installed::Handle::none(),
         );
         assert_eq!(applied.exposure, 0.5);
         assert_eq!(applied.red_eye, photo.red_eye);
@@ -194,7 +210,12 @@ mod tests {
         let m = rendered();
         let mut photo = Recipe::for_rendered(&m);
         photo.incremental_temperature = 20.;
-        let applied = applied_to(load_preset(&path).unwrap(), &photo, &m);
+        let applied = applied_to(
+            load_preset(&path).unwrap(),
+            &photo,
+            &m,
+            &crate::lens::lensfun::installed::Handle::none(),
+        );
         assert_eq!(applied.exposure, 0.5);
         assert_eq!(applied.wb, [1.; 3]);
         assert_eq!(applied.incremental_temperature, 20.);
@@ -215,7 +236,12 @@ mod tests {
         r.exposure = 0.5;
         save_preset(&path, &r, &m).unwrap();
         let other = Recipe::for_rendered(&m);
-        let applied = applied_to(load_preset(&path).unwrap(), &other, &m);
+        let applied = applied_to(
+            load_preset(&path).unwrap(),
+            &other,
+            &m,
+            &crate::lens::lensfun::installed::Handle::none(),
+        );
         assert_eq!(applied.incremental_temperature, 30.);
         let raw = Recipe {
             wb: [2., 1., 1.5],
@@ -223,7 +249,12 @@ mod tests {
             camera_exposure: 0.35,
             ..Default::default()
         };
-        let applied = applied_to(load_preset(&path).unwrap(), &raw, &Metadata::default());
+        let applied = applied_to(
+            load_preset(&path).unwrap(),
+            &raw,
+            &Metadata::default(),
+            &crate::lens::lensfun::installed::Handle::none(),
+        );
         assert_eq!(applied.exposure, 0.5);
         assert_eq!(applied.incremental_temperature, 0.);
         assert_eq!((applied.wb, applied.temperature), (raw.wb, raw.temperature));
@@ -250,6 +281,63 @@ mod tests {
         );
         assert!(!reads(&saved, BEFORE_ONE_ENGINE));
         assert_eq!(load_preset(&path).unwrap().recipe.exposure, 0.5);
+    }
+    /// A preset holds its recipe inline, written as before (the profile in it, each
+    /// setting as the recipe writes it), with the empty `preset_settings` releases
+    /// before its removal require; it loads back as it was.
+    #[test]
+    fn a_preset_writes_its_recipe_inline_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let m = Metadata {
+            cam_xyz: [[0.9, -0.2, 0.1], [-0.4, 1.2, 0.15], [-0.05, 0.1, 0.6]],
+            ..Default::default()
+        };
+        let r = Recipe {
+            exposure: 0.4,
+            profile: crate::camera_profiles::CameraProfile::camera_matrix_default(&m)
+                .map(std::sync::Arc::new),
+            ..Default::default()
+        };
+        save_preset(&path, &r, &m).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut before = serde_json::to_value(serde_json::json!({
+            "schema": 11, "pipeline": 11, "recipe": serde_json::from_str::<serde_json::Value>(
+                &serde_json::to_string(&r).unwrap()).unwrap(),
+        }))
+        .unwrap();
+        before["recipe"]["preset_settings"] = serde_json::json!({});
+        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved, before);
+        assert!(text.contains("\"exposure\": 0.4,"), "{text}");
+        assert!(text.contains("\"preset_settings\": {}"), "{text}");
+        assert!(saved["recipe"]["profile"].is_object());
+        assert_eq!(load_preset(&path).unwrap().recipe, r);
+    }
+    /// HDR values kept while HDR is off save in the version earlier releases read and
+    /// load back; a preset with HDR on saves in the HDR schema and loads back.
+    #[test]
+    fn a_preset_keeps_hdr_values_and_saves_hdr_on_in_its_schema() {
+        use crate::model::saved_format::{AI_DENOISE_SCHEMA, HDR_SCHEMA, reads};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let mut r = Recipe::default();
+        r.hdr.limit = 6.;
+        r.hdr.sdr.whites = -0.25;
+        save_preset(&path, &r, &Metadata::default()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(reads(&saved, AI_DENOISE_SCHEMA));
+        assert_eq!(load_preset(&path).unwrap().recipe.hdr, r.hdr);
+
+        // HDR on saves as the HDR schema, which earlier releases refuse, and loads back.
+        r.hdr.enabled = true;
+        save_preset(&path, &r, &Metadata::default()).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(!reads(&saved, AI_DENOISE_SCHEMA));
+        assert!(reads(&saved, HDR_SCHEMA));
+        assert_eq!(load_preset(&path).unwrap().recipe.hdr, r.hdr);
     }
     /// A preset an earlier release saved loses the settings that chose its engine
     /// and operators, and keeps its sliders and a newer release's setting.
@@ -298,7 +386,9 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.json");
-        assert!(save_preset(&path, &r, &Metadata::default()).is_err());
+        let e = save_preset(&path, &r, &Metadata::default()).unwrap_err();
+        // Typed, so a caller tells a recipe it may not save from a failed write.
+        assert!(e.is::<rawmakase_model::error::Invalid>(), "{e:#}");
         assert!(!path.exists());
     }
     #[test]

@@ -18,7 +18,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::fujifilm::{self as fuji, Records, SuperCcd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use rawmakase_cancel::Cancel;
 
 /// How the sensor data is coded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -223,6 +223,47 @@ pub(crate) fn open(bytes: &[u8]) -> Result<RawInfo> {
     Ok(info)
 }
 
+/// The TIFF at `raw_at` a current body's raw data is, and the raw image
+/// directory its first directory points to (0xF000).
+fn raw_directory(bytes: &[u8], raw_at: u64) -> Option<(TiffFile<'_>, Ifd)> {
+    let t = TiffFile::parse(bytes, raw_at)?;
+    let at = t.int(&t.ifds[0], 0xf000)?;
+    let entries =
+        rawmakase_tiff::Tiff::open(std::io::Cursor::new(bytes), raw_at)?.ifd(u64::from(at))?;
+    Some((t, Ifd { entries }))
+}
+
+/// What is read of the raw data's start before its directory says where its
+/// samples are ([`header_parts`]). Our measurements: the samples start 1 to
+/// 15 KiB into it.
+const RAW_HEAD: u64 = 64 << 10;
+
+/// Where a RAF keeps what [`open`] reads beyond its header and its embedded
+/// JPEG (the EXIF), as offset and length in the file, for a file read in
+/// pieces (`partial`): the records, which follow the JPEG, and the raw data's
+/// start, as the header's pointers give them; and, once the raw data's
+/// directory is read, all that comes before its samples, where its
+/// directories keep their values (the black levels and white balances).
+/// Empty when the header doesn't read.
+pub(crate) fn header_parts(bytes: &[u8]) -> Vec<(u64, u64)> {
+    let header = Bytes::new(bytes, Order::Big);
+    let (Ok(dir), Ok(dir_len), Ok(raw_at)) = (
+        pointer(&header, 2),
+        pointer(&header, 3),
+        pointer(&header, 4),
+    ) else {
+        return Vec::new();
+    };
+    let raw_at = u64::from(raw_at);
+    let mut parts = vec![(u64::from(dir), u64::from(dir_len)), (raw_at, RAW_HEAD)];
+    if let Some((t, ifd)) = raw_directory(bytes, raw_at)
+        && let Some(data) = t.int(&ifd, fuji::RAW_OFFSET)
+    {
+        parts.push((raw_at, u64::from(data)));
+    }
+    parts
+}
+
 /// The plan of a current body's raw data: a TIFF at `raw_at` whose first
 /// directory points (0xF000) to the raw image directory.
 fn tiff_plan(
@@ -232,17 +273,7 @@ fn tiff_plan(
     records: &Records,
     info: &mut RawInfo,
 ) -> Result<RafPlan> {
-    let t = TiffFile::parse(bytes, raw_at).ok_or_else(|| corrupt("RAF raw directory"))?;
-    let at = t
-        .int(&t.ifds[0], 0xf000)
-        .ok_or_else(|| corrupt("RAF raw directory"))?;
-    let mut tiff = rawmakase_tiff::Tiff::open(std::io::Cursor::new(bytes), raw_at)
-        .ok_or_else(|| corrupt("RAF raw directory"))?;
-    let ifd = Ifd {
-        entries: tiff
-            .ifd(u64::from(at))
-            .ok_or_else(|| corrupt("RAF raw directory"))?,
-    };
+    let (t, ifd) = raw_directory(bytes, raw_at).ok_or_else(|| corrupt("RAF raw directory"))?;
     let int = |tag| t.int(&ifd, tag);
     let width = int(fuji::RAW_WIDTH).ok_or_else(|| corrupt("RAF width"))?;
     let height = int(fuji::RAW_HEIGHT).ok_or_else(|| corrupt("RAF height"))?;
@@ -394,13 +425,13 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &RafPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let (w, h) = (plan.width as usize, plan.height as usize);
     let n = crate::io::samples(plan.width, plan.height, 1)?;
     let available = (bytes.len() as u64).saturating_sub(plan.offset);
     let src = Bytes::new(bytes, Order::Little).slice(plan.offset, plan.length.min(available))?;
-    let cancelled = || cancel.load(Ordering::Relaxed);
+    let cancelled = || cancel.is_cancelled();
     if cancelled() {
         return Err(Error::Cancelled);
     }
@@ -531,7 +562,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: plan.black,
         black_pattern,
@@ -575,8 +606,9 @@ fn unpack_lsb(src: &[u8], bits: u32, out: &mut [u16]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use crate::info::UNSET;
+    use rawmakase_cancel::Cancel;
     use std::sync::atomic::AtomicBool;
 
     /// A big-endian record directory.
@@ -596,7 +628,17 @@ mod tests {
     /// A RAF: header (version 0201, `name`, `compression` at byte 108), a
     /// JPEG, the records, then `raw` (a TIFF or older samples).
     fn raf(name: &str, records: &[(u16, Vec<u8>)], raw: &[u8], compression: u32) -> Vec<u8> {
-        let jpeg = [0xff, 0xd8, 0xff, 0xd9];
+        raf_with_jpeg(name, &[0xff, 0xd8, 0xff, 0xd9], records, raw, compression)
+    }
+
+    /// [`raf`] with `jpeg` as its embedded JPEG.
+    pub(crate) fn raf_with_jpeg(
+        name: &str,
+        jpeg: &[u8],
+        records: &[(u16, Vec<u8>)],
+        raw: &[u8],
+        compression: u32,
+    ) -> Vec<u8> {
         let dir = directory(records);
         let mut out = b"FUJIFILMCCD-RAW 0201FF000000".to_vec();
         out.extend(name.as_bytes());
@@ -623,7 +665,7 @@ mod tests {
 
     /// A raw block: a little-endian TIFF whose first directory points
     /// (0xF000) to a directory of LONG `entries`, then `data`.
-    fn block(entries: &[(u16, Vec<u32>)], data: &[u8]) -> Vec<u8> {
+    pub(crate) fn block(entries: &[(u16, Vec<u32>)], data: &[u8]) -> Vec<u8> {
         let mut entries = entries.to_vec();
         let n = entries.len() + 2;
         let ifd_at = 26u32;
@@ -659,7 +701,7 @@ mod tests {
         b
     }
 
-    fn records(xtrans: bool) -> Vec<(u16, Vec<u8>)> {
+    pub(crate) fn records(xtrans: bool) -> Vec<(u16, Vec<u8>)> {
         let mut r = vec![
             (0x110, pair(3, 2)),
             (0x111, pair(4, 6)),
@@ -675,7 +717,7 @@ mod tests {
     }
 
     /// The common raw image directory: `width` × `height` of `bits`.
-    fn entries(width: u32, height: u32, bits: u32) -> Vec<(u16, Vec<u32>)> {
+    pub(crate) fn entries(width: u32, height: u32, bits: u32) -> Vec<(u16, Vec<u32>)> {
         vec![
             (0xf001, vec![width]),
             (0xf002, vec![height]),
@@ -688,7 +730,7 @@ mod tests {
 
     fn decode(file: &[u8]) -> (crate::RawInfo, crate::Sensor) {
         let info = crate::open(file).unwrap();
-        let s = crate::decode(&info, file, &AtomicBool::new(false)).unwrap();
+        let s = crate::decode(&info, file, Cancel::NEVER).unwrap();
         (info, s)
     }
 
@@ -721,7 +763,7 @@ mod tests {
         assert_eq!(info.presets.d65, [610., 300., 420.]);
         assert_eq!(info.cfa.as_ref().unwrap().colors, vec![0, 1, 3, 2]);
         assert_eq!(info.previews[0].len, 4);
-        assert_eq!(s.data, samples);
+        assert_eq!(s.data.u16s(), samples);
         assert_eq!(s.white, 16383);
         // The black pattern (64, 64 over 65, 65) starts at the crop's row 3:
         // from the visible area's row 0, its second row comes first.
@@ -743,7 +785,7 @@ mod tests {
         let file = raf("FinePix S1000", &r, &data, 0);
         let (info, s) = decode(&file);
         assert_eq!(info.model, "S1000");
-        assert_eq!(s.data, samples);
+        assert_eq!(s.data.u16s(), samples);
         assert_eq!(s.black, [20; 4]);
         assert_eq!(info.cam_mul, [2., 1., 1.5, 1.]);
         // Vertical tiles of 2 columns (the pointer at byte 112: 4 bytes),
@@ -756,7 +798,7 @@ mod tests {
         file[112..116].copy_from_slice(&4u32.to_be_bytes());
         let (info, s) = decode(&file);
         assert_eq!(info.variant, crate::Variant::RafTiled);
-        assert_eq!(s.data, samples);
+        assert_eq!(s.data.u16s(), samples);
         // A tall Super CCD SR: rows of S then R pixels, twice the data
         // declared.
         let mut sr: Vec<u8> = Vec::new();
@@ -764,7 +806,7 @@ mod tests {
             sr.extend(row.iter().flat_map(|v| v.to_le_bytes()));
             sr.extend([0xffu8; 8]);
         }
-        let mut r2 = r.clone();
+        let mut r2 = r;
         r2.push((0x120, pair(0, 2)));
         r2.push((0x121, pair(2, 6)));
         r2.push((0x130, vec![0x80, 0x81, 0x82, 0x83]));
@@ -773,7 +815,7 @@ mod tests {
         file[112..116].copy_from_slice(&8u32.to_be_bytes());
         let (info, s) = decode(&file);
         assert_eq!(info.variant, crate::Variant::RafSuperCcdSr);
-        assert_eq!(s.data, samples);
+        assert_eq!(s.data.u16s(), samples);
         // Stored area: half the image's columns from half its offset; the
         // image turned by 45°: 2 + 3 / 2 square, less a row.
         assert_eq!(s.area, [1, 0, 3, 2]);
@@ -788,7 +830,7 @@ mod tests {
         let file = raf("FinePix S1", &[(0x100, pair(40000, 40000))], &[0; 96], 0);
         let info = crate::open(&file).unwrap();
         assert!(matches!(
-            crate::decode(&info, &file, &cancel),
+            crate::decode(&info, &file, Cancel::new(&cancel)),
             Err(crate::Error::Corrupt(_))
         ));
         // A black level beyond 16 bits.
@@ -812,7 +854,7 @@ mod tests {
         // Cancelled before decoding.
         let cancelled = AtomicBool::new(true);
         assert_eq!(
-            crate::decode(&info, &file, &cancelled).unwrap_err(),
+            crate::decode(&info, &file, Cancel::new(&cancelled)).unwrap_err(),
             crate::Error::Cancelled
         );
     }
@@ -829,7 +871,7 @@ mod tests {
         );
         let (info, s) = decode(&file);
         assert_eq!(info.variant, crate::Variant::RafPacked);
-        assert_eq!(s.data, [0x123, 0x456, 0x789, 0xabc]);
+        assert_eq!(s.data.u16s(), [0x123, 0x456, 0x789, 0xabc]);
         // 14-bit samples most significant first in little-endian words.
         let mut e = entries(2, 1, 14);
         e.push((0xf006, vec![1]));
@@ -837,14 +879,14 @@ mod tests {
         let file = raf("X-A9", &records(false), &block(&e, &word.to_le_bytes()), 0);
         let (info, s) = decode(&file);
         assert_eq!(info.variant, crate::Variant::RafPackedWords);
-        assert_eq!(s.data, [0x1234, 0x2abc]);
+        assert_eq!(s.data.u16s(), [0x1234, 0x2abc]);
         // A row stride of 4 GB on a one-row image: no scratch row of it.
         let mut e = entries(2, 1, 14);
         e.push((0xf006, vec![1]));
         e.push((0xf005, vec![0x3fff_ffff]));
         let file = raf("X-A9", &records(false), &block(&e, &word.to_le_bytes()), 0);
         let (_, s) = decode(&file);
-        assert_eq!(s.data, [0x1234, 0x2abc]);
+        assert_eq!(s.data.u16s(), [0x1234, 0x2abc]);
         // 40000 × 40000 packed samples in 8 bytes: refused before allocating.
         let cancel = AtomicBool::new(false);
         for packing in [0, 1] {
@@ -853,7 +895,7 @@ mod tests {
             let file = raf("X-A9", &records(false), &block(&e, &[0; 8]), 0);
             let info = crate::open(&file).unwrap();
             assert!(matches!(
-                crate::decode(&info, &file, &cancel),
+                crate::decode(&info, &file, Cancel::new(&cancel)),
                 Err(crate::Error::Corrupt(_))
             ));
         }
@@ -874,7 +916,7 @@ mod tests {
         assert!(info.cfa.as_ref().unwrap().is_xtrans());
         // X-Trans: crops start on whole periods of 6.
         assert_eq!(info.frame, [6, 6, 2, 1]);
-        assert_eq!(s.data, vec![0; 780 * 6]);
+        assert_eq!(s.data.u16s(), vec![0; 780 * 6]);
         assert_eq!(s.black_pattern.0, 6);
         // 40000 × 40000 compressed samples in 16 bytes: refused before the
         // image is allocated.
@@ -886,7 +928,7 @@ mod tests {
         );
         let info = crate::open(&file).unwrap();
         assert!(matches!(
-            crate::decode(&info, &file, &AtomicBool::new(false)),
+            crate::decode(&info, &file, Cancel::NEVER),
             Err(crate::Error::Corrupt(_))
         ));
     }
@@ -905,14 +947,14 @@ mod tests {
         for file in &files {
             for len in 0..file.len() {
                 if let Ok(info) = crate::open(&file[..len]) {
-                    let _ = crate::decode(&info, &file[..len], &cancel);
+                    let _ = crate::decode(&info, &file[..len], Cancel::new(&cancel));
                 }
             }
             for at in 16..file.len() {
                 let mut bad = file.clone();
                 bad[at] ^= 0x5a;
                 if let Ok(info) = crate::open(&bad) {
-                    let _ = crate::decode(&info, &bad, &cancel);
+                    let _ = crate::decode(&info, &bad, Cancel::new(&cancel));
                 }
             }
         }

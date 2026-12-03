@@ -1,17 +1,15 @@
 //! Stateful desktop preview backend. Export remains on the reference CPU path.
 use super::{
-    Geometry, gpu,
+    gpu,
     pyramid::Pyramid,
-    quality::{self, Output},
+    quality::{self, Output, Rendering},
     stage_cache::StageCache,
 };
 use crate::rendered::Rendered;
-use crate::{
-    camera_data::CameraImage,
-    model::{recipe::Recipe, valid::ValidRecipe},
-};
+use crate::{camera_data::CameraImage, model::recipe::Recipe};
 use anyhow::Result;
-use std::sync::{Arc, atomic::AtomicBool};
+use rawmakase_cancel::Cancel;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub struct PreviewRenderer {
@@ -19,11 +17,88 @@ pub struct PreviewRenderer {
     film_view: super::film::View,
     /// Resolution pyramid of the current photo's recovered image, for Fit and
     /// zoomed-out renders. Holding the recovered image keeps its identity unique.
+    /// Resolution pyramid of the current photo's recovered (or denoised/retouched) image,
+    /// for Fit and zoomed-out renders. Keyed weakly (`ImageKey`) so the pyramid never
+    /// keeps the full-resolution decode alive once the caller drops it.
     pyramid: Option<Pyramid>,
     /// Stage results reused while only color and tone change.
     cache: StageCache,
     /// The recovered image with spot removal applied, updated tile by tile.
     retouch: super::retouch::RetouchCache,
+    /// The AI Denoise source the next renders use ([`Self::set_ai`]).
+    ai: Option<super::AiSource>,
+    /// Optional crop override for negative measurements ([`Self::set_measure_crop`]).
+    measure_crop: Option<super::MeasureCrop>,
+    /// An HDR file's master on the GPU ([`HdrFileScenes`]), apart from the stages and
+    /// caches its SDR rendition renders with, so the two don't replace each other's.
+    hdr_files: HdrFileScenes,
+}
+/// The pseudo-scenes of an HDR file's light the GPU renders its master from
+/// (`quality::hdr_file_scene`), with their own stage and retouch caches. A scene
+/// bakes Exposure in as a gain of the light, as the CPU master does, so a new
+/// Exposure makes a new one; every other change renders from the one kept. Kept per
+/// size: the whole photo reduced for Fit, a smaller copy for a 100% drag's preview,
+/// and the full photo for 100%.
+#[derive(Default)]
+struct HdrFileScenes {
+    scenes: Vec<HdrFileScene>,
+    cache: StageCache,
+    retouch: super::retouch::RetouchCache,
+}
+struct HdrFileScene {
+    /// The file's light, by its allocation, held weakly: another photo's is another.
+    light: std::sync::Weak<crate::camera_data::HdrLight>,
+    /// Exposure's gain of the light, by its bits.
+    gain: u32,
+    /// The long edge the light was reduced to (as `develop::preview` reduces it), 0
+    /// for the full photo.
+    edge: u32,
+    scene: Arc<CameraImage>,
+}
+/// Scenes kept: one per size a view shows.
+const HDR_FILE_SCENES: usize = 3;
+impl HdrFileScenes {
+    /// Lets go of the scenes unless they are of `image`'s light: a full photo's scene
+    /// is as large as the photo, and no other photo renders from it.
+    fn keep_only(&mut self, image: &CameraImage) {
+        let light = image.hdr().map(Arc::as_ptr);
+        if (self.scenes.iter()).any(|s| Some(s.light.as_ptr()) != light) {
+            *self = Self::default();
+        }
+    }
+    /// The scene of `file`'s light at `gain`, reduced to `edge` (0 for full size),
+    /// made when it isn't kept. Scenes of other light are let go first.
+    fn scene(&mut self, file: &CameraImage, gain: f32, edge: u32) -> Result<Arc<CameraImage>> {
+        let light = file
+            .hdr()
+            .ok_or_else(|| anyhow::anyhow!("This HDR file's light was not decoded"))?;
+        self.keep_only(file);
+        if let Some(k) =
+            (self.scenes.iter()).position(|s| s.gain == gain.to_bits() && s.edge == edge)
+        {
+            let kept = self.scenes.remove(k);
+            let scene = kept.scene.clone();
+            self.scenes.push(kept);
+            return Ok(scene);
+        }
+        // The one at this size at another gain is replaced, so an Exposure drag keeps
+        // a scene a size, not one an Exposure.
+        self.scenes.retain(|s| s.edge != edge);
+        if self.scenes.len() >= HDR_FILE_SCENES {
+            self.scenes.remove(0);
+        }
+        let scene = Arc::new(match edge {
+            0 => quality::hdr_file_scene(file, gain)?,
+            edge => quality::hdr_file_scene(&super::preview(file, edge), gain)?,
+        });
+        self.scenes.push(HdrFileScene {
+            light: Arc::downgrade(light),
+            gain: gain.to_bits(),
+            edge,
+            scene: scene.clone(),
+        });
+        Ok(scene)
+    }
 }
 /// The optional GPU and why it is not used.
 #[derive(Default)]
@@ -34,6 +109,10 @@ pub(crate) struct Backend {
     /// Why the photo is not kept on the device, after that path failed (for example
     /// for lack of memory); the rest of the GPU path keeps working.
     pub(crate) resident_fallback: Option<String>,
+    /// Why the shared GPU Laplacian pyramid stages (NR and Texture) were turned off
+    /// after a non-memory, non-cancelled device error; resident GPU sampling and
+    /// develop keep working.
+    pub(crate) pyramid_fallback: Option<String>,
 }
 /// What preview stages keep between renders: the stage cache and the GPU backend, and
 /// the display a render may be presented to.
@@ -43,17 +122,35 @@ pub(crate) struct Stages<'a> {
     pub(crate) backend: &'a mut Backend,
     pub(crate) display: Option<&'a gpu::Display>,
     pub(crate) film_view: super::film::View,
+    /// Present the HDR master, held to this display headroom, in place of the SDR
+    /// rendition: only on the GPU (`quality::HdrNotOnGpu` otherwise).
+    pub(crate) hdr: Option<f32>,
+    /// Crop override for negative measurements while displaying the uncropped frame.
+    pub(crate) measure_crop: Option<super::MeasureCrop>,
 }
 /// Pixel budget of a reduced 100% drag preview.
 const PREVIEW_PIXELS: u64 = 600_000;
+/// The whole photo within `max_edge`, as Develop's Fit draws it (from the smallest
+/// pyramid level with a pixel per output pixel), on the CPU and keeping nothing
+/// between calls: previews of many photos, such as the Library's edited ones. Stops
+/// once `cancel` is set. Exports render at full resolution with [`super::render`].
+pub fn render_fitted(
+    image: &CameraImage,
+    recipe: &Recipe,
+    max_edge: u32,
+    cancel: Cancel<'_>,
+) -> Result<Rendered> {
+    PreviewRenderer::default().render(image, recipe, max_edge, None, cancel)
+}
 impl PreviewRenderer {
     /// Set a transient film diagnostic for subsequent viewport renders only.
     pub fn set_film_view(&mut self, view: super::film::View) {
         self.film_view = view;
     }
-    /// A hardware device is optional; failure leaves a fully working CPU renderer.
-    pub fn with_gpu() -> Self {
-        Self::with_processor(gpu::Processor::new())
+    /// With a device of its own, opened as `options` say. A hardware device is
+    /// optional; failure leaves a fully working CPU renderer.
+    pub fn with_gpu(options: &gpu::Options) -> Self {
+        Self::with_processor(gpu::Processor::new(options))
     }
     /// With `gpu`, or on the CPU alone when it failed.
     pub fn with_processor(gpu: Result<gpu::Processor>) -> Self {
@@ -72,6 +169,206 @@ impl PreviewRenderer {
             ..Self::default()
         }
     }
+    /// Lets go of the noise-reduced image the next render replaces (the pyramid built on
+    /// it, its upload, and any superseded GPU-only denoised buffer) before the next is
+    /// made, so two full-size images of the photo are not alive at once while AI Denoise's
+    /// Amount or noise reduction moves.
+    fn release_replaced(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        ai: Option<&super::AiSource>,
+        cancel: Cancel<'_>,
+    ) -> Result<()> {
+        use super::recipe::RenderedRecipe;
+        let recovered = quality::recovered(image, cancel)?;
+        let d = recipe.denoise_with(ai.filter(|a| a.fits(image)));
+        if let Some(old) = self.retouch.replaced_by(&recovered, d.as_ref()) {
+            let old_key = super::stage_cache::ImageKey::cpu(&old);
+            if self
+                .pyramid
+                .as_ref()
+                .is_some_and(|p| *p.source() == old_key || self.retouch.holds(p.source()))
+            {
+                self.pyramid = None;
+            }
+            self.retouch.forget_denoised();
+            if let Some(gpu) = &mut self.backend.gpu {
+                gpu.forget_resident(&old_key);
+            }
+        }
+        let replaced_gpu = self.backend.gpu.as_ref().and_then(|gpu| {
+            if self.backend.pyramid_fallback.is_some() {
+                gpu.denoised_tag()
+            } else {
+                gpu.replaced_denoised(&recovered, d.as_ref())
+            }
+        });
+        if let Some(old_tag) = replaced_gpu {
+            let old_key = super::stage_cache::ImageKey::gpu(&old_tag);
+            if self
+                .pyramid
+                .as_ref()
+                .is_some_and(|p| *p.source() == old_key)
+            {
+                self.pyramid = None;
+            }
+            drop(old_tag);
+            if let Some(gpu) = &mut self.backend.gpu {
+                gpu.forget_denoised();
+            }
+        }
+        Ok(())
+    }
+    /// Ensures Color and/or Luminance noise reduction's result lives in a GPU-only buffer
+    /// without materializing a full-resolution CPU copy. Returns `Ok(None)` when noise
+    /// reduction is inactive, retouching is present, a CPU copy is already cached, or the
+    /// GPU pyramid runner is unavailable or exceeded.
+    fn try_gpu_denoised(
+        &mut self,
+        image: &CameraImage,
+        resolved: &quality::Resolved,
+        cancel: Cancel<'_>,
+    ) -> Result<Option<(Arc<CameraImage>, Arc<super::stage_cache::GpuImageTag>)>> {
+        use super::recipe::RenderedRecipe;
+        if self.backend.pyramid_fallback.is_some()
+            || !super::retouch::Retouching::of(&resolved.recipe).is_empty()
+        {
+            return Ok(None);
+        }
+        let ai = self.ai.clone();
+        let Some(d) = resolved
+            .recipe
+            .denoise_with(ai.as_ref().filter(|a| a.fits(image)))
+        else {
+            return Ok(None);
+        };
+        if d.chroma.is_none() && d.luminance.is_none() {
+            return Ok(None);
+        }
+        let recovered = quality::recovered(image, cancel)?;
+        if self.retouch.has_denoised(&recovered, &d)
+            || !self
+                .backend
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| gpu.fits_pyramid(&recovered))
+        {
+            return Ok(None);
+        }
+        resolved.prepare_image(image)?;
+        self.release_replaced(image, &resolved.recipe, ai.as_ref(), cancel)?;
+        let Some(tag) = self.backend.run_pyramid(cancel, |gpu| {
+            gpu.ensure_denoised_resident(&recovered, &d, cancel)
+        }) else {
+            cancel.check("Render superseded")?;
+            return Ok(None);
+        };
+        Ok(Some((recovered, tag)))
+    }
+    /// Renders a Fit or 100% drag preview level straight from a GPU-only denoised photo
+    /// buffer when available, avoiding a full-resolution CPU denoised copy. Returns
+    /// `Ok(None)` when the caller should fall back to `self.level(...)` (including when
+    /// `k == 0` with `display: None`, such as a whole-photo histogram on a high-DPI display
+    /// whose Fit edge exceeds half the photo's long edge, which needs CPU pixels).
+    #[allow(clippy::too_many_arguments)]
+    fn render_gpu_denoised_level(
+        &mut self,
+        image: &CameraImage,
+        resolved: &quality::Resolved,
+        needed: f32,
+        size: (u32, u32),
+        region: [u32; 4],
+        cancel: Cancel<'_>,
+        display: Option<&gpu::Display>,
+        hdr: Option<f32>,
+    ) -> Result<Option<Rendering>> {
+        let Some((recovered, tag)) = self.try_gpu_denoised(image, resolved, cancel)? else {
+            return Ok(None);
+        };
+        let k = Pyramid::level_index(recovered.width, recovered.height, needed);
+        let out = if k == 0 {
+            if display.is_some()
+                && self.backend.resident_fallback.is_none()
+                && self.film_view == super::film::View::Image
+                && quality::resident_gpu_eligible(&resolved.recipe, &recovered, hdr.is_some())
+                && let Some(buf) = self
+                    .backend
+                    .gpu
+                    .as_ref()
+                    .and_then(|gpu| gpu.denoised_buffer(&tag))
+            {
+                let mut stages = self.stages(display);
+                stages.hdr = hdr;
+                quality::render_resident_gpu_level(
+                    &recovered,
+                    &tag,
+                    buf,
+                    &resolved.recipe,
+                    size,
+                    region,
+                    cancel,
+                    &mut stages,
+                )?
+            } else {
+                None
+            }
+        } else {
+            let key = super::stage_cache::ImageKey::gpu(&tag);
+            let same_source = self.pyramid.as_ref().is_some_and(|p| *p.source() == key);
+            if !same_source {
+                self.pyramid = Some(Pyramid::for_key(key, recovered.width, recovered.height));
+            }
+            let seed_resident = display.is_some() && self.backend.resident_fallback.is_none();
+            let pyramid = self.pyramid.as_mut().unwrap();
+            let backend = &mut self.backend;
+            let level = pyramid.level_for_gpu(needed, |steps| {
+                let res = backend
+                    .run_pyramid(cancel, |gpu| {
+                        gpu.denoised_level(&recovered, &tag, steps, seed_resident, cancel)
+                    })
+                    .flatten();
+                if res.is_none() {
+                    cancel.check("Render superseded")?;
+                }
+                Ok::<_, anyhow::Error>(res)
+            })?;
+            match level {
+                Some(level) => {
+                    let mut stages = self.stages(display);
+                    stages.hdr = hdr;
+                    quality::render_level_for(
+                        &level,
+                        quality::FullPhoto::GpuDenoised {
+                            recovered: &recovered,
+                            tag: &tag,
+                        },
+                        &resolved.recipe,
+                        size,
+                        region,
+                        cancel,
+                        &mut stages,
+                    )?
+                }
+                None => None,
+            }
+        };
+        if out.is_none() {
+            cancel.check("Render superseded")?;
+        }
+        Ok(out)
+    }
+    /// The AI Denoise source of the photo the next renders show, as the render job
+    /// captured it; `None` renders without AI Denoise (no result yet). A source of
+    /// another size than the photo is ignored.
+    pub fn set_ai(&mut self, ai: Option<super::AiSource>) {
+        self.ai = ai;
+    }
+    /// Sets a crop override for negative measurements on the next renders, so an
+    /// uncropped view (such as the Crop tool) still measures inside the active crop.
+    pub fn set_measure_crop(&mut self, crop: Option<super::MeasureCrop>) {
+        self.measure_crop = crop;
+    }
     pub fn adapter_name(&self) -> Option<&str> {
         self.backend.gpu.as_ref().map(gpu::Processor::name)
     }
@@ -86,16 +383,26 @@ impl PreviewRenderer {
     pub fn used_gpu(&self) -> bool {
         self.backend.used_gpu
     }
+    /// The backend, for the GPU tests in [`super::gpu`], which drive it directly.
+    #[cfg(test)]
+    pub(super) fn backend(&mut self) -> &mut Backend {
+        &mut self.backend
+    }
+    /// Whether a full-resolution CPU noise-reduced image is cached in `retouch`.
+    #[cfg(test)]
+    pub(super) fn has_cpu_denoised(&self) -> bool {
+        self.retouch.has_any_denoised()
+    }
     pub fn render(
         &mut self,
         image: &CameraImage,
         recipe: &Recipe,
         max_edge: u32,
         region: Option<[u32; 4]>,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Rendered> {
-        self.render_to(image, recipe, max_edge, region, cancel, None)
-            .map(Output::pixels)
+        self.render_in(image, recipe, max_edge, region, cancel, None, None)?
+            .into_pixels()
     }
     /// As [`Self::render`], presented into a texture for `display` when the GPU renders
     /// the recipe, and otherwise as pixels.
@@ -105,30 +412,167 @@ impl PreviewRenderer {
         recipe: &Recipe,
         max_edge: u32,
         region: Option<[u32; 4]>,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
         display: Option<&gpu::Display>,
     ) -> Result<Output> {
-        let shown = recipe.as_rendered();
-        let recipe = shown.as_ref();
-        self.backend.used_gpu = false;
-        anyhow::ensure!(
-            !cancel.load(std::sync::atomic::Ordering::Relaxed),
-            "Render superseded"
-        );
-        let recipe = &recipe.checked()?;
-        if region.is_none()
-            && max_edge > 0
-            && let Some(out) = self.render_fit(image, recipe, max_edge, cancel, display)?
-        {
-            return Ok(out);
-        }
-        quality::render_preview(
+        self.render_in(image, recipe, max_edge, region, cancel, display, None)?
+            .sdr()
+    }
+    /// The HDR master of an edit with HDR on, as [`Self::render_to`] views it (the
+    /// whole photo within `max_edge`, or a 100% `region`), presented for `display`
+    /// as extended sRGB held to the display's `headroom`
+    /// (`color::hdr_output::extended_srgb`). It shares the SDR rendition's samples,
+    /// pyramid and caches, AI Denoise's source included. `None` when the GPU port
+    /// doesn't render this master (`pixel_params::supported_hdr`), or the GPU fails
+    /// or is off: [`super::render_hdr`] on the CPU is the reference and the fallback.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_hdr_to(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        max_edge: u32,
+        region: Option<[u32; 4]>,
+        headroom: f32,
+        cancel: Cancel<'_>,
+        display: &gpu::Display,
+    ) -> Result<Option<gpu::HdrFrame>> {
+        hdr_frame(self.render_in(
             image,
             recipe,
             max_edge,
             region,
             cancel,
-            Some(&mut self.stages(display)),
+            Some(display),
+            Some(headroom),
+        ))
+    }
+    /// Lets go of what the caches and the device keep of images that are gone, after
+    /// each render: by then the photo rendered has replaced the one before it in the
+    /// pyramid and the noise reduction, so what was made from the earlier photo can
+    /// be told and goes ([`StageCache::forget_gone`]), with what the device still
+    /// holds of it, whether or not this render uploaded anything.
+    fn forget_gone(&mut self) {
+        self.retouch.forget_gone();
+        self.forget_gone_pyramid();
+        self.cache.forget_gone();
+        if let Some(gpu) = &mut self.backend.gpu {
+            // An image the device held may be one a cache entry just let go of, and
+            // the image an entry is keyed by one only the device still held (including a
+            // GPU-only denoised photo whose pyramid and stage entries carry its tag).
+            gpu.forget_gone();
+            self.forget_gone_pyramid();
+            self.cache.forget_gone();
+        }
+    }
+    /// Drops `self.pyramid` once its source is gone, except when `RetouchCache::changed_from`
+    /// can still patch it incrementally on the next Fit or histogram render.
+    fn forget_gone_pyramid(&mut self) {
+        if self
+            .pyramid
+            .as_ref()
+            .is_some_and(|p| p.source_gone() && self.retouch.changed_from(p.source()).is_none())
+        {
+            self.pyramid = None;
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_in(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        max_edge: u32,
+        region: Option<[u32; 4]>,
+        cancel: Cancel<'_>,
+        display: Option<&gpu::Display>,
+        hdr: Option<f32>,
+    ) -> Result<Rendering> {
+        let out = self.render_view(image, recipe, max_edge, region, cancel, display, hdr);
+        self.forget_gone();
+        out
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn render_view(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        max_edge: u32,
+        region: Option<[u32; 4]>,
+        cancel: Cancel<'_>,
+        display: Option<&gpu::Display>,
+        hdr: Option<f32>,
+    ) -> Result<Rendering> {
+        let shown = recipe.as_rendered();
+        let recipe = shown.as_ref();
+        self.backend.used_gpu = false;
+        cancel.check("Render superseded")?;
+        let recipe = &recipe.checked()?;
+        self.hdr_files.keep_only(image);
+        if let Some(headroom) = hdr
+            && image.metadata.hdr_source.is_some()
+        {
+            let part = match region {
+                Some(region) => HdrFilePart::Region(region),
+                None => HdrFilePart::Whole(max_edge),
+            };
+            return self.render_hdr_file(image, recipe, part, headroom, cancel, display);
+        }
+        let resolved = match hdr {
+            Some(_) => quality::resolve_hdr(image, recipe),
+            None => quality::resolve(image, recipe),
+        };
+        if hdr.is_some() && !gpu_renders_hdr(image, recipe, &resolved.recipe) {
+            return Err(quality::HdrNotOnGpu.into());
+        }
+        if region.is_none()
+            && max_edge > 0
+            && let Some(out) = self.render_fit(image, &resolved, max_edge, cancel, display, hdr)?
+        {
+            return Ok(out);
+        }
+        let unresized = region.is_some()
+            || quality::output_size(resolved.geometry.width, resolved.geometry.height, max_edge)
+                == (resolved.geometry.width, resolved.geometry.height);
+        if unresized
+            && display.is_some()
+            && self.backend.resident_fallback.is_none()
+            && self.film_view == super::film::View::Image
+            && quality::resident_gpu_eligible(&resolved.recipe, image, hdr.is_some())
+            && let Some((recovered, tag)) = self.try_gpu_denoised(image, &resolved, cancel)?
+            && let Some(buf) = self
+                .backend
+                .gpu
+                .as_ref()
+                .and_then(|gpu| gpu.denoised_buffer(&tag))
+        {
+            let mut stages = self.stages(display);
+            stages.hdr = hdr;
+            if let Some(out) = quality::render_resident_gpu_preview(
+                &recovered,
+                &tag,
+                buf,
+                &resolved,
+                max_edge,
+                region,
+                cancel,
+                &mut stages,
+            )? {
+                return Ok(out);
+            }
+            cancel.check("Render superseded")?;
+        }
+        let ai = self.ai.clone();
+        self.release_replaced(image, &resolved.recipe, ai.as_ref(), cancel)?;
+        let mut stages = self.stages(display);
+        stages.hdr = hdr;
+        quality::render_preview(
+            image,
+            &resolved,
+            ai.as_ref(),
+            max_edge,
+            region,
+            crate::color::OutputSpace::Srgb,
+            cancel,
+            Some(&mut stages),
         )
     }
     fn stages<'a>(&'a mut self, display: Option<&'a gpu::Display>) -> Stages<'a> {
@@ -138,6 +582,8 @@ impl PreviewRenderer {
             backend: &mut self.backend,
             display,
             film_view: self.film_view,
+            hdr: None,
+            measure_crop: self.measure_crop,
         }
     }
     /// Fit and zoomed-out views from the smallest pyramid level with at least one
@@ -145,21 +591,38 @@ impl PreviewRenderer {
     fn render_fit(
         &mut self,
         image: &CameraImage,
-        recipe: &ValidRecipe,
+        resolved: &quality::Resolved,
         max_edge: u32,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
         display: Option<&gpu::Display>,
-    ) -> Result<Option<Output>> {
-        let full = Geometry::new(image, recipe, 0);
+        hdr: Option<f32>,
+    ) -> Result<Option<Rendering>> {
+        let full = resolved.geometry;
         let long = full.width.max(full.height);
         if long <= max_edge {
             return Ok(None);
         }
         let size = quality::output_size(full.width, full.height, max_edge);
         let needed = size.0.max(size.1) as f32 * image.width.max(image.height) as f32 / long as f32;
-        let (level, source) = self.level(image, recipe, needed, cancel)?;
         let region = [0, 0, size.0, size.1];
+        if let Some(out) = self.render_gpu_denoised_level(
+            image, resolved, needed, size, region, cancel, display, hdr,
+        )? {
+            return Ok(Some(out));
+        }
+        let k = Pyramid::level_index(image.width, image.height, needed);
+        let keep_resident = self.film_view == super::film::View::Image
+            && quality::keep_resident_on_readback(
+                &resolved.recipe,
+                image,
+                hdr.is_some(),
+                display.is_some(),
+                k == 0,
+            );
+        let (level, source) = self.level(image, resolved, needed, keep_resident, cancel)?;
         let mut stages = self.stages(display);
+        stages.hdr = hdr;
+        let recipe = &resolved.recipe;
         quality::render_level(&level, &source, recipe, size, region, cancel, &mut stages).map(Some)
     }
     /// A 100% `region` at half resolution or less, from the pyramid: immediate
@@ -170,10 +633,10 @@ impl PreviewRenderer {
         image: &CameraImage,
         recipe: &Recipe,
         region: [u32; 4],
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Rendered> {
-        self.render_region_preview_to(image, recipe, region, cancel, None)
-            .map(Output::pixels)
+        self.region_preview_in(image, recipe, region, cancel, None, None)?
+            .into_pixels()
     }
     /// As [`Self::render_region_preview`], presented for `display` when possible.
     pub fn render_region_preview_to(
@@ -181,14 +644,73 @@ impl PreviewRenderer {
         image: &CameraImage,
         recipe: &Recipe,
         region: [u32; 4],
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
         display: Option<&gpu::Display>,
     ) -> Result<Output> {
+        self.region_preview_in(image, recipe, region, cancel, display, None)?
+            .sdr()
+    }
+    /// As [`Self::render_region_preview_to`] for an HDR master, as
+    /// [`Self::render_hdr_to`] presents it.
+    pub fn render_hdr_region_preview_to(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        region: [u32; 4],
+        headroom: f32,
+        cancel: Cancel<'_>,
+        display: &gpu::Display,
+    ) -> Result<Option<gpu::HdrFrame>> {
+        hdr_frame(self.region_preview_in(
+            image,
+            recipe,
+            region,
+            cancel,
+            Some(display),
+            Some(headroom),
+        ))
+    }
+    fn region_preview_in(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        region: [u32; 4],
+        cancel: Cancel<'_>,
+        display: Option<&gpu::Display>,
+        hdr: Option<f32>,
+    ) -> Result<Rendering> {
+        let out = self.region_preview_view(image, recipe, region, cancel, display, hdr);
+        self.forget_gone();
+        out
+    }
+    fn region_preview_view(
+        &mut self,
+        image: &CameraImage,
+        recipe: &Recipe,
+        region: [u32; 4],
+        cancel: Cancel<'_>,
+        display: Option<&gpu::Display>,
+        hdr: Option<f32>,
+    ) -> Result<Rendering> {
         let shown = recipe.as_rendered();
         let recipe = shown.as_ref();
         self.backend.used_gpu = false;
         let recipe = &recipe.checked()?;
-        let full = Geometry::new(image, recipe, 0);
+        self.hdr_files.keep_only(image);
+        if let Some(headroom) = hdr
+            && image.metadata.hdr_source.is_some()
+        {
+            let part = HdrFilePart::Preview(region);
+            return self.render_hdr_file(image, recipe, part, headroom, cancel, display);
+        }
+        let resolved = match hdr {
+            Some(_) => quality::resolve_hdr(image, recipe),
+            None => quality::resolve(image, recipe),
+        };
+        if hdr.is_some() && !gpu_renders_hdr(image, recipe, &resolved.recipe) {
+            return Err(quality::HdrNotOnGpu.into());
+        }
+        let full = resolved.geometry;
         let [x, y, w, h] = region;
         anyhow::ensure!(
             w > 0
@@ -207,10 +729,106 @@ impl PreviewRenderer {
         let (px, py) = (x >> k, y >> k);
         let (pw, ph) = (div(w).min(size.0 - px), div(h).min(size.1 - py));
         let needed = image.width.max(image.height).div_ceil(1 << k) as f32;
-        let (level, source) = self.level(image, recipe, needed, cancel)?;
         let region = [px, py, pw, ph];
+        if let Some(out) = self.render_gpu_denoised_level(
+            image, &resolved, needed, size, region, cancel, display, hdr,
+        )? {
+            return Ok(out);
+        }
+        let level_k = Pyramid::level_index(image.width, image.height, needed);
+        let keep_resident = self.film_view == super::film::View::Image
+            && quality::keep_resident_on_readback(
+                &resolved.recipe,
+                image,
+                hdr.is_some(),
+                display.is_some(),
+                level_k == 0,
+            );
+        let (level, source) = self.level(image, &resolved, needed, keep_resident, cancel)?;
         let mut stages = self.stages(display);
+        stages.hdr = hdr;
+        let recipe = &resolved.recipe;
         quality::render_level(&level, &source, recipe, size, region, cancel, &mut stages)
+    }
+    /// An HDR file's master on the GPU, as `render_hdr` renders it on the CPU: from
+    /// the pseudo-scene of its light, through the same stages as a raw's
+    /// (`quality::hdr_file_recipe`). A whole photo within an edge renders from the
+    /// light reduced to twice that edge, as `render_hdr_preview` does; a 100% region,
+    /// or the whole photo at full size, from the full light; a 100% drag's preview
+    /// from the light at that preview's scale. `HdrNotOnGpu` where the port doesn't
+    /// render the master.
+    fn render_hdr_file(
+        &mut self,
+        image: &CameraImage,
+        recipe: &crate::model::valid::ValidRecipe<'_>,
+        part: HdrFilePart,
+        headroom: f32,
+        cancel: Cancel<'_>,
+        display: Option<&gpu::Display>,
+    ) -> Result<Rendering> {
+        let mut resolved = recipe.resolved_hdr(&image.metadata);
+        let gain = quality::hdr_file_recipe(resolved.to_mut(), &image.metadata);
+        if crate::model::hdr::check_for(recipe, &image.metadata).is_err()
+            || !super::pipeline::pixel_params::supported_hdr(&resolved, &image.metadata)
+        {
+            return Err(quality::HdrNotOnGpu.into());
+        }
+        let full = super::Geometry::new(image, &resolved, 0);
+        let long = full.width.max(full.height);
+        let image_long = image.width.max(image.height);
+        // The light's long edge to reduce to (0 for full size), the output's size and
+        // the part of it rendered.
+        let (edge, size, region) = match part {
+            HdrFilePart::Whole(max_edge) if max_edge > 0 && long > max_edge => {
+                let size = quality::output_size(full.width, full.height, max_edge);
+                (max_edge.saturating_mul(2), size, [0, 0, size.0, size.1])
+            }
+            HdrFilePart::Whole(_) => {
+                let size = (full.width, full.height);
+                (0, size, [0, 0, size.0, size.1])
+            }
+            HdrFilePart::Region(region) => (0, (full.width, full.height), region),
+            HdrFilePart::Preview([x, y, w, h]) => {
+                // As `region_preview_in`: halved until at most PREVIEW_PIXELS.
+                let mut k = 1;
+                while (w as u64 * h as u64) >> (2 * k) > PREVIEW_PIXELS && k < 4 {
+                    k += 1;
+                }
+                let div = |v: u32| v.div_ceil(1 << k).max(1);
+                let size = (div(full.width), div(full.height));
+                let (px, py) = (x >> k, y >> k);
+                let region = [px, py, div(w).min(size.0 - px), div(h).min(size.1 - py)];
+                (image_long.div_ceil(1 << k), size, region)
+            }
+        };
+        let edge = if edge >= image_long { 0 } else { edge };
+        let scene = self.hdr_files.scene(image, gain, edge)?;
+        // An HDR file has no noise reduction, AI Denoise, retouching or lens
+        // corrections in HDR (`model::hdr::check_hdr_file`), and a rendered file's
+        // recovery is the file itself: the scene is what the stages sample.
+        let source = quality::Retouched {
+            image: scene.clone(),
+            unretouched: scene.clone(),
+            recovered: scene.clone(),
+        };
+        let mut stages = Stages {
+            cache: &mut self.hdr_files.cache,
+            retouch: &mut self.hdr_files.retouch,
+            backend: &mut self.backend,
+            display,
+            hdr: Some(headroom),
+            film_view: self.film_view,
+            measure_crop: None,
+        };
+        quality::render_level(
+            &scene,
+            &source,
+            &resolved,
+            size,
+            region,
+            cancel,
+            &mut stages,
+        )
     }
     /// The pyramid level for `needed` source pixels on the long edge, and the level-0
     /// image (recovered and retouched), building the pyramid when the photo changed and
@@ -218,51 +836,73 @@ impl PreviewRenderer {
     fn level(
         &mut self,
         image: &CameraImage,
-        recipe: &Recipe,
+        resolved: &quality::Resolved,
         needed: f32,
-        cancel: &AtomicBool,
+        keep_resident: bool,
+        cancel: Cancel<'_>,
     ) -> Result<(Arc<CameraImage>, quality::Retouched)> {
-        if recipe.lens_ca {
-            crate::lens::auto_ca::prime(image);
-        }
-        let source = quality::retouched(image, recipe, cancel, Some(&mut self.retouch))?;
+        let ai = self.ai.clone();
+        self.release_replaced(image, &resolved.recipe, ai.as_ref(), cancel)?;
+        let source = resolved.source_with_backend(
+            image,
+            ai.as_ref(),
+            cancel,
+            Some(&mut self.retouch),
+            Some(&mut self.backend),
+            keep_resident,
+        )?;
         match &mut self.pyramid {
-            Some(p) if Arc::ptr_eq(p.source(), &source.image) => {}
+            Some(p) if p.source().is_cpu(&source.image) => {}
             Some(p) if self.retouch.changed_from(p.source()).is_some() => {
                 let rects = self.retouch.changed_from(p.source()).unwrap().to_vec();
-                p.update(source.image.clone(), &rects);
+                p.update(&source.image, &rects);
             }
-            _ => self.pyramid = Some(Pyramid::new(source.image.clone())),
+            _ => self.pyramid = Some(Pyramid::new(&source.image)),
         }
         let pyramid = self.pyramid.as_mut().unwrap();
-        let full = quality::Retouched {
-            image: pyramid.source().clone(),
-            unretouched: source.unretouched,
-        };
-        Ok((pyramid.level_for(needed), full))
+        let level = pyramid.level_for(&source.image, needed);
+        Ok((level, source))
     }
     #[cfg(test)]
     pub(crate) fn finish(
         &mut self,
         image: &Rendered,
         recipe: &Recipe,
+        sigma: f32,
         max_edge: u32,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Option<Rendered> {
-        self.backend.finish(image, recipe, max_edge, cancel)
+        self.backend.finish(image, recipe, sigma, max_edge, cancel)
+    }
+}
+/// What [`PreviewRenderer::render_hdr_file`] renders of an HDR file's master.
+#[derive(Clone, Copy)]
+enum HdrFilePart {
+    /// The whole photo within this long edge (0 for full size).
+    Whole(u32),
+    /// This region at 100%.
+    Region([u32; 4]),
+    /// A 100% drag's reduced preview of this region.
+    Preview([u32; 4]),
+}
+/// An HDR render's frame, or `None` where the GPU port doesn't render it.
+fn hdr_frame(out: Result<Rendering>) -> Result<Option<gpu::HdrFrame>> {
+    match out {
+        Ok(Rendering::Hdr(frame)) => Ok(Some(*frame)),
+        Ok(_) => Err(anyhow::anyhow!("An HDR render gave an SDR frame")),
+        Err(e) if e.is::<quality::HdrNotOnGpu>() => Ok(None),
+        Err(e) => Err(e),
     }
 }
 impl Backend {
     pub(crate) fn has_gpu(&self) -> bool {
         self.gpu.is_some()
     }
-    /// Runs `stage` on the GPU; a failure other than cancellation disables the GPU,
-    /// so a failing device is not retried on every slider movement.
     /// Runs a stage of the resident path (see `quality::render_resident`); a failure
     /// other than cancellation turns that path off, not the GPU.
     pub(crate) fn run_resident<T>(
         &mut self,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
         stage: impl FnOnce(&mut gpu::Processor) -> Result<T>,
     ) -> Option<T> {
         if self.resident_fallback.is_some() {
@@ -272,16 +912,49 @@ impl Backend {
         match stage(gpu) {
             Ok(out) => Some(out),
             Err(error) => {
-                if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if !cancel.is_cancelled() {
                     self.resident_fallback = Some(error.to_string());
                 }
                 None
             }
         }
     }
+    /// Runs a shared GPU Laplacian pyramid stage (NR or Texture). Cancellation and
+    /// per-photo out-of-memory errors fall back to CPU for this attempt without
+    /// disabling future pyramid stages or resident GPU sampling; any other device error
+    /// sets only `pyramid_fallback` (turning GPU pyramid stages off), leaving
+    /// `resident_fallback` untouched.
+    pub(crate) fn run_pyramid<T>(
+        &mut self,
+        cancel: Cancel<'_>,
+        stage: impl FnOnce(&mut gpu::Processor) -> Result<T>,
+    ) -> Option<T> {
+        if self.pyramid_fallback.is_some() {
+            return None;
+        }
+        let gpu = self.gpu.as_mut()?;
+        let result = stage(gpu);
+        self.finish_pyramid_attempt(cancel, result)
+    }
+    fn finish_pyramid_attempt<T>(&mut self, cancel: Cancel<'_>, result: Result<T>) -> Option<T> {
+        match result {
+            Ok(out) => Some(out),
+            Err(error) => {
+                if !cancel.is_cancelled() && !error.is::<gpu::PyramidOutOfMemory>() {
+                    self.pyramid_fallback = Some(error.to_string());
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.forget_denoised();
+                    }
+                }
+                None
+            }
+        }
+    }
+    /// Runs `stage` on the GPU; a failure other than cancellation disables the GPU,
+    /// so a failing device is not retried on every slider movement.
     pub(crate) fn run<T>(
         &mut self,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
         stage: impl FnOnce(&mut gpu::Processor) -> Result<T>,
     ) -> Option<T> {
         let gpu = self.gpu.as_mut()?;
@@ -291,7 +964,7 @@ impl Backend {
                 Some(out)
             }
             Err(error) => {
-                if !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                if !cancel.is_cancelled() {
                     self.fallback = Some(error.to_string());
                     self.gpu = None;
                 }
@@ -303,10 +976,20 @@ impl Backend {
         &mut self,
         image: &Rendered,
         recipe: &Recipe,
+        sigma: f32,
         max_edge: u32,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Option<Rendered> {
-        self.run(cancel, |gpu| gpu.finish(image, recipe, max_edge, cancel))
+        // An image too large for the device is finished on the CPU, without turning
+        // the GPU off for the next one.
+        if !(self.gpu.as_ref())
+            .is_some_and(|gpu| gpu.fits_finish(image.width, image.height, max_edge))
+        {
+            return None;
+        }
+        self.run(cancel, |gpu| {
+            gpu.finish(image, recipe, sigma, max_edge, cancel)
+        })
     }
     /// Whether the GPU can develop `samples` with `params`; checked before [`Self::run`],
     /// so a region too large for the device renders on the CPU without turning the GPU
@@ -320,11 +1003,22 @@ impl Backend {
             .as_ref()
             .is_some_and(|gpu| gpu.fits_develop(samples.width, samples.height, params))
     }
+    /// [`Self::fits`], and the frame `finish` crops fits the device's textures.
+    fn fits_frame(
+        &self,
+        samples: &super::pipeline::Samples,
+        params: &super::pipeline::pixel_params::PixelParams,
+        finish: &gpu::Finish,
+    ) -> bool {
+        self.fits(samples, params)
+            && (self.gpu.as_ref())
+                .is_some_and(|gpu| gpu.fits_present(samples.width, samples.height, finish.crop))
+    }
     pub(crate) fn develop(
         &mut self,
         samples: &Arc<super::pipeline::Samples>,
         params: &super::pipeline::pixel_params::PixelParams,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Option<Rendered> {
         if !self.fits(samples, params) {
             return None;
@@ -338,9 +1032,9 @@ impl Backend {
         recipe: &Recipe,
         finish: &gpu::Finish,
         display: &gpu::Display,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Option<gpu::Frame> {
-        if !self.fits(samples, params) {
+        if !self.fits_frame(samples, params, finish) {
             return None;
         }
         self.run(cancel, |gpu| {
@@ -354,11 +1048,48 @@ impl Backend {
             )
         })
     }
+    /// As [`Self::present`] for an HDR master's parameters, held to `headroom`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn present_hdr(
+        &mut self,
+        samples: &Arc<super::pipeline::Samples>,
+        params: &super::pipeline::pixel_params::PixelParams,
+        recipe: &Recipe,
+        finish: &gpu::Finish,
+        display: &gpu::Display,
+        headroom: f32,
+        cancel: Cancel<'_>,
+    ) -> Option<gpu::HdrFrame> {
+        if !self.fits_frame(samples, params, finish) {
+            return None;
+        }
+        self.run(cancel, |gpu| {
+            gpu.present_hdr(
+                gpu::Input::Cpu(samples),
+                params,
+                recipe,
+                finish,
+                display,
+                headroom,
+                cancel,
+            )
+        })
+    }
+}
+
+/// Whether the GPU renders the HDR master of `recipe` (resolved for it as `resolved`): the
+/// master renders (`model::hdr::check_for`, on the recipe as edited, as the CPU's master
+/// checks it), and the GPU port covers it (`supported_hdr`, on the resolved recipe,
+/// whose look settings are its own).
+fn gpu_renders_hdr(image: &CameraImage, recipe: &Recipe, resolved: &Recipe) -> bool {
+    crate::model::hdr::check_for(recipe, &image.metadata).is_ok()
+        && super::pipeline::pixel_params::supported_hdr(resolved, &image.metadata)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
     fn image(width: u32, height: u32, value: f32) -> CameraImage {
         CameraImage {
             recovered: Default::default(),
@@ -378,7 +1109,262 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
         }
+    }
+    /// The GPU renders the HDR master of what the CPU's master renders, no more: a look's
+    /// Clarity +10 with the user's +35 renders on both, and the user's −60 (refused, though
+    /// the look's +10 brings it to −50) on neither.
+    #[test]
+    fn the_gpu_renders_the_hdr_masters_the_cpu_renders() {
+        use crate::camera_profiles::CameraProfile;
+        let mut im = image(8, 8, 0.4);
+        im.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        let mut look = CameraProfile::creative_for_test(&im.metadata);
+        look.enhanced.as_mut().unwrap().clarity = 0.1;
+        let mut r = Recipe {
+            profile: Some(Arc::new(look)),
+            sharpening: 0.,
+            ..Default::default()
+        };
+        r.hdr.enabled = true;
+        r.hdr.limit = 4.;
+        let gpu = |r: &Recipe| {
+            let checked = r.checked().unwrap();
+            let resolved = quality::resolve_hdr(&im, &checked);
+            gpu_renders_hdr(&im, r, &resolved.recipe)
+        };
+        r.effects.clarity = 0.35;
+        assert!(crate::model::hdr::check_for(&r, &im.metadata).is_ok());
+        assert!(gpu(&r));
+        r.effects.clarity = -0.6;
+        assert!(crate::model::hdr::check_for(&r, &im.metadata).is_err());
+        assert!(!gpu(&r));
+    }
+    /// A render in a space other than sRGB never reaches the preview's GPU or caches:
+    /// given them, it is refused before anything renders.
+    #[test]
+    fn only_srgb_renders_take_the_previews_stages() {
+        let mut p = PreviewRenderer::default();
+        let im = image(40, 30, 0.2);
+        let recipe = Recipe::default();
+        let r = recipe.checked().unwrap();
+        let resolved = quality::resolve(&im, &r);
+        for space in [
+            crate::color::OutputSpace::AdobeRgb,
+            crate::color::OutputSpace::ProPhoto,
+        ] {
+            let refused = quality::render_preview(
+                &im,
+                &resolved,
+                None,
+                0,
+                None,
+                space,
+                Cancel::NEVER,
+                Some(&mut p.stages(None)),
+            );
+            assert!(refused.is_err(), "{space:?}");
+        }
+        let srgb = quality::render_preview(
+            &im,
+            &resolved,
+            None,
+            0,
+            None,
+            crate::color::OutputSpace::Srgb,
+            Cancel::NEVER,
+            Some(&mut p.stages(None)),
+        );
+        assert!(srgb.is_ok());
+    }
+    /// What the caches keep of a photo goes when the next photo is rendered, whichever
+    /// stages that one uses. Entries left only when newer ones of their own stage
+    /// pushed them out, so a photo with Texture left its detail behind (526 MB of a
+    /// 61-megapixel photo's) for as long as the photos after it had none.
+    #[test]
+    fn a_photo_left_takes_its_cached_stages_with_it() {
+        let cancel = AtomicBool::new(false);
+        let mut p = PreviewRenderer::default();
+        let mut textured = Recipe::default();
+        textured.effects.texture = 0.4;
+        textured.shadows = 0.3;
+        let a = image(400, 300, 0.2);
+        p.render(&a, &textured, 60, None, Cancel::new(&cancel))
+            .unwrap();
+        p.render(
+            &a,
+            &textured,
+            0,
+            Some([0, 0, 100, 80]),
+            Cancel::new(&cancel),
+        )
+        .unwrap();
+        assert!(p.cache.texture_detail.len() > 0 && p.cache.textured.len() > 0);
+        let left = Arc::downgrade(a.recovered.get().unwrap());
+        drop(a);
+        // The next photo, with no Texture: rendered once, as a photo only looked at is.
+        let plain = Recipe::default();
+        let b = image(400, 300, 0.6);
+        p.render(&b, &plain, 60, None, Cancel::new(&cancel))
+            .unwrap();
+        assert_eq!(left.strong_count(), 0, "the photo left is still held");
+        // What is kept is what a renderer that never saw the first photo keeps.
+        let mut fresh = PreviewRenderer::default();
+        fresh
+            .render(&b, &plain, 60, None, Cancel::new(&cancel))
+            .unwrap();
+        let kept = |p: &PreviewRenderer| {
+            [
+                p.cache.measured.len(),
+                p.cache.texture_detail.len(),
+                p.cache.textured.len(),
+                p.cache.samples.len(),
+                p.cache.masks.len(),
+                p.cache.measures.lock().unwrap().len(),
+            ]
+        };
+        assert_eq!(kept(&p), kept(&fresh));
+        assert_eq!(p.cache.texture_detail.len(), 0);
+        // The photo shown keeps its own: the same view again is what it was.
+        let again = p
+            .render(&b, &plain, 60, None, Cancel::new(&cancel))
+            .unwrap();
+        let first = fresh
+            .render(&b, &plain, 60, None, Cancel::new(&cancel))
+            .unwrap();
+        assert_eq!(again.pixels, first.pixels);
+        assert_eq!(kept(&p), kept(&fresh));
+    }
+    /// Dropping a photo frees its highlight-recovered image immediately without waiting
+    /// for another render: neither the pyramid nor the stage or retouch caches keep a
+    /// strong reference to the level-0 decode.
+    #[test]
+    fn dropping_a_photo_releases_its_recovered_image_immediately() {
+        let mut p = PreviewRenderer::default();
+        let mut r = Recipe {
+            shadows: 0.25,
+            ..Default::default()
+        };
+        r.noise_chroma = 0.;
+        r.noise_luma = 0.;
+        let a = image(400, 300, 0.25);
+        p.render(&a, &r, 60, None, Cancel::NEVER).unwrap();
+        p.render(&a, &r, 0, Some([0, 0, 100, 80]), Cancel::NEVER)
+            .unwrap();
+        let weak = Arc::downgrade(a.recovered.get().unwrap());
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "only the photo itself should hold recovered strongly"
+        );
+        drop(a);
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "caches must not hold recovered alive after drop(photo)"
+        );
+        assert!(p.pyramid.as_ref().unwrap().source_gone());
+    }
+    /// Editing a retouch spot at 100% keeps the existing pyramid alive across `forget_gone`
+    /// so the subsequent Fit / whole-photo histogram render updates only the changed tiles
+    /// (`Pyramid::update`) instead of rebuilding the whole pyramid from scratch.
+    #[test]
+    fn retouch_edit_at_100_keeps_pyramid_for_incremental_update() {
+        use crate::model::retouch::{RetouchMode, RetouchOp, RetouchShape};
+        let mut p = PreviewRenderer::default();
+        let a = image(400, 300, 0.25);
+        let mut r = Recipe::default();
+        r.retouch.push(RetouchOp {
+            mode: RetouchMode::Clone,
+            shape: RetouchShape::Spot {
+                center: [0.25, 0.25],
+                radius: 0.04,
+            },
+            feather: 0.5,
+            opacity: 1.,
+            offset: [0.1, 0.05],
+            patch: None,
+        });
+        // Initial Fit builds `self.pyramid` on retouched image R1.
+        p.render(&a, &r, 100, None, Cancel::NEVER).unwrap();
+        let r1_source = p.pyramid.as_ref().unwrap().source().clone();
+        // Adding a second spot at 100% replaces R1 with R2; `forget_gone` must keep the
+        // pyramid because `retouch.changed_from(R1)` can update it incrementally.
+        r.retouch.push(RetouchOp {
+            mode: RetouchMode::Clone,
+            shape: RetouchShape::Spot {
+                center: [0.7, 0.6],
+                radius: 0.04,
+            },
+            feather: 0.5,
+            opacity: 1.,
+            offset: [-0.1, -0.05],
+            patch: None,
+        });
+        p.render(&a, &r, 0, Some([0, 0, 100, 80]), Cancel::NEVER)
+            .unwrap();
+        let kept = p
+            .pyramid
+            .as_ref()
+            .expect("100% retouch edit must not evict pyramid needed for incremental update");
+        assert!(*kept.source() == r1_source);
+        assert!(p.retouch.changed_from(kept.source()).is_some());
+        // The next Fit render patches the existing pyramid and matches a fresh renderer.
+        let fit = p.render(&a, &r, 100, None, Cancel::NEVER).unwrap();
+        let fresh = PreviewRenderer::default()
+            .render(&a, &r, 100, None, Cancel::NEVER)
+            .unwrap();
+        assert_eq!(fit.pixels, fresh.pixels);
+        assert!(*p.pyramid.as_ref().unwrap().source() != r1_source);
+        // Dropping `a` still releases everything cleanly on the next render.
+        let weak = Arc::downgrade(a.recovered.get().unwrap());
+        drop(a);
+        assert_eq!(weak.strong_count(), 0);
+        let b = image(200, 150, 0.4);
+        p.render(&b, &Recipe::default(), 100, None, Cancel::NEVER)
+            .unwrap();
+        assert!(!p.pyramid.as_ref().unwrap().source_gone());
+    }
+    /// A decode that holds one buffer with its recovered image, as the app opens
+    /// one, previews as a decode with a buffer of its own does: Fit from the
+    /// pyramid of its recovered image, by identity, and regions from that image.
+    /// Rendering never copies the decode out.
+    #[test]
+    fn a_decode_holding_one_buffer_with_its_recovered_image_previews_the_same() {
+        let cancel = AtomicBool::new(false);
+        let bright = || {
+            let mut im = image(400, 300, 0.7);
+            // The upper half stays dark: recovery leaves it alone.
+            for p in &mut im.pixels[..400 * 150] {
+                *p = [0.1, 0.12, 0.05];
+            }
+            im
+        };
+        let apart = bright();
+        let one = quality::with_recovered(bright(), Cancel::new(&cancel)).unwrap();
+        let recovered = one.recovered.get().unwrap().clone();
+        assert!(one.pixels.shares_buffer(&recovered.pixels));
+        assert_ne!(one.pixels, recovered.pixels);
+        let (mut p, mut q) = (PreviewRenderer::default(), PreviewRenderer::default());
+        let r = Recipe {
+            highlights: -0.6,
+            ..Default::default()
+        };
+        for (edge, region) in [(60, None), (0, Some([120, 100, 100, 80])), (0, None)] {
+            let own = p
+                .render(&apart, &r, edge, region, Cancel::new(&cancel))
+                .unwrap();
+            let shared = q
+                .render(&one, &r, edge, region, Cancel::new(&cancel))
+                .unwrap();
+            assert_eq!(own.pixels, shared.pixels, "{edge} {region:?}");
+        }
+        assert!(q.pyramid.as_ref().unwrap().source().is_cpu(&recovered));
+        assert!(
+            one.pixels.shares_buffer(&recovered.pixels),
+            "rendering copied the decode out"
+        );
     }
     #[test]
     fn fit_uses_a_pyramid_level_and_never_reuses_another_photo() {
@@ -386,22 +1372,31 @@ mod tests {
         let r = Recipe::default();
         let cancel = AtomicBool::new(false);
         let a = image(400, 300, 0.2);
-        let fit = p.render(&a, &r, 60, None, &cancel).unwrap();
+        let fit = p.render(&a, &r, 60, None, Cancel::new(&cancel)).unwrap();
         assert_eq!((fit.width, fit.height), (60, 45));
         let source = p.pyramid.as_ref().unwrap().source().clone();
-        assert!(Arc::ptr_eq(&source, a.recovered.get().unwrap()));
-        assert_eq!(p.pyramid.as_mut().unwrap().level_for(60.).width, 100);
+        assert!(source.is_cpu(a.recovered.get().unwrap()));
+        assert_eq!(
+            p.pyramid
+                .as_mut()
+                .unwrap()
+                .level_for(a.recovered.get().unwrap(), 60.)
+                .width,
+            100
+        );
         let b = image(400, 300, 0.6);
-        let other = p.render(&b, &r, 60, None, &cancel).unwrap();
+        let other = p.render(&b, &r, 60, None, Cancel::new(&cancel)).unwrap();
         assert_ne!(fit.pixels, other.pixels);
-        assert!(!Arc::ptr_eq(p.pyramid.as_ref().unwrap().source(), &source));
+        assert!(*p.pyramid.as_ref().unwrap().source() != source);
         // Regions and full-size views always use the full image.
-        let region = p.render(&a, &r, 0, Some([0, 0, 10, 10]), &cancel).unwrap();
+        let region = p
+            .render(&a, &r, 0, Some([0, 0, 10, 10]), Cancel::new(&cancel))
+            .unwrap();
         assert_eq!(region.width, 10);
-        let full = p.render(&a, &r, 400, None, &cancel).unwrap();
+        let full = p.render(&a, &r, 400, None, Cancel::new(&cancel)).unwrap();
         assert_eq!(
             full.pixels,
-            quality::render(&a, &r.checked().unwrap(), 400, None)
+            quality::render(&a, &r.checked().unwrap(), 400, None, Cancel::NEVER)
                 .unwrap()
                 .pixels
         );
@@ -432,9 +1427,10 @@ mod tests {
         // each size is `effects::grain`'s).
         let cancel = AtomicBool::new(false);
         for edge in [100, 180, 300] {
-            let expected = quality::render(&im, &r.checked().unwrap(), edge, None).unwrap();
+            let expected =
+                quality::render(&im, &r.checked().unwrap(), edge, None, Cancel::NEVER).unwrap();
             let fit = PreviewRenderer::default()
-                .render(&im, &r, edge, None, &cancel)
+                .render(&im, &r, edge, None, Cancel::new(&cancel))
                 .unwrap();
             assert_eq!((fit.width, fit.height), (expected.width, expected.height));
             let error = fit
@@ -445,10 +1441,517 @@ mod tests {
                 .map(|(a, b)| (a - b).abs())
                 .sum::<f32>()
                 / (fit.pixels.len() * 3) as f32;
-            // 0.0115 at edge 100. The old vignette darkened most of the frame and hid
-            // part of the pyramid's error; Camera Raw's mask leaves more of it lit.
-            assert!(error < 0.012, "edge {edge}: mean error {error}");
+            // 0.0118 at edge 100, 0.0121 at edge 180 (0.0083 without Clarity and 0.0038
+            // with Clarity alone; both Fit and export share one MapBase, and the 7 px
+            // sine ripple averages out on the reduced pyramid before nonlinear Clarity,
+            // texture and sharpening). The old vignette darkened most of the frame and
+            // hid part of the pyramid's error.
+            assert!(error < 0.013, "edge {edge}: mean error {error}");
         }
+    }
+    /// A photo with fine detail, and its half-size decode: each pixel the mean of a
+    /// 2 × 2 block, marked `fast` and keeping the photo's metadata, as
+    /// `demosaic::half` makes it.
+    fn photo_and_half(w: u32, h: u32) -> (CameraImage, CameraImage) {
+        let mut full = image(w, h, 0.);
+        for (i, p) in full.pixels.iter_mut().enumerate() {
+            let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
+            let v = 0.3 + 0.12 * (x * 0.21).sin() * (y * 0.17).cos() + 0.06 * (x * 0.09).sin();
+            *p = [v * 1.1, v, v * 0.7];
+        }
+        let (hw, hh) = (w / 2, h / 2);
+        let mut half = full.clone();
+        (half.width, half.height, half.fast) = (hw, hh, true);
+        half.pixels = (0..hw * hh)
+            .map(|i| {
+                let (x, y) = (2 * (i % hw), 2 * (i / hw));
+                let at = |dx: u32, dy: u32| full.pixels[((y + dy) * w + x + dx) as usize];
+                let [a, b, c, d] = [at(0, 0), at(1, 0), at(0, 1), at(1, 1)];
+                std::array::from_fn(|k| (a[k] + b[k] + c[k] + d[k]) / 4.)
+            })
+            .collect();
+        (full, half)
+    }
+    fn mean_error(a: &Rendered, b: &Rendered) -> f32 {
+        assert_eq!((a.width, a.height), (b.width, b.height));
+        a.pixels
+            .iter()
+            .flatten()
+            .zip(b.pixels.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .sum::<f32>()
+            / (a.pixels.len() * 3) as f32
+    }
+    /// A half-size decode renders as its photo rendered whole and resized to the same
+    /// size: sharpening is sized in the photo's pixels, not the reduced image's, so a
+    /// Standard preview built from it sharpens as an export does.
+    #[test]
+    fn a_reduced_decode_sharpens_as_the_photo_resized() {
+        let (w, h) = (640, 424);
+        let (full, half) = photo_and_half(w, h);
+        let recipe = Recipe {
+            sharpening: 1.,
+            sharpening_radius: 3.,
+            ..Default::default()
+        };
+        let r = recipe.checked().unwrap();
+        let expected = quality::render(&full, &r, w / 2, None, Cancel::NEVER).unwrap();
+        let reduced = quality::render(&half, &r, w / 2, None, Cancel::NEVER).unwrap();
+        let unsharpened = Recipe {
+            sharpening: 0.,
+            ..Default::default()
+        };
+        let unsharpened = unsharpened.checked().unwrap();
+        let plain = quality::render(&half, &unsharpened, w / 2, None, Cancel::NEVER).unwrap();
+        let error = mean_error(&reduced, &expected);
+        // What sharpening adds to the photo resized: the error must be a small share of
+        // it. Measured: 0.25 of it; sharpened at the full-size radius, 7.1 times it.
+        let effect = mean_error(&plain, &expected);
+        assert!(
+            error < 0.35 * effect,
+            "error {error} against sharpening's {effect}"
+        );
+    }
+    /// The Fit of a half-size decode, from its pyramid as the Library's edited previews
+    /// render it, sharpens as the photo's Fit does.
+    #[test]
+    fn a_reduced_decode_s_fit_sharpens_as_the_photo_s() {
+        let (w, h) = (640, 424);
+        let (full, half) = photo_and_half(w, h);
+        let r = Recipe {
+            sharpening: 1.,
+            sharpening_radius: 3.,
+            ..Default::default()
+        };
+        let unsharpened = Recipe {
+            sharpening: 0.,
+            ..r.clone()
+        };
+        let cancel = AtomicBool::new(false);
+        let fit = |im: &CameraImage, r: &Recipe| {
+            PreviewRenderer::default()
+                .render(im, r, 200, None, Cancel::new(&cancel))
+                .unwrap()
+        };
+        let expected = fit(&full, &r);
+        let error = mean_error(&fit(&half, &r), &expected);
+        let effect = mean_error(&fit(&half, &unsharpened), &expected);
+        // Measured: 0.04 of it; sharpened at the full-size radius, 11 times it.
+        assert!(
+            error < 0.35 * effect,
+            "error {error} against sharpening's {effect}"
+        );
+    }
+    /// A half-size decode's grain is as strong as its photo's grain resized to the same
+    /// size: drawn for the photo's pixels, not the reduced image's.
+    #[test]
+    fn a_reduced_decode_grains_as_the_photo_resized() {
+        let (w, h) = (640, 424);
+        let mut full = image(w, h, 0.);
+        full.pixels.fill([0.18; 3]);
+        let mut half = image(w / 2, h / 2, 0.);
+        half.pixels.fill([0.18; 3]);
+        (half.metadata.width, half.metadata.height, half.fast) = (w, h, true);
+        let mut r = Recipe {
+            sharpening: 0.,
+            ..Default::default()
+        };
+        r.effects.grain = 0.6;
+        r.effects.grain_size = 0.25;
+        let checked = r.checked().unwrap();
+        let spread = |im: &Rendered| {
+            let n = im.pixels.len() as f32;
+            let mean = im.pixels.iter().map(|p| p[1]).sum::<f32>() / n;
+            (im.pixels.iter().map(|p| (p[1] - mean).powi(2)).sum::<f32>() / n).sqrt()
+        };
+        let expected = quality::render(&full, &checked, w / 2, None, Cancel::NEVER).unwrap();
+        let reduced = quality::render(&half, &checked, w / 2, None, Cancel::NEVER).unwrap();
+        // Measured: 1.12; drawn for the reduced image's own pixels, 2.4.
+        let ratio = spread(&reduced) / spread(&expected);
+        assert!((0.8..1.25).contains(&ratio), "grain strength ratio {ratio}");
+    }
+    /// A full-size decode whose metadata gives another size (a decoder's margins or
+    /// turned sensor) renders exactly as before: only a reduced decode is scaled.
+    #[test]
+    fn a_full_decode_renders_at_its_own_scale_whatever_its_metadata_says() {
+        let (full, _) = photo_and_half(320, 212);
+        let mut other = full.clone();
+        (other.metadata.width, other.metadata.height) = (640, 424);
+        let mut r = Recipe {
+            sharpening: 1.,
+            sharpening_radius: 3.,
+            ..Default::default()
+        };
+        r.effects.grain = 0.5;
+        let checked = r.checked().unwrap();
+        let r = &checked;
+        let a = quality::render(&full, r, 0, None, Cancel::NEVER).unwrap();
+        let b = quality::render(&other, r, 0, None, Cancel::NEVER).unwrap();
+        assert_eq!(a.pixels, b.pixels);
+    }
+    fn hash(x: u32, y: u32, c: u32) -> f32 {
+        let mut v =
+            x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b) ^ c.wrapping_mul(0xc2b2ae35);
+        v ^= v >> 15;
+        v = v.wrapping_mul(0x2c1b3c6d);
+        v ^= v >> 12;
+        (v as f32 / u32::MAX as f32) * 2. - 1.
+    }
+    /// A noisy photo, as a camera makes one: an RGGB mosaic of a grey flat, a colored
+    /// flat and fine texture side by side, with shot noise whose spread grows with the
+    /// square root of the signal, demosaiced bilinearly; and its half-size decode, each
+    /// pixel a 2 × 2 block's red, mean green and blue, as `demosaic::half` makes it.
+    fn noisy_photo(w: u32, h: u32, amplitude: f32) -> (CameraImage, CameraImage) {
+        let colour = |x: u32, y: u32| match (x % 2, y % 2) {
+            (0, 0) => 0,
+            (1, 1) => 2,
+            _ => 1,
+        };
+        let mosaic: Vec<f32> = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let (fx, fy) = (x as f32, y as f32);
+                let clean = match 3 * x / w {
+                    0 => [0.18; 3],
+                    1 => [0.25, 0.15, 0.08],
+                    _ => {
+                        let v = 0.25
+                            + 0.08 * (fx * 0.6).sin() * (fy * 0.45).cos()
+                            + 0.05 * (fx * 0.23 + fy * 0.11).sin();
+                        [v * 1.1, v, v * 0.8]
+                    }
+                };
+                let v = clean[colour(x, y)];
+                v + amplitude * v.sqrt() * hash(x, y, 0)
+            })
+            .collect();
+        let mut full = image(w, h, 0.);
+        full.pixels = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                let mut sum = [0.; 3];
+                let mut n = [0.; 3];
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let (xx, yy) = (x as i32 + dx, y as i32 + dy);
+                        if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                            continue;
+                        }
+                        let (xx, yy) = (xx as u32, yy as u32);
+                        let c = colour(xx, yy);
+                        if c == colour(x, y) && (dx, dy) != (0, 0) {
+                            continue;
+                        }
+                        sum[c] += mosaic[(yy * w + xx) as usize];
+                        n[c] += 1.;
+                    }
+                }
+                std::array::from_fn(|c| sum[c] / n[c])
+            })
+            .collect();
+        let (hw, hh) = (w / 2, h / 2);
+        let mut half = full.clone();
+        (half.width, half.height, half.fast) = (hw, hh, true);
+        half.pixels = (0..hw * hh)
+            .map(|i| {
+                let (x, y) = (2 * (i % hw), 2 * (i / hw));
+                let at = |dx: u32, dy: u32| mosaic[((y + dy) * w + x + dx) as usize];
+                [at(0, 0), (at(1, 0) + at(0, 1)) / 2., at(1, 1)]
+            })
+            .collect();
+        (full, half)
+    }
+    /// `full` reduced by area averaging to `w` × `h`, marked `fast` and keeping the
+    /// photo's metadata, as a reduced decode is.
+    fn reduce(full: &CameraImage, w: u32, h: u32) -> CameraImage {
+        let (fw, fh) = (full.width as f32 / w as f32, full.height as f32 / h as f32);
+        let mut out = full.clone();
+        (out.width, out.height, out.fast) = (w, h, true);
+        // Not the photo's highlight recovery, which a render of it may have cached.
+        out.recovered = Default::default();
+        let weights = |o: u32, f: f32, n: u32| -> Vec<(u32, f32)> {
+            let (a, b) = (o as f32 * f, (o + 1) as f32 * f);
+            (a.floor() as u32..(b.ceil() as u32).min(n))
+                .map(|i| (i, (b.min(i as f32 + 1.) - a.max(i as f32)) / f))
+                .filter(|(_, w)| *w > 0.)
+                .collect()
+        };
+        out.pixels = (0..w * h)
+            .map(|i| {
+                let (ox, oy) = (i % w, i / w);
+                let mut s = [0.; 3];
+                for (y, wy) in weights(oy, fh, full.height) {
+                    for (x, wx) in weights(ox, fw, full.width) {
+                        let p = full.pixels[(y * full.width + x) as usize];
+                        for c in 0..3 {
+                            s[c] += p[c] * wx * wy;
+                        }
+                    }
+                }
+                s
+            })
+            .collect();
+        out
+    }
+    /// The spread of `f` over the flat in columns `x0..x1` (shares of the width, rows
+    /// 5–95%) of `im`, after averaging it in `block` × `block` blocks: the noise at
+    /// scales of `block` output pixels and coarser.
+    fn noise_at(im: &Rendered, x0: f32, x1: f32, block: u32, f: impl Fn([f32; 3]) -> f32) -> f32 {
+        let (w, h) = (im.width as f32, im.height as f32);
+        let (x0, x1) = ((x0 * w) as u32, (x1 * w) as u32);
+        let (y0, y1) = ((0.05 * h) as u32, (0.95 * h) as u32);
+        let values: Vec<f32> = (0..(y1 - y0) / block)
+            .flat_map(|by| (0..(x1 - x0) / block).map(move |bx| (bx, by)))
+            .map(|(bx, by)| {
+                let mut sum = 0.;
+                for y in 0..block {
+                    for x in 0..block {
+                        let (x, y) = (x0 + bx * block + x, y0 + by * block + y);
+                        sum += f(im.pixels[(y * im.width + x) as usize]);
+                    }
+                }
+                sum / (block * block) as f32
+            })
+            .collect();
+        let n = values.len() as f32;
+        let mean = values.iter().sum::<f32>() / n;
+        (values.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / n).sqrt()
+    }
+    /// The share of noise a reduced decode keeps in `small`'s render with `r`, over the
+    /// share the photo `full` keeps rendered with `r` and resized to the same size, in
+    /// the grey flat's luminance and red − green, the colored flat's blue − green and
+    /// the texture's luminance, at scales of 1, 2, 4 and 8 output pixels; with the mean
+    /// error of the two renders. Each share is of the same image's noise without noise
+    /// reduction, which the reduction and the resize already change.
+    fn noise_kept(full: &CameraImage, small: &CameraImage, r: &Recipe) -> ([[f32; 4]; 4], f32) {
+        let r = r.checked().unwrap();
+        let mut plain = (*r).clone();
+        (plain.noise_luma, plain.noise_chroma) = (0., 0.);
+        let plain = plain.checked().unwrap();
+        let edge = small.width.max(small.height);
+        let render =
+            |im: &CameraImage, r| quality::render(im, r, edge, None, Cancel::NEVER).unwrap();
+        let (got, expected) = (render(small, &r), render(full, &r));
+        let (got_plain, expected_plain) = (render(small, &plain), render(full, &plain));
+        type Measure = fn([f32; 3]) -> f32;
+        let luma: Measure = |p| p[0] + 2. * p[1] + p[2];
+        let regions: [(Measure, f32, f32); 4] = [
+            (luma, 0.03, 0.30),
+            (|p| p[0] - p[1], 0.03, 0.30),
+            (|p| p[2] - p[1], 0.36, 0.63),
+            (luma, 0.70, 0.97),
+        ];
+        let kept = regions.map(|(f, x0, x1)| {
+            [1, 2, 4, 8].map(|b| {
+                let share = |im, plain| noise_at(im, x0, x1, b, f) / noise_at(plain, x0, x1, b, f);
+                share(&got, &got_plain) / share(&expected, &expected_plain)
+            })
+        });
+        (kept, mean_error(&got, &expected))
+    }
+    /// A reduced decode's luminance and color noise reduction act on the photo's
+    /// scales: each keeps about the share of the noise at each scale that the photo,
+    /// denoised and resized, keeps. A half-size decode (from the mosaic, as
+    /// `demosaic::half` makes it) and the photo reduced to 0.43 by area, a scale
+    /// that isn't a whole level, are checked.
+    #[test]
+    fn a_reduced_decode_reduces_noise_as_the_photo_resized() {
+        let (w, h) = (1024, 640);
+        let (full, half) = noisy_photo(w, h, 0.06);
+        let reduced = reduce(&full, 440, 275);
+        // Name, luminance Amount, Detail and Contrast, color Amount, Detail and
+        // Smoothness, and for the half-size decode and the reduced one the worst
+        // |ln| of the shares kept, measured, and the mean error, measured. Before
+        // their bands were the photo's (in their own pixels, five luminance and five
+        // color levels whatever the scale) the worst |ln| were: 0.02 0.01, 0.56 0.46,
+        // 0.22 0.21, 1.02 0.58, 0.47 0.32 and 0.35 0.29, and the mean errors 0.0087
+        // 0.0025, 0.0082 0.0022, 0.0081 0.0019, 0.0037 0.0023, 0.0034 0.0021 and
+        // 0.0037 0.0025. At scales of 2 output pixels and more, every case is closer
+        // than it was but two reduced to 0.43, a little further: color 10 (0.43
+        // against 0.40) and color 25 with Detail and Smoothness 80 (0.25 against
+        // 0.20). The reduced decode's coarsest level straddles the photo's last, and
+        // is filtered for the 0.78 of it before the photo's residual (whole, those two
+        // were 0.42 and 0.17, and luminance 75 0.10). At 1 pixel the decode also holds
+        // noise from the photo's finer scales (neither is filtered before it is
+        // reduced), which no threshold of the photo's at its scale takes out as the
+        // photo's finest level does. Mean error is mostly the noise left: it falls
+        // with any extra reduction, so it is only held, not compared.
+        type Case = (&'static str, [f32; 6], [f32; 2], [f32; 2]);
+        let cases: [Case; 6] = [
+            (
+                "luminance 25",
+                [0.25, 0.5, 0., 0., 0.5, 0.5],
+                [0.02, 0.01],
+                [0.0087, 0.0025],
+            ),
+            (
+                "luminance 50, Detail 20, Contrast 50",
+                [0.5, 0.2, 0.5, 0., 0.5, 0.5],
+                [0.39, 0.34],
+                [0.0085, 0.0022],
+            ),
+            (
+                "luminance 75",
+                [0.75, 0.5, 0., 0., 0.5, 0.5],
+                [0.07, 0.053],
+                [0.0081, 0.0019],
+            ),
+            (
+                "color 10",
+                [0., 0.5, 0., 0.1, 0.5, 0.5],
+                [0.61, 0.71],
+                [0.0049, 0.0025],
+            ),
+            (
+                "color 25",
+                [0., 0.5, 0., 0.25, 0.5, 0.5],
+                [0.13, 0.15],
+                [0.0034, 0.0020],
+            ),
+            (
+                "color 25, Detail 80, Smoothness 80",
+                [0., 0.5, 0., 0.25, 0.8, 0.8],
+                [0.37, 0.25],
+                [0.0038, 0.0022],
+            ),
+        ];
+        for (name, [l, ld, lc, c, cd, cs], worst, error) in cases {
+            let mut r = Recipe {
+                sharpening: 0.,
+                noise_luma: l,
+                noise_chroma: c,
+                ..Default::default()
+            };
+            r.effects.luma_detail = ld;
+            r.effects.luma_contrast = lc;
+            r.effects.chroma_detail = cd;
+            r.effects.chroma_smoothness = cs;
+            for (k, small) in [&half, &reduced].into_iter().enumerate() {
+                let (kept, e) = noise_kept(&full, small, &r);
+                let off = kept
+                    .as_flattened()
+                    .iter()
+                    .map(|k| k.ln().abs())
+                    .fold(0., f32::max);
+                // About 1.4 times the measured values, and at least 0.05 for the shares.
+                let bound = (worst[k] * 1.4).max(0.05);
+                assert!(
+                    off < bound,
+                    "{name}, {k}: shares kept {kept:.2?}, worst |ln| {off}"
+                );
+                assert!(e < error[k] * 1.4, "{name}, {k}: mean error {e}");
+                // The texture keeps its detail: within 10% of the photo's at every scale.
+                assert!(
+                    kept[3].iter().all(|k| (k - 1.).abs() < 0.1),
+                    "{name}, {k}: texture {kept:.2?}"
+                );
+            }
+        }
+    }
+    fn mean_difference(a: &[[f32; 3]], b: &[[f32; 3]]) -> f32 {
+        let sum: f32 = a
+            .iter()
+            .flatten()
+            .zip(b.iter().flatten())
+            .map(|(x, y)| (x - y).abs())
+            .sum();
+        sum / (a.len() * 3) as f32
+    }
+    /// A reduced decode's noise reduction changes continuously with its scale: the
+    /// half-size decode of a photo 1003 to 1043 pixels wide, in steps of 5 (offsets
+    /// 0.97 to 1.03), changes by about as much at every step, including the one
+    /// across offset 1, where its coarsest level stops straddling the photo's last.
+    /// A level only partly within the photo's filtered levels is filtered in
+    /// proportion. Measured: the largest step 1.14 times the median, and 0.055% of
+    /// what noise reduction changes. Filtered whole or not at all, the step across
+    /// offset 1 was 1.3 to 2.1% of it: 44 and 88 times the median step for color,
+    /// where luminance otherwise does not change at all; snapping the offset to 1
+    /// within 0.02 only moved it to the step across 0.98.
+    #[test]
+    fn a_reduced_decode_s_noise_reduction_changes_continuously_with_its_scale() {
+        let (_, half) = noisy_photo(1024, 640, 0.06);
+        for (luma, chroma) in [(0.5, 0.), (0., 0.25), (0.6, 0.4)] {
+            let r = Recipe {
+                noise_luma: luma,
+                noise_chroma: chroma,
+                ..Default::default()
+            };
+            let r = r.checked().unwrap();
+            let denoised: Vec<_> = [1003, 1008, 1013, 1018, 1023, 1028, 1033, 1038, 1043]
+                .map(|width| {
+                    let mut im = half.clone();
+                    im.metadata.width = width;
+                    quality::denoised_camera(&im, &r, None, Cancel::NEVER)
+                        .unwrap()
+                        .pixels
+                        .clone()
+                })
+                .into();
+            let steps: Vec<f32> = denoised
+                .windows(2)
+                .map(|w| mean_difference(&w[0], &w[1]))
+                .collect();
+            let effect = mean_difference(&denoised[2], &half.pixels);
+            let mut sorted = steps.clone();
+            sorted.sort_by(f32::total_cmp);
+            let (median, most) = (sorted[sorted.len() / 2], sorted[sorted.len() - 1]);
+            // About 2.6 times the measured spread, and as much again where the steps
+            // are next to nothing (luminance's, above the finest band).
+            assert!(
+                most < 3. * median.max(1e-5 * effect),
+                "{luma} {chroma}: steps {steps:?}"
+            );
+            assert!(
+                most < 1e-3 * effect,
+                "{luma} {chroma}: steps {steps:?} of {effect}"
+            );
+        }
+    }
+    /// A half-size decode of a photo with an odd side, a pixel more than half of it
+    /// (`demosaic::half` rounds up), denoises almost as one of the even photo.
+    /// Measured: 0.03% of what noise reduction changes; filtering the straddling
+    /// level whole, as the photo's last, it was 2%.
+    #[test]
+    fn an_odd_photo_s_half_decode_denoises_as_an_even_one_s() {
+        let (_, even) = noisy_photo(512, 320, 0.06);
+        let mut odd = even.clone();
+        (odd.metadata.width, odd.metadata.height) = (511, 319);
+        let r = Recipe {
+            noise_luma: 0.5,
+            noise_chroma: 0.25,
+            ..Default::default()
+        };
+        let r = r.checked().unwrap();
+        let denoised = |im: &CameraImage| {
+            quality::denoised_camera(im, &r, None, Cancel::NEVER)
+                .unwrap()
+                .pixels
+                .clone()
+        };
+        let (a, b) = (denoised(&even), denoised(&odd));
+        let (difference, effect) = (mean_difference(&a, &b), mean_difference(&a, &even.pixels));
+        assert!(difference < 4e-4 * effect, "{difference} of {effect}");
+    }
+    /// A full decode whose metadata gives another size denoises as one whose metadata
+    /// gives its own: only a reduced decode's bands are the photo's. (That a full
+    /// decode denoises bit for bit as before this was checked against the earlier
+    /// build when it was made.)
+    #[test]
+    fn a_full_decode_denoises_at_its_own_scale_whatever_its_metadata_says() {
+        let (full, _) = noisy_photo(320, 200, 0.06);
+        let mut other = full.clone();
+        (other.metadata.width, other.metadata.height) = (640, 400);
+        let mut r = Recipe {
+            noise_luma: 0.6,
+            noise_chroma: 0.4,
+            ..Default::default()
+        };
+        r.effects.luma_detail = 0.3;
+        r.effects.luma_contrast = 0.4;
+        let checked = r.checked().unwrap();
+        let a = quality::render(&full, &checked, 0, None, Cancel::NEVER).unwrap();
+        let b = quality::render(&other, &checked, 0, None, Cancel::NEVER).unwrap();
+        assert_eq!(a.pixels, b.pixels);
     }
     /// Every edit, including ones that change only cached stages, must render exactly
     /// as a renderer without cached state would.
@@ -507,9 +2010,11 @@ mod tests {
         for edit in edits {
             edit(&mut r);
             for (edge, region) in [(80, None), (0, Some([20, 30, 50, 40])), (150, None)] {
-                let cached = warm.render(&im, &r, edge, region, &cancel).unwrap();
+                let cached = warm
+                    .render(&im, &r, edge, region, Cancel::new(&cancel))
+                    .unwrap();
                 let fresh = PreviewRenderer::default()
-                    .render(&im, &r, edge, region, &cancel)
+                    .render(&im, &r, edge, region, Cancel::new(&cancel))
                     .unwrap();
                 assert_eq!(cached.pixels, fresh.pixels, "{r:?} {edge} {region:?}");
             }
@@ -601,9 +2106,11 @@ mod tests {
             let mut r = base.clone();
             let check = |warm: &mut PreviewRenderer, r: &Recipe| {
                 for (edge, region) in [(80, None), (0, Some([20, 30, 50, 40])), (150, None)] {
-                    let cached = warm.render(&im, r, edge, region, &cancel).unwrap();
+                    let cached = warm
+                        .render(&im, r, edge, region, Cancel::new(&cancel))
+                        .unwrap();
                     let fresh = PreviewRenderer::default()
-                        .render(&im, r, edge, region, &cancel)
+                        .render(&im, r, edge, region, Cancel::new(&cancel))
                         .unwrap();
                     assert_eq!(cached.pixels, fresh.pixels, "{name} {edge} {region:?}");
                 }
@@ -670,15 +2177,17 @@ mod tests {
             ..Default::default()
         };
         base.effects.dehaze = 0.3;
-        // (edit, kept pivots and map bases after it)
+        // A raw photo's Contrast pivot is measured once inside `PhotoMeasures` (from the
+        // signed scene input, invariant to Dehaze), so `measured.kept()[0]` stays 0 while
+        // `measured.kept()[1]` tracks map bases per Exposure.
         type Case<'a> = (&'a str, &'a dyn Fn(&mut Recipe), [usize; 2]);
         let cases: [Case; 9] = [
-            ("contrast", &|r| r.contrast = -0.6, [1, 1]),
-            ("shadows", &|r| r.shadows = 0.7, [1, 1]),
-            ("negative shadows", &|r| r.shadows = -0.5, [1, 1]),
-            ("highlights", &|r| r.highlights = 0.2, [1, 1]),
-            ("whites", &|r| r.whites = 0.5, [1, 1]),
-            ("clarity", &|r| r.effects.clarity = 0.4, [1, 1]),
+            ("contrast", &|r| r.contrast = -0.6, [0, 1]),
+            ("shadows", &|r| r.shadows = 0.7, [0, 1]),
+            ("negative shadows", &|r| r.shadows = -0.5, [0, 1]),
+            ("highlights", &|r| r.highlights = 0.2, [0, 1]),
+            ("whites", &|r| r.whites = 0.5, [0, 1]),
+            ("clarity", &|r| r.effects.clarity = 0.4, [0, 1]),
             (
                 "mask shadows",
                 &|r| {
@@ -695,10 +2204,10 @@ mod tests {
                     mask.adjust.clarity = -0.3;
                     r.masks.push(mask);
                 },
-                [1, 1],
+                [0, 1],
             ),
-            ("exposure", &|r| r.exposure = 0.6, [1, 2]),
-            ("dehaze", &|r| r.effects.dehaze = 0.7, [2, 1]),
+            ("exposure", &|r| r.exposure = 0.6, [0, 2]),
+            ("dehaze", &|r| r.effects.dehaze = 0.7, [0, 1]),
         ];
         let cancel = AtomicBool::new(false);
         for (name, edit, kept) in cases {
@@ -706,9 +2215,11 @@ mod tests {
             let mut r = base.clone();
             let check = |warm: &mut PreviewRenderer, r: &Recipe| {
                 for (edge, region) in [(80, None), (0, Some([20, 30, 50, 40])), (150, None)] {
-                    let cached = warm.render(&im, r, edge, region, &cancel).unwrap();
+                    let cached = warm
+                        .render(&im, r, edge, region, Cancel::new(&cancel))
+                        .unwrap();
                     let fresh = PreviewRenderer::default()
-                        .render(&im, r, edge, region, &cancel)
+                        .render(&im, r, edge, region, Cancel::new(&cancel))
                         .unwrap();
                     assert_eq!(cached.pixels, fresh.pixels, "{name} {edge} {region:?}");
                 }
@@ -747,9 +2258,11 @@ mod tests {
         r.masks.push(mask);
         for exposure in [0., 0.3] {
             r.exposure = exposure;
-            let cached = warm.render(&im, &r, 150, None, &cancel).unwrap();
+            let cached = warm
+                .render(&im, &r, 150, None, Cancel::new(&cancel))
+                .unwrap();
             let fresh = PreviewRenderer::default()
-                .render(&im, &r, 150, None, &cancel)
+                .render(&im, &r, 150, None, Cancel::new(&cancel))
                 .unwrap();
             assert_eq!(cached.pixels, fresh.pixels);
         }
@@ -782,6 +2295,7 @@ mod tests {
             feather: 0.4,
             opacity: 1.,
             offset,
+            patch: None,
         };
         let mut r = Recipe {
             sharpening: 0.5,
@@ -806,10 +2320,13 @@ mod tests {
                 }
                 _ => {}
             }
-            let expected = quality::render(&im, &r.checked().unwrap(), 200, None).unwrap();
-            let fit = warm.render(&im, &r, 200, None, &cancel).unwrap();
+            let expected =
+                quality::render(&im, &r.checked().unwrap(), 200, None, Cancel::NEVER).unwrap();
+            let fit = warm
+                .render(&im, &r, 200, None, Cancel::new(&cancel))
+                .unwrap();
             let fresh = PreviewRenderer::default()
-                .render(&im, &r, 200, None, &cancel)
+                .render(&im, &r, 200, None, Cancel::new(&cancel))
                 .unwrap();
             assert_eq!(fit.pixels, fresh.pixels, "edit {edit}: stale pyramid");
             let error = fit
@@ -822,8 +2339,11 @@ mod tests {
                 / (fit.pixels.len() * 3) as f32;
             assert!(error < 0.01, "edit {edit}: mean error {error}");
             let region = [260, 160, 90, 80];
-            let tile = warm.render(&im, &r, 0, Some(region), &cancel).unwrap();
-            let full = quality::render(&im, &r.checked().unwrap(), 0, Some(region)).unwrap();
+            let tile = warm
+                .render(&im, &r, 0, Some(region), Cancel::new(&cancel))
+                .unwrap();
+            let full = quality::render(&im, &r.checked().unwrap(), 0, Some(region), Cancel::NEVER)
+                .unwrap();
             assert_eq!(tile.pixels, full.pixels);
         }
         // The healed dust is gone from the export.
@@ -833,13 +2353,20 @@ mod tests {
             [0.08, 0.02],
         )];
         r.straighten = 0.;
-        let healed =
-            quality::render(&im, &r.checked().unwrap(), 0, Some([300, 200, 1, 1])).unwrap();
+        let healed = quality::render(
+            &im,
+            &r.checked().unwrap(),
+            0,
+            Some([300, 200, 1, 1]),
+            Cancel::NEVER,
+        )
+        .unwrap();
         let dusty = quality::render(
             &im,
             &Recipe::default().checked().unwrap(),
             0,
             Some([300, 200, 1, 1]),
+            Cancel::NEVER,
         )
         .unwrap();
         assert!(healed.pixels[0][1] > dusty.pixels[0][1] + 0.2);
@@ -873,8 +2400,8 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let measures = |im: &CameraImage, r: &Recipe| {
             let mut warm = PreviewRenderer::default();
-            warm.render(im, r, 150, None, &cancel).unwrap();
-            warm.render(im, r, 0, Some([40, 30, 60, 50]), &cancel)
+            warm.render(im, r, 150, None, Cancel::new(&cancel)).unwrap();
+            warm.render(im, r, 0, Some([40, 30, 60, 50]), Cancel::new(&cancel))
                 .unwrap();
             let cached = warm.cache.measures.lock().unwrap();
             assert_eq!(cached.len(), 1, "Fit and regions share the measures");
@@ -905,6 +2432,7 @@ mod tests {
                 feather: 0.4,
                 opacity: 1.,
                 offset: [-0.2, 0.2],
+                patch: None,
             }],
             ..Default::default()
         };
@@ -959,7 +2487,8 @@ mod tests {
                 ..Default::default()
             };
             let at = |r: &Recipe| {
-                let full = quality::render(&im, &r.checked().unwrap(), 0, None).unwrap();
+                let full =
+                    quality::render(&im, &r.checked().unwrap(), 0, None, Cancel::NEVER).unwrap();
                 let [u, v] = ViewMapping::new(&im, r).to_view(op.center);
                 let (x, y) = (
                     (u * full.width as f32) as usize,
@@ -975,14 +2504,19 @@ mod tests {
                 fixed[0] < 1.3 * fixed[1] && fixed[0] < 0.5 * red[0],
                 "{rotation}: {fixed:?} from {red:?}"
             );
-            let fit = warm.render(&im, &r, 150, None, &cancel).unwrap();
+            let fit = warm
+                .render(&im, &r, 150, None, Cancel::new(&cancel))
+                .unwrap();
             let fresh = PreviewRenderer::default()
-                .render(&im, &r, 150, None, &cancel)
+                .render(&im, &r, 150, None, Cancel::new(&cancel))
                 .unwrap();
             assert_eq!(fit.pixels, fresh.pixels, "{rotation}: stale pyramid");
             let region = [40, 30, 60, 50];
-            let tile = warm.render(&im, &r, 0, Some(region), &cancel).unwrap();
-            let full = quality::render(&im, &r.checked().unwrap(), 0, Some(region)).unwrap();
+            let tile = warm
+                .render(&im, &r, 0, Some(region), Cancel::new(&cancel))
+                .unwrap();
+            let full = quality::render(&im, &r.checked().unwrap(), 0, Some(region), Cancel::NEVER)
+                .unwrap();
             assert_eq!(tile.pixels, full.pixels);
         }
     }
@@ -1039,9 +2573,11 @@ mod tests {
         for edit in edits {
             edit(&mut r);
             for (edge, region) in [(80, None), (0, Some([20, 30, 50, 40]))] {
-                let cached = warm.render(&im, &r, edge, region, &cancel).unwrap();
+                let cached = warm
+                    .render(&im, &r, edge, region, Cancel::new(&cancel))
+                    .unwrap();
                 let fresh = PreviewRenderer::default()
-                    .render(&im, &r, edge, region, &cancel)
+                    .render(&im, &r, edge, region, Cancel::new(&cancel))
                     .unwrap();
                 assert_eq!(cached.pixels, fresh.pixels, "{:?} {edge}", r.masks);
             }
@@ -1061,9 +2597,13 @@ mod tests {
         r.effects.clarity = 0.3;
         let mut p = PreviewRenderer::default();
         let region = [101, 80, 120, 90];
-        let preview = p.render_region_preview(&im, &r, region, &cancel).unwrap();
+        let preview = p
+            .render_region_preview(&im, &r, region, Cancel::new(&cancel))
+            .unwrap();
         assert_eq!((preview.width, preview.height), (60, 45));
-        let full = p.render(&im, &r, 0, Some(region), &cancel).unwrap();
+        let full = p
+            .render(&im, &r, 0, Some(region), Cancel::new(&cancel))
+            .unwrap();
         let mut error = 0.;
         for y in 0..45 {
             for x in 0..60 {
@@ -1075,35 +2615,85 @@ mod tests {
         let error = error / (60. * 45. * 3.);
         assert!(error < 0.02, "mean error {error}");
     }
+
+    /// An HDR file's scenes are kept a size each: Exposure replaces the scene of its
+    /// size, another size adds one, and another photo lets them all go.
     #[test]
-    #[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
-    fn a_region_beyond_the_gpu_limits_renders_on_the_cpu_and_keeps_the_gpu() {
-        use crate::develop::pipeline::{Samples, pixel_params::PixelParams};
-        let mut p = PreviewRenderer::with_gpu();
-        assert!(p.gpu().is_some(), "{:?}", p.fallback_reason());
-        let cancel = AtomicBool::new(false);
-        let params = PixelParams {
-            params: Vec::new(),
-            tables: Vec::new(),
-            weights: Vec::new(),
-            grid: None,
-            color: None,
-        };
-        // Over the develop memory budget, then over the device's buffer limits; their
-        // size alone, as the region is refused before its pixels are read.
-        for edge in [5_000, 40_000] {
-            let samples = Arc::new(Samples {
-                width: edge,
-                height: edge,
-                pixels: Vec::new(),
-                positions: Vec::new(),
-            });
-            assert!(p.backend.develop(&samples, &params, &cancel).is_none());
-            assert!(p.gpu().is_some(), "{edge}: {:?}", p.fallback_reason());
-        }
-        // The next, smaller render still uses the GPU (finishing, at full size).
-        p.render(&image(400, 300, 0.2), &Recipe::default(), 0, None, &cancel)
+    fn hdr_file_scenes_are_kept_a_size_each() {
+        let file = |w: u32| {
+            let im = image(w, 4, 0.5);
+            let light = crate::camera_data::HdrLight::new(
+                w,
+                4,
+                im.pixels.iter().map(|p| p.map(|v| v * 3.)).collect(),
+                crate::color::hdr_output::HdrTransfer::Pq,
+            )
             .unwrap();
-        assert!(p.used_gpu());
+            im.with_hdr(Arc::new(light)).unwrap()
+        };
+        let (a, b) = (file(32), file(32));
+        let mut scenes = HdrFileScenes::default();
+        let full = scenes.scene(&a, 1., 0).unwrap();
+        assert!(
+            Arc::ptr_eq(&full, &scenes.scene(&a, 1., 0).unwrap()),
+            "kept"
+        );
+        let small = scenes.scene(&a, 1., 16).unwrap();
+        assert_eq!((small.width, small.height), (16, 2));
+        assert!(
+            Arc::ptr_eq(&full, &scenes.scene(&a, 1., 0).unwrap()),
+            "both kept"
+        );
+        let brighter = scenes.scene(&a, 2., 16).unwrap();
+        assert!(
+            !Arc::ptr_eq(&small, &brighter),
+            "Exposure makes a new scene"
+        );
+        assert_eq!(scenes.scenes.len(), 2, "replacing its size's");
+        scenes.keep_only(&b);
+        assert!(
+            scenes.scenes.is_empty(),
+            "another photo's light lets them go"
+        );
+    }
+
+    #[test]
+    fn pyramid_fallback_is_isolated_from_resident_path_and_oom_is_per_photo() {
+        let mut backend = Backend::default();
+        let cancel_flag = AtomicBool::new(true);
+
+        // Cancelled pyramid error records neither flag.
+        let out: Option<()> = backend.finish_pyramid_attempt(
+            Cancel::new(&cancel_flag),
+            Err(anyhow::anyhow!("Render superseded")),
+        );
+        assert!(out.is_none());
+        assert!(backend.pyramid_fallback.is_none());
+        assert!(backend.resident_fallback.is_none());
+
+        // Out-of-memory is per-photo: neither flag is set, so smaller photos keep GPU pyramids.
+        cancel_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        let out: Option<()> = backend.finish_pyramid_attempt(
+            Cancel::new(&cancel_flag),
+            Err(anyhow::Error::new(gpu::PyramidOutOfMemory(
+                "out of VRAM".into(),
+            ))),
+        );
+        assert!(out.is_none());
+        assert!(backend.pyramid_fallback.is_none());
+        assert!(backend.resident_fallback.is_none());
+
+        // Non-OOM, non-cancelled error disables only GPU pyramids, leaving resident GPU sampling intact.
+        let out: Option<()> = backend.finish_pyramid_attempt(
+            Cancel::new(&cancel_flag),
+            Err(anyhow::anyhow!("pyramid readback timed out")),
+        );
+        assert!(out.is_none());
+        assert_eq!(
+            backend.pyramid_fallback.as_deref(),
+            Some("pyramid readback timed out")
+        );
+        assert!(backend.resident_fallback.is_none());
+        assert!(backend.fallback.is_none());
     }
 }

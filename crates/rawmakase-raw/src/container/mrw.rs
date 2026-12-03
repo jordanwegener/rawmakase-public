@@ -17,7 +17,7 @@ use crate::info::{Cfa, RawInfo};
 use crate::io::{Bytes, Order, Pieces};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// The most blocks read.
 const MAX_BLOCKS: usize = 64;
@@ -224,7 +224,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &MrwPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let width = plan.width as usize;
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
@@ -250,7 +250,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [0, 0, info.width, info.height],
         black: [0; 4],
         black_pattern: (0, 0, Vec::new()),
@@ -262,6 +262,7 @@ pub(crate) fn decode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     /// A block named `name` holding `body`.
     fn block(name: &[u8; 4], body: &[u8]) -> Vec<u8> {
@@ -315,7 +316,7 @@ mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
     }
 
@@ -328,7 +329,7 @@ mod tests {
         let (info, s) = decode(&mrw(0x59, 1, &packed)).unwrap();
         assert_eq!(info.variant, Variant::MrwPacked);
         assert_eq!(
-            s.data,
+            s.data.u16s(),
             [0x123, 0x456, 0x789, 0xabc, 0x111, 0x111, 0x111, 0x111]
         );
         assert_eq!((s.black, s.white), ([0; 4], 4095));
@@ -339,7 +340,7 @@ mod tests {
         let words: Vec<u8> = (1u16..=8).flat_map(|v| v.to_be_bytes()).collect();
         let (info, s) = decode(&mrw(0x52, 4, &words)).unwrap();
         assert_eq!(info.variant, Variant::MrwUnpacked);
-        assert_eq!(s.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(s.data.u16s(), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(info.cam_mul, [256., 400., 256., 300.]);
     }
 
@@ -379,7 +380,7 @@ mod tests {
         assert_eq!(crate::open(&file).unwrap().make, "Minolta");
         assert_eq!(
             crate::exif_tiffs(&mut std::io::Cursor::new(&file)).main,
-            Some(ttw.clone())
+            Some(ttw)
         );
         // Without TTW, no dates.
         assert_eq!(
@@ -405,13 +406,13 @@ mod tests {
         let file = mrw(0x59, 1, &[0x5a; 12]);
         let info = crate::open(&file).unwrap();
         assert_eq!(
-            crate::decode(&info, &file, &AtomicBool::new(true)).unwrap_err(),
+            crate::decode(&info, &file, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
             Error::Cancelled
         );
         for end in 0..file.len() {
             let _ = decode(&file[..end]);
         }
-        let mut noisy = file.clone();
+        let mut noisy = file;
         for (i, b) in noisy.iter_mut().enumerate().skip(4) {
             *b ^= (i * 7919 % 251) as u8;
         }

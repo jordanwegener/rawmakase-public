@@ -5,7 +5,8 @@
 //! `watermarks`, a graphic one with its own copy of the image.
 pub mod fonts;
 mod raster;
-use crate::rendered::Rendered;
+use crate::color::OutputSpace;
+use crate::develop::ExportImage;
 use crate::storage::RasterFormat;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -118,7 +119,7 @@ impl Default for Watermark {
             name: String::new(),
             style: Style::Text,
             text: "Copyright".into(),
-            family: fonts::INTER.into(),
+            family: fonts::SYSTEM.into(),
             face: "Regular".into(),
             align: Align::Left,
             color: [1., 1., 1.],
@@ -158,11 +159,80 @@ enum Asset {
     Font(fonts::Font),
 }
 
-pub fn dir() -> PathBuf {
-    crate::storage::data_dir().join("watermarks")
+/// The saved watermark presets and their images, and the fonts text ones
+/// draw with. The folder is the caller's (the context's first data folder's
+/// `watermarks`), or none, where nothing is saved and a graphic watermark
+/// has no image. A clone names the same folder and shares the fonts.
+#[derive(Clone, Debug, Default)]
+pub struct Watermarks {
+    dir: Option<PathBuf>,
+    fonts: fonts::Fonts,
 }
-fn images_dir() -> PathBuf {
-    dir().join("images")
+
+impl Watermarks {
+    /// The presets saved in the data folder `data`'s `watermarks`, their
+    /// images in its `images` folder.
+    pub fn in_data_dir(data: &std::path::Path) -> Self {
+        Self {
+            dir: Some(data.join("watermarks")),
+            ..Self::default()
+        }
+    }
+    /// No folder and no fonts: there are no presets, none can be saved,
+    /// and a text watermark finds no font.
+    pub fn none() -> Self {
+        Self::default()
+    }
+    /// The same folder, drawing text with `fonts`.
+    #[must_use]
+    pub fn with_fonts(self, fonts: fonts::Fonts) -> Self {
+        Self { fonts, ..self }
+    }
+    /// The fonts text watermarks draw with.
+    pub fn fonts(&self) -> &fonts::Fonts {
+        &self.fonts
+    }
+    /// The folder the presets are saved in, if there is one.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+    fn images(&self) -> Option<PathBuf> {
+        self.dir.as_ref().map(|d| d.join("images"))
+    }
+    /// The saved presets, by name.
+    pub fn presets(&self) -> Vec<Watermark> {
+        self.dir().map(presets_in).unwrap_or_default()
+    }
+    /// The watermark an export's settings name (`watermark_name`): Simple
+    /// Copyright, which is always there and draws the photo's own copyright
+    /// as its text, or the saved preset of that name; `None` when no preset
+    /// has it.
+    pub fn named(&self, name: &str) -> Option<Watermark> {
+        if name == SIMPLE_COPYRIGHT {
+            return Some(Watermark {
+                name: SIMPLE_COPYRIGHT.into(),
+                ..Default::default()
+            });
+        }
+        self.presets().into_iter().find(|w| w.name == name)
+    }
+    /// Saves `watermark` as [`save_in`] does, in this folder.
+    pub fn save(
+        &self,
+        watermark: &Watermark,
+        replacing: Option<&str>,
+        source: Option<&Path>,
+    ) -> Result<Watermark> {
+        save_in(self.folder()?, &self.fonts, watermark, replacing, source)
+    }
+    /// Deletes a preset and the image it owns, as [`delete_in`] does.
+    pub fn delete(&self, watermark: &Watermark) -> Result<()> {
+        delete_in(self.folder()?, watermark)
+    }
+    fn folder(&self) -> Result<&Path> {
+        self.dir()
+            .context("There is no data folder to keep watermarks in")
+    }
 }
 
 impl Watermark {
@@ -175,38 +245,47 @@ impl Watermark {
             ..Default::default()
         }
     }
-    /// Loads its image or font, from `images` for a graphic preset.
-    pub fn ready_in(&self, images: &Path) -> Result<Ready> {
+    /// Loads its image or font: a graphic preset's from `images`, a text
+    /// one's from `fonts`.
+    pub fn ready_in(&self, images: &Path, fonts: &fonts::Fonts) -> Result<Ready> {
+        self.ready_from(Some(images), fonts)
+    }
+    /// Loads its image or font, from the images and fonts of `marks`.
+    pub fn ready(&self, marks: &Watermarks) -> Result<Ready> {
+        self.ready_from(marks.images().as_deref(), &marks.fonts)
+    }
+    fn ready_from(&self, images: Option<&Path>, fonts: &fonts::Fonts) -> Result<Ready> {
         let asset = match self.style {
             Style::Graphic => {
                 let name = self.image.clone().unwrap_or_default();
-                let path = images.join(&name);
-                ensure!(
-                    !name.is_empty() && path.is_file(),
-                    "Watermark image not found: {name}"
-                );
+                let path = images
+                    .filter(|_| !name.is_empty())
+                    .map(|images| images.join(&name))
+                    .filter(|path| path.is_file());
+                let Some(path) = path else {
+                    anyhow::bail!("Watermark image not found: {name}");
+                };
                 Asset::Image(std::sync::Arc::new(
                     decode(&path)
                         .with_context(|| format!("Watermark image not readable: {name}"))?,
                 ))
             }
-            Style::Text => Asset::Font(fonts::load(&self.family, &self.face)?),
+            Style::Text => Asset::Font(fonts.load(&self.family, &self.face)?),
         };
         Ok(Ready {
             watermark: self.clone(),
             asset,
         })
     }
-    pub fn ready(&self) -> Result<Ready> {
-        self.ready_in(&images_dir())
-    }
-    /// A graphic watermark whose image is gone, without reading it.
-    pub fn image_missing(&self) -> bool {
+    /// A graphic watermark whose image is gone from the images of `marks`,
+    /// without reading it.
+    pub fn image_missing(&self, marks: &Watermarks) -> bool {
         self.style == Style::Graphic
             && !self
                 .image
                 .as_ref()
-                .is_some_and(|name| images_dir().join(name).is_file())
+                .zip(marks.images())
+                .is_some_and(|(name, images)| images.join(name).is_file())
     }
 }
 
@@ -327,20 +406,77 @@ impl Ready {
         })
     }
     /// Lays the mark over `image`'s pixels; false when there was nothing
-    /// to draw (text the font has none of).
-    pub fn apply(&self, image: &mut Rendered) -> bool {
-        let Some(mark) = self.place(image.width, image.height) else {
+    /// to draw (text the font has none of). The mark's colors, its text, shadow
+    /// and graphic, are sRGB; in another space they are converted to it first, so
+    /// a red mark is the same red in every space. A graphic's own profile is
+    /// ignored, as it always has been.
+    pub fn apply(&self, image: &mut ExportImage) -> bool {
+        let space = image.space();
+        let (width, height) = (image.width(), image.height());
+        let Some(mut mark) = self.place(width, height) else {
             return false;
         };
-        composite(image, &mark);
+        if space != OutputSpace::Srgb {
+            for p in &mut mark.rgba {
+                let [r, g, b] = space.from_srgb([p[0], p[1], p[2]]);
+                [p[0], p[1], p[2]] = [r, g, b];
+            }
+        }
+        composite(image.pixels_mut(), width, height, &mark);
+        true
+    }
+
+    /// Lays the mark over an HDR master (linear ProPhoto RGB, 1 = graphics white) as
+    /// [`Ready::apply`] lays it over an sRGB SDR rendition: placed and scaled the same
+    /// way for the master's size and blended as the sRGB export blends it, in sRGB's
+    /// primaries and its encoded values, with the sRGB curve continued above white (and
+    /// its linear segment below 0, for colors outside sRGB). The mark's white is
+    /// therefore graphics white, never the peak above it, and where the master is
+    /// within sRGB and white the marked pixels are the sRGB export's. Pixels the mark
+    /// doesn't cover keep their exact values. False when there was nothing to draw.
+    pub fn apply_hdr(&self, master: &mut crate::rendered::HdrImage) -> bool {
+        use crate::color::{hdr_output::HdrGamut, mul, srgb_decode, srgb_encode};
+        let Some(mark) = self.place(master.width, master.height) else {
+            return false;
+        };
+        let to_srgb = HdrGamut::Rec709.prophoto_to_rgb();
+        let to_prophoto = crate::color::inverse(to_srgb);
+        covered(
+            &mut master.pixels,
+            master.width,
+            master.height,
+            &mark,
+            |p, m, a| {
+                let encoded = mul(to_srgb, *p).map(srgb_encode);
+                let blended =
+                    std::array::from_fn(|c| srgb_decode(m[c] * a + encoded[c] * (1. - a)));
+                *p = mul(to_prophoto, blended);
+            },
+        );
         true
     }
 }
 
-/// Alpha-over in output-encoded sRGB: pixels the mark doesn't cover keep
+/// Alpha-over in the image's encoded values: pixels the mark doesn't cover keep
 /// their exact values.
-pub fn composite(image: &mut Rendered, mark: &Placed) {
-    let (w, h) = (image.width as i64, image.height as i64);
+fn composite(pixels: &mut [[f32; 3]], width: u32, height: u32, mark: &Placed) {
+    covered(pixels, width, height, mark, |p, m, a| {
+        for (c, m) in p.iter_mut().zip(m) {
+            *c = m * a + *c * (1. - a);
+        }
+    });
+}
+
+/// Calls `blend` with each pixel the mark covers, the mark's color there and its
+/// alpha; pixels outside the mark or under its fully transparent parts are left alone.
+fn covered(
+    pixels: &mut [[f32; 3]],
+    width: u32,
+    height: u32,
+    mark: &Placed,
+    blend: impl Fn(&mut [f32; 3], [f32; 3], f32),
+) {
+    let (w, h) = (i64::from(width), i64::from(height));
     for my in 0..mark.height as i64 {
         let y = mark.y + my;
         if y < 0 || y >= h {
@@ -355,10 +491,7 @@ pub fn composite(image: &mut Rendered, mark: &Placed) {
             if a <= 0. {
                 continue;
             }
-            let p = &mut image.pixels[(y * w + x) as usize];
-            for (c, m) in p.iter_mut().zip([r, g, b]) {
-                *c = m * a + *c * (1. - a);
-            }
+            blend(&mut pixels[(y * w + x) as usize], [r, g, b], a);
         }
     }
 }
@@ -429,10 +562,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Saved presets, by name.
-pub fn presets() -> Vec<Watermark> {
-    presets_in(&dir())
-}
+/// The presets saved in `dir`, by name.
 pub fn presets_in(dir: &Path) -> Vec<Watermark> {
     let mut found: Vec<Watermark> = std::fs::read_dir(dir)
         .into_iter()
@@ -465,6 +595,7 @@ fn file_name(name: &str) -> String {
 /// file changes, and the old files go only once the new ones are written.
 pub fn save_in(
     dir: &Path,
+    fonts: &fonts::Fonts,
     watermark: &Watermark,
     replacing: Option<&str>,
     source: Option<&Path>,
@@ -507,9 +638,9 @@ pub fn save_in(
     }
     // Checked once installed fonts are listed; until then the export checks.
     if watermark.style == Style::Text
-        && (watermark.family == fonts::INTER || fonts::families_if_listed().is_some())
+        && (watermark.family == fonts::SYSTEM || fonts.families_if_listed().is_some())
     {
-        let font = fonts::load(&watermark.family, &watermark.face)?;
+        let font = fonts.load(&watermark.family, &watermark.face)?;
         ensure!(
             raster::measure(&font, &watermark.text, 100.).is_some(),
             "The font has none of the text's characters; choose another"
@@ -569,13 +700,6 @@ pub fn save_in(
     }
     Ok(saved)
 }
-pub fn save(
-    watermark: &Watermark,
-    replacing: Option<&str>,
-    source: Option<&Path>,
-) -> Result<Watermark> {
-    save_in(&dir(), watermark, replacing, source)
-}
 /// Deletes a preset and the image it owns.
 pub fn delete_in(dir: &Path, watermark: &Watermark) -> Result<()> {
     let path = dir.join(file_name(&watermark.name));
@@ -588,9 +712,6 @@ pub fn delete_in(dir: &Path, watermark: &Watermark) -> Result<()> {
         let _ = std::fs::remove_file(dir.join("images").join(image));
     }
     Ok(())
-}
-pub fn delete(watermark: &Watermark) -> Result<()> {
-    delete_in(&dir(), watermark)
 }
 #[cfg(test)]
 mod tests;

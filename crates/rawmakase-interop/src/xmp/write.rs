@@ -1,6 +1,9 @@
 //! Writes a recipe back out as Camera Raw settings (`crs:`), the XMP Lightroom
 //! embeds in its exports. The keys and scales mirror `apply`, so reading the
 //! packet back reproduces the edit.
+use crate::camera_profiles::look_source;
+use crate::model::camera_raw as crs;
+use crate::model::color_grading::Region;
 use crate::xml::{
     self, escape_text,
     ns::{AUX, CRS, DC, LR, PHOTOSHOP, XMP, XMP_MM},
@@ -85,19 +88,41 @@ fn number(value: f32, decimals: usize, signed: bool) -> String {
 
 pub(super) struct Settings(pub(super) Vec<(String, String)>);
 impl Settings {
-    /// `value` in recipe units, written as `value / scale`.
-    fn put(&mut self, key: &str, value: f32, scale: f32, decimals: usize, signed: bool) {
-        self.0
-            .push((key.into(), number(value / scale, decimals, signed)));
+    /// `slider` at `value` (in recipe units) in Lightroom's units, with `decimals`
+    /// decimals and, when `signed`, a `+` on positive values.
+    fn put(&mut self, slider: crs::Slider, value: f32, decimals: usize, signed: bool) {
+        self.0.push((
+            slider.key.into(),
+            number(value / slider.scale(), decimals, signed),
+        ));
     }
     fn text(&mut self, key: &str, value: impl Into<String>) {
         self.0.push((key.into(), value.into()));
     }
 }
 
+/// High Dynamic Range's mode, limit and SDR rendition, formatted as Camera Raw 18.7
+/// writes them (`HDRMaxValue="+4.00"`, `SDRBrightness="+50"`).
+pub(super) fn hdr_settings(r: &Recipe) -> Settings {
+    let mut s = Settings(Vec::new());
+    s.text("HDREditMode", if r.hdr.enabled { "1" } else { "0" });
+    s.put(crs::HDR_MAX_VALUE, r.hdr.limit, 2, true);
+    for (slider, value) in crs::SDR_RENDITION.into_iter().zip(r.hdr.sdr.values()) {
+        s.put(slider, value, 0, true);
+    }
+    s
+}
+
 /// An enhanced profile (Adobe Color, a creative look) as Lightroom writes it: a `Look`
-/// element over its base profile, which `CameraProfile` names. Indented for a
-/// settings description.
+/// over its base profile, which `CameraProfile` names. Indented for a settings
+/// description.
+///
+/// With the look's settings known ([`look_source::find`]) it is written as Lightroom
+/// Classic writes it, with them in `Parameters`, which Camera Raw and Lightroom need
+/// to render it; their `ConvertToGrayscale` is the edit's Treatment, which Camera Raw
+/// takes from the look over the photo's (#666). Without them (a fitted camera look,
+/// or an edit whose look file is gone or has changed) only the look's name and UUID
+/// are written, as before, which Camera Raw renders without the look.
 pub(super) fn look_element(r: &Recipe) -> Option<String> {
     let profile = r.profile.as_ref()?;
     let look = profile.enhanced.as_ref()?;
@@ -106,13 +131,65 @@ pub(super) fn look_element(r: &Recipe) -> Option<String> {
     } else {
         1.
     };
-    Some(format!(
-        "   <crs:Look>\n    <rdf:Description\n     crs:Name=\"{}\"\n     crs:Amount=\"{}\"\n     crs:UUID=\"{}\"\n     crs:SupportsAmount=\"{}\"/>\n   </crs:Look>\n",
+    let amount = (amount * 100.).round() / 100.;
+    let Some(source) = look_source::find(profile) else {
+        return Some(format!(
+            "   <crs:Look>\n    <rdf:Description\n     crs:Name=\"{}\"\n     crs:Amount=\"{}\"\n     crs:UUID=\"{}\"\n     crs:SupportsAmount=\"{}\"/>\n   </crs:Look>\n",
+            escape_text(&profile.name),
+            amount,
+            escape_text(&look.uuid),
+            look.amount.is_some(),
+        ));
+    };
+    let mut out = format!(
+        "   <crs:Look>\n    <rdf:Description\n     crs:Name=\"{}\"\n     crs:Amount=\"{amount}\"\n     crs:UUID=\"{}\"",
         escape_text(&profile.name),
-        (amount * 100.).round() / 100.,
         escape_text(&look.uuid),
-        look.amount.is_some(),
-    ))
+    );
+    for (key, value) in &source.supports {
+        let _ = write!(
+            out,
+            "\n     crs:{key}=\"{}\"",
+            escape_text(&value.to_ascii_lowercase())
+        );
+    }
+    out.push_str(">\n    <crs:Parameters>\n     <rdf:Description");
+    let black_white = r.treatment() == crate::model::recipe::Treatment::BlackWhite;
+    let grayscale = (
+        "ConvertToGrayscale",
+        if black_white { "True" } else { "False" },
+    );
+    let parameters = source
+        .parameters
+        .iter()
+        .filter(|(key, _)| key != grayscale.0)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain([grayscale]);
+    for (key, value) in parameters {
+        let _ = write!(out, "\n      crs:{key}=\"{}\"", escape_text(value));
+    }
+    out.push_str(">\n");
+    for (name, points) in &source.curves {
+        let _ = write!(out, "     <crs:{name}>\n      <rdf:Seq>\n");
+        for point in points {
+            let _ = writeln!(out, "       <rdf:li>{}</rdf:li>", escape_text(point));
+        }
+        let _ = write!(out, "      </rdf:Seq>\n     </crs:{name}>\n");
+    }
+    out.push_str(
+        "     </rdf:Description>\n    </crs:Parameters>\n    </rdf:Description>\n   </crs:Look>\n",
+    );
+    Some(out)
+}
+
+/// The tables of the edit's look, as the `Table_<md5>` attributes Lightroom writes
+/// beside a photo's settings (none for Adobe's looks; see [`look_element`]).
+pub(super) fn look_tables(r: &Recipe) -> Vec<(String, String)> {
+    r.profile
+        .as_ref()
+        .and_then(look_source::find)
+        .map(|source| source.tables.clone())
+        .unwrap_or_default()
 }
 
 /// Lightroom's lens profile Setup and the profile the edit uses: the one rendering
@@ -191,7 +268,7 @@ pub(super) struct Frame<'a> {
 pub(super) fn settings(r: &Recipe, shown: &Metadata, photo: Option<Frame<'_>>) -> Settings {
     let m = photo.map(|p| p.metadata);
     let mut s = Settings(Vec::new());
-    s.text("ProcessVersion", "11.0");
+    s.text("ProcessVersion", super::PROCESS_VERSION);
     if let Some(profile) = &r.profile {
         let name = match &profile.enhanced {
             Some(look) => &look.base_name,
@@ -212,102 +289,79 @@ pub(super) fn settings(r: &Recipe, shown: &Metadata, photo: Option<Frame<'_>>) -
         let as_shot = r.incremental_temperature.round() == 0. && r.incremental_tint.round() == 0.;
         s.text("WhiteBalance", if as_shot { "As Shot" } else { "Custom" });
         s.put(
-            "IncrementalTemperature",
+            crs::INCREMENTAL_TEMPERATURE,
             r.incremental_temperature,
-            1.,
             0,
             true,
         );
-        s.put("IncrementalTint", r.incremental_tint, 1., 0, true);
+        s.put(crs::INCREMENTAL_TINT, r.incremental_tint, 0, true);
     } else {
         s.text("WhiteBalance", "Custom");
-        s.put("Temperature", r.temperature, 1., 0, false);
-        s.put("Tint", r.tint, 1., 0, true);
+        s.put(crs::TEMPERATURE, r.temperature, 0, false);
+        s.put(crs::TINT, r.tint, 0, true);
     }
-    s.put("Exposure2012", r.exposure, 1., 2, true);
-    for (key, value) in [
-        ("Contrast2012", r.contrast),
-        ("Highlights2012", r.highlights),
-        ("Shadows2012", r.shadows),
-        ("Whites2012", r.whites),
-        ("Blacks2012", r.blacks),
-        ("Texture", r.effects.texture),
-        ("Clarity2012", r.effects.clarity),
-        ("Dehaze", r.effects.dehaze),
-        ("Vibrance", r.vibrance),
-        ("Saturation", r.saturation),
+    s.put(crs::EXPOSURE, r.exposure, 2, true);
+    for (slider, value) in [
+        (crs::CONTRAST, r.contrast),
+        (crs::HIGHLIGHTS, r.highlights),
+        (crs::SHADOWS, r.shadows),
+        (crs::WHITES, r.whites),
+        (crs::BLACKS, r.blacks),
+        (crs::TEXTURE, r.effects.texture),
+        (crs::CLARITY, r.effects.clarity),
+        (crs::DEHAZE, r.effects.dehaze),
+        (crs::VIBRANCE, r.vibrance),
+        (crs::SATURATION, r.saturation),
     ] {
-        s.put(key, value, 0.01, 0, true);
+        s.put(slider, value, 0, true);
     }
-    for (i, name) in ["Shadows", "Darks", "Lights", "Highlights"]
-        .iter()
-        .enumerate()
-    {
-        s.put(
-            &format!("Parametric{name}"),
-            r.effects.parametric[i],
-            0.01,
-            0,
-            true,
-        );
+    // As Camera Raw 18.7 writes them: only while HDR is on or a value was set.
+    if !r.hdr.is_default() {
+        s.0.extend(hdr_settings(r).0);
     }
-    s.put("CurveRefineSaturation", r.curve_saturation, 0.01, 0, false);
-    for (i, name) in ["Shadow", "Midtone", "Highlight"].iter().enumerate() {
-        s.put(
-            &format!("Parametric{name}Split"),
-            r.effects.splits[i],
-            0.01,
-            0,
-            false,
-        );
+    for (slider, value) in crs::PARAMETRIC.iter().zip(r.effects.parametric) {
+        s.put(*slider, value, 0, true);
     }
-    s.put("Sharpness", r.sharpening, 1. / 150., 0, false);
-    s.put("SharpenRadius", r.sharpening_radius, 1., 1, true);
-    s.put("SharpenDetail", r.sharpening_detail, 0.01, 0, false);
-    s.put("SharpenEdgeMasking", r.sharpening_masking, 0.01, 0, false);
-    s.put("LuminanceSmoothing", r.noise_luma, 0.01, 0, false);
+    s.put(crs::CURVE_REFINE_SATURATION, r.curve_saturation, 0, false);
+    for (slider, value) in crs::PARAMETRIC_SPLITS.iter().zip(r.effects.splits) {
+        s.put(*slider, value, 0, false);
+    }
+    s.put(crs::SHARPNESS, r.sharpening, 0, false);
+    s.put(crs::SHARPEN_RADIUS, r.sharpening_radius, 1, true);
+    s.put(crs::SHARPEN_DETAIL, r.sharpening_detail, 0, false);
+    s.put(crs::SHARPEN_EDGE_MASKING, r.sharpening_masking, 0, false);
+    s.put(crs::LUMINANCE_SMOOTHING, r.noise_luma, 0, false);
     s.put(
-        "LuminanceNoiseReductionDetail",
+        crs::LUMINANCE_NOISE_REDUCTION_DETAIL,
         r.effects.luma_detail,
-        0.01,
         0,
         false,
     );
     s.put(
-        "LuminanceNoiseReductionContrast",
+        crs::LUMINANCE_NOISE_REDUCTION_CONTRAST,
         r.effects.luma_contrast,
-        0.01,
         0,
         false,
     );
-    s.put("ColorNoiseReduction", r.noise_chroma, 0.01, 0, false);
+    s.put(crs::COLOR_NOISE_REDUCTION, r.noise_chroma, 0, false);
     s.put(
-        "ColorNoiseReductionDetail",
+        crs::COLOR_NOISE_REDUCTION_DETAIL,
         r.effects.chroma_detail,
-        0.01,
         0,
         false,
     );
     s.put(
-        "ColorNoiseReductionSmoothness",
+        crs::COLOR_NOISE_REDUCTION_SMOOTHNESS,
         r.effects.chroma_smoothness,
-        0.01,
         0,
         false,
     );
-    let bands = [
-        "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
-    ];
-    for (j, control) in ["Hue", "Saturation", "Luminance"].iter().enumerate() {
-        for (i, band) in bands.iter().enumerate() {
-            s.put(
-                &format!("{control}Adjustment{band}"),
-                r.hsl[i][j],
-                0.01,
-                0,
-                true,
-            );
-        }
+    // Hue of every band, then Saturation, then Luminance, as Lightroom orders them.
+    let by_property = (0..3).flat_map(|j| {
+        (crs::HSL.iter().zip(&r.hsl)).map(move |(sliders, band)| (sliders[j], band[j]))
+    });
+    for (slider, value) in by_property {
+        s.put(slider, value, 0, true);
     }
     // Black & white by Treatment or by a black & white profile, as Lightroom writes it.
     let black_white = r.treatment() == crate::model::recipe::Treatment::BlackWhite;
@@ -316,119 +370,67 @@ pub(super) fn settings(r: &Recipe, shown: &Metadata, photo: Option<Frame<'_>>) -
         if black_white { "True" } else { "False" },
     );
     if black_white {
-        for (i, band) in bands.iter().enumerate() {
-            s.put(
-                &format!("GrayMixer{band}"),
-                r.effects.gray_mix[i],
-                0.01,
-                0,
-                true,
-            );
+        for (slider, value) in crs::GRAY_MIXER.iter().zip(r.effects.gray_mix) {
+            s.put(*slider, value, 0, true);
         }
     }
-    for (i, name) in [(0, "Shadow"), (2, "Highlight")] {
-        s.put(
-            &format!("SplitToning{name}Hue"),
-            r.grading[i][0],
-            1. / 360.,
-            0,
-            false,
-        );
-        s.put(
-            &format!("SplitToning{name}Saturation"),
-            r.grading[i][1],
-            0.01,
-            0,
-            false,
-        );
-        s.put(
-            &format!("ColorGrade{name}Lum"),
-            r.grading[i][2],
-            0.01,
-            0,
-            true,
-        );
+    for (n, region) in [Region::Shadows, Region::Highlights]
+        .into_iter()
+        .enumerate()
+    {
+        let [hue, saturation, luminance] = *region.grade(r);
+        s.put(crs::SPLIT_TONING_HUE[n], hue, 0, false);
+        s.put(crs::SPLIT_TONING_SATURATION[n], saturation, 0, false);
+        s.put(crs::COLOR_GRADE_LUM[n], luminance, 0, true);
     }
-    s.put("SplitToningBalance", r.effects.balance, 0.01, 0, true);
-    s.put("ColorGradeMidtoneHue", r.grading[1][0], 1. / 360., 0, false);
-    s.put("ColorGradeMidtoneSat", r.grading[1][1], 0.01, 0, false);
-    s.put("ColorGradeMidtoneLum", r.grading[1][2], 0.01, 0, true);
-    s.put("ColorGradeBlending", r.effects.blending, 0.01, 0, false);
-    s.put(
-        "ColorGradeGlobalHue",
-        r.effects.global_grade[0],
-        1. / 360.,
-        0,
-        false,
-    );
-    s.put(
-        "ColorGradeGlobalSat",
-        r.effects.global_grade[1],
-        0.01,
-        0,
-        false,
-    );
-    s.put(
-        "ColorGradeGlobalLum",
-        r.effects.global_grade[2],
-        0.01,
-        0,
-        true,
-    );
-    for (i, band) in ["Red", "Green", "Blue"].iter().enumerate() {
-        s.put(
-            &format!("{band}Hue"),
-            r.effects.calibration[i][0],
-            0.01,
-            0,
-            true,
-        );
-        s.put(
-            &format!("{band}Saturation"),
-            r.effects.calibration[i][1],
-            0.01,
-            0,
-            true,
-        );
+    s.put(crs::SPLIT_TONING_BALANCE, r.effects.balance, 0, true);
+    let [hue, saturation, luminance] = *Region::Midtones.grade(r);
+    s.put(crs::COLOR_GRADE_MIDTONE_HUE, hue, 0, false);
+    s.put(crs::COLOR_GRADE_MIDTONE_SAT, saturation, 0, false);
+    s.put(crs::COLOR_GRADE_MIDTONE_LUM, luminance, 0, true);
+    s.put(crs::COLOR_GRADE_BLENDING, r.effects.blending, 0, false);
+    let [hue, saturation, luminance] = *Region::Global.grade(r);
+    s.put(crs::COLOR_GRADE_GLOBAL[0], hue, 0, false);
+    s.put(crs::COLOR_GRADE_GLOBAL[1], saturation, 0, false);
+    s.put(crs::COLOR_GRADE_GLOBAL[2], luminance, 0, true);
+    for (sliders, primary) in crs::CALIBRATION.iter().zip(r.effects.calibration) {
+        s.put(sliders[0], primary[0], 0, true);
+        s.put(sliders[1], primary[1], 0, true);
     }
-    s.put("ShadowTint", r.effects.shadow_tint, 0.01, 0, true);
+    s.put(crs::SHADOW_TINT, r.effects.shadow_tint, 0, true);
     s.text(
         super::FILM_EFFECTS_KEY,
         serde_json::to_string(&r.effects.film).expect("validated film settings"),
     );
-    s.put("GrainAmount", r.effects.grain, 0.01, 0, false);
+    s.put(crs::GRAIN_AMOUNT, r.effects.grain, 0, false);
     if r.effects.grain > 0. {
-        s.put("GrainSize", r.effects.grain_size, 0.01, 0, false);
-        s.put("GrainFrequency", r.effects.grain_roughness, 0.01, 0, false);
+        s.put(crs::GRAIN_SIZE, r.effects.grain_size, 0, false);
+        s.put(crs::GRAIN_FREQUENCY, r.effects.grain_roughness, 0, false);
         s.text("GrainSeed", r.effects.grain_seed.to_string());
     }
-    s.put("PostCropVignetteAmount", r.effects.vignette, 0.01, 0, true);
+    s.put(crs::POST_CROP_VIGNETTE_AMOUNT, r.effects.vignette, 0, true);
     if r.effects.vignette != 0. {
         s.put(
-            "PostCropVignetteMidpoint",
+            crs::POST_CROP_VIGNETTE_MIDPOINT,
             r.effects.vignette_midpoint,
-            0.01,
             0,
             false,
         );
         s.put(
-            "PostCropVignetteRoundness",
+            crs::POST_CROP_VIGNETTE_ROUNDNESS,
             r.effects.vignette_roundness,
-            0.01,
             0,
             true,
         );
         s.put(
-            "PostCropVignetteFeather",
+            crs::POST_CROP_VIGNETTE_FEATHER,
             r.effects.vignette_feather,
-            0.01,
             0,
             false,
         );
         s.put(
-            "PostCropVignetteHighlightContrast",
+            crs::POST_CROP_VIGNETTE_HIGHLIGHT_CONTRAST,
             r.effects.vignette_highlights,
-            0.01,
             0,
             false,
         );
@@ -437,58 +439,51 @@ pub(super) fn settings(r: &Recipe, shown: &Metadata, photo: Option<Frame<'_>>) -
             r.effects.vignette_style.code().to_string(),
         );
     }
-    s.put("VignetteAmount", r.effects.lens_vignette, 0.01, 0, true);
+    s.put(crs::VIGNETTE_AMOUNT, r.effects.lens_vignette, 0, true);
     s.put(
-        "VignetteMidpoint",
+        crs::VIGNETTE_MIDPOINT,
         r.effects.lens_vignette_midpoint,
-        0.01,
         0,
         false,
     );
-    for (i, name) in ["Purple", "Green"].iter().enumerate() {
+    for i in 0..2 {
+        s.put(crs::DEFRINGE_AMOUNT[i], r.effects.defringe[i], 0, false);
         s.put(
-            &format!("Defringe{name}Amount"),
-            r.effects.defringe[i],
-            0.05,
-            0,
-            false,
-        );
-        s.put(
-            &format!("Defringe{name}HueLo"),
+            crs::DEFRINGE_HUE_LO[i],
             r.effects.defringe_ranges[i][0],
-            0.01,
             0,
             false,
         );
         s.put(
-            &format!("Defringe{name}HueHi"),
+            crs::DEFRINGE_HUE_HI[i],
             r.effects.defringe_ranges[i][1],
-            0.01,
             0,
             false,
         );
     }
     s.text("LensProfileEnable", if r.lens_profile { "1" } else { "0" });
+    // Written only off, so the settings of every edit that keeps it on read as
+    // before; a preset carries it either way (`preset_write::preset`).
+    if !r.lens_file_correction {
+        s.text(super::FILE_LENS_CORRECTION_KEY, "0");
+    }
     lens_profile(&mut s, r, m);
     s.text("AutoLateralCA", if r.lens_ca { "1" } else { "0" });
     s.put(
-        "LensProfileDistortionScale",
+        crs::LENS_PROFILE_DISTORTION_SCALE,
         r.lens_distortion,
-        0.01,
         0,
         false,
     );
     s.put(
-        "LensProfileVignettingScale",
+        crs::LENS_PROFILE_VIGNETTING_SCALE,
         r.lens_vignetting,
-        0.01,
         0,
         false,
     );
     s.put(
-        "LensManualDistortionAmount",
+        crs::LENS_MANUAL_DISTORTION_AMOUNT,
         r.lens_manual_distortion,
-        0.01,
         0,
         true,
     );
@@ -499,13 +494,13 @@ pub(super) fn settings(r: &Recipe, shown: &Metadata, photo: Option<Frame<'_>>) -
         }
     }
     let t = &r.transform;
-    s.put("PerspectiveVertical", t.vertical, 0.01, 0, true);
-    s.put("PerspectiveHorizontal", t.horizontal, 0.01, 0, true);
-    s.put("PerspectiveRotate", t.rotate, 1., 1, true);
-    s.put("PerspectiveAspect", t.aspect, 0.01, 0, true);
-    s.put("PerspectiveScale", t.scale, 0.01, 0, false);
-    s.put("PerspectiveX", t.offset_x, 0.01, 2, true);
-    s.put("PerspectiveY", t.offset_y, 0.01, 2, true);
+    s.put(crs::PERSPECTIVE_VERTICAL, t.vertical, 0, true);
+    s.put(crs::PERSPECTIVE_HORIZONTAL, t.horizontal, 0, true);
+    s.put(crs::PERSPECTIVE_ROTATE, t.rotate, 1, true);
+    s.put(crs::PERSPECTIVE_ASPECT, t.aspect, 0, true);
+    s.put(crs::PERSPECTIVE_SCALE, t.scale, 0, false);
+    s.put(crs::PERSPECTIVE_X, t.offset_x, 2, true);
+    s.put(crs::PERSPECTIVE_Y, t.offset_y, 2, true);
     let u = &r.upright;
     s.text("PerspectiveUpright", u.mode.code().to_string());
     if !u.corrections.is_empty() {
@@ -532,17 +527,28 @@ pub(super) fn settings(r: &Recipe, shown: &Metadata, photo: Option<Frame<'_>>) -
     // With Constrain Crop, the crop as rendered: Camera Raw renders the stored crop as it
     // is, and Lightroom stores the crop it constrained. Without the photo (a preset),
     // the crop as drawn, which the photo it is applied to constrains again.
-    let crop = ImageFrame::for_metadata(shown)
-        .rect_to_unrotated(photo.and_then(|p| p.crop).unwrap_or(r.crop));
-    for (i, name) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
-        s.put(&format!("Crop{name}"), crop[i], 1., 6, false);
+    // Lightroom's crop is turned with the photo, and its angle turns the other way
+    // (`crop.rs`). The corners are found for the angle as written, to 0.01°, so that
+    // reading them back gives this crop.
+    let frame = ImageFrame::for_metadata(shown);
+    let [w, h] = frame.size();
+    let size = if frame.turns % 2 == 1 { [h, w] } else { [w, h] };
+    let straighten = (r.straighten * 100.).round() / 100.;
+    let (crop, angle) = super::crop::to_lightroom(
+        frame.rect_to_unrotated(photo.and_then(|p| p.crop).unwrap_or(r.crop)),
+        straighten,
+        size,
+    );
+    for (edge, value) in crs::CROP.into_iter().zip(crop) {
+        s.put(edge, value, 6, false);
     }
-    s.put("CropAngle", r.straighten, 1., 2, true);
+    // Not −0.00.
+    s.put(crs::CROP_ANGLE, angle + 0., 2, true);
     s.text(
         "CropConstrainToWarp",
         if r.constrain_crop { "1" } else { "0" },
     );
-    let cropped = crop != [0., 0., 1., 1.] || r.straighten != 0.;
+    let cropped = crop != [0., 0., 1., 1.] || angle != 0.;
     s.text("HasCrop", if cropped { "True" } else { "False" });
     s.text("HasSettings", "True");
     s
@@ -666,6 +672,60 @@ pub fn keyword_lists(keywords: &[KeywordPath]) -> (Vec<String>, Vec<String>) {
 
 /// The XMP packet for an exported photo.
 pub fn packet(r: &Recipe, m: &Metadata, photo: &Photo) -> String {
+    packet_for(r, m, photo, None)
+}
+
+/// What a merged DNG (Merge to HDR's or a panorama's stitch) says of itself
+/// in its XMP.
+#[derive(Clone, Debug, Default)]
+pub struct MergedDng {
+    /// What merged it.
+    pub kind: MergeKind,
+    /// As [`Photo::creator_tool`].
+    pub creator_tool: String,
+    /// The DNG's file name (`crs:RawFileName`).
+    pub name: String,
+    /// The reference frame's file name, which Lightroom's merges keep as
+    /// `xmpMM:PreservedFileName`.
+    pub reference: String,
+    /// As [`Photo::captured`]: the DNG's EXIF's.
+    pub captured: Option<String>,
+    /// As [`Photo::now`].
+    pub now: String,
+}
+
+/// What a merged DNG was merged by.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeKind {
+    /// Merge to HDR: `aux:IsMergedHDR`.
+    #[default]
+    Hdr,
+    /// Photo Merge › Panorama: `aux:IsMergedPanorama`, and
+    /// `aux:DistortionCorrectionAlreadyApplied`, as Lightroom's panoramas
+    /// say, since the stitch undid the lens's distortion. Its vignetting and
+    /// chromatic aberration are left, and not claimed corrected.
+    Panorama,
+}
+
+/// The XMP packet a DNG Merge to HDR or a panorama's stitch wrote holds, as
+/// Lightroom Classic's merges hold one: `r`, its starting settings, still to
+/// be applied (`crs:AlreadyApplied` False), and what merged it
+/// ([`MergeKind`]). `m` is the DNG's.
+pub fn merged_dng_packet(r: &Recipe, m: &Metadata, merged: &MergedDng) -> String {
+    let photo = Photo {
+        creator_tool: merged.creator_tool.clone(),
+        raw_name: merged.name.clone(),
+        captured: merged.captured.clone(),
+        now: merged.now.clone(),
+        settings: true,
+        format: "image/dng".into(),
+        ..Default::default()
+    };
+    packet_for(r, m, &photo, Some(merged))
+}
+
+/// [`packet`], or with `merged` [`merged_dng_packet`].
+fn packet_for(r: &Recipe, m: &Metadata, photo: &Photo, merged: Option<&MergedDng>) -> String {
     let mut attributes: Vec<(String, String)> = Vec::new();
     if !photo.creator_tool.is_empty() {
         attributes.push(("xmp:CreatorTool".into(), photo.creator_tool.clone()));
@@ -689,8 +749,20 @@ pub fn packet(r: &Recipe, m: &Metadata, photo: &Photo) -> String {
     if photo.lens && !m.lens_model.is_empty() {
         attributes.push(("aux:Lens".into(), m.lens_model.clone()));
     }
-    if !photo.raw_name.is_empty() {
-        attributes.push(("xmpMM:PreservedFileName".into(), photo.raw_name.clone()));
+    match merged.map(|m| m.kind) {
+        Some(MergeKind::Hdr) => attributes.push(("aux:IsMergedHDR".into(), "True".into())),
+        Some(MergeKind::Panorama) => {
+            attributes.push(("aux:IsMergedPanorama".into(), "True".into()));
+            attributes.push((
+                "aux:DistortionCorrectionAlreadyApplied".into(),
+                "True".into(),
+            ));
+        }
+        None => {}
+    }
+    let preserved = merged.map_or(&photo.raw_name, |m| &m.reference);
+    if !preserved.is_empty() {
+        attributes.push(("xmpMM:PreservedFileName".into(), preserved.clone()));
     }
     attributes.push(("dc:format".into(), photo.format.clone()));
     if photo.settings {
@@ -710,7 +782,18 @@ pub fn packet(r: &Recipe, m: &Metadata, photo: &Photo) -> String {
             .into_iter()
             .map(|(k, v)| (super::qualified(&k), v)),
         );
-        attributes.push(("crs:AlreadyApplied".into(), "True".into()));
+        attributes.extend(
+            look_tables(r)
+                .into_iter()
+                .map(|(k, v)| (super::qualified(&k), v)),
+        );
+        // Lightroom's merges say HDR is off even where Camera Raw would leave
+        // the default out, so that no default of the reader's turns it on.
+        if merged.is_some() && r.hdr.is_default() {
+            attributes.push(("crs:HDREditMode".into(), "0".into()));
+        }
+        let applied = if merged.is_some() { "False" } else { "True" };
+        attributes.push(("crs:AlreadyApplied".into(), applied.into()));
     }
     let mut out = format!(
         "  <rdf:Description rdf:about=\"\"\n    \

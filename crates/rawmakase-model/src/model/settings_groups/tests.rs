@@ -26,6 +26,7 @@ fn camera(make: &str, model: &str) -> Metadata {
 fn everything_changed() -> Recipe {
     let mut r = Recipe {
         lens_builtin: false,
+        lens_file_correction: false,
         lens_profile: true,
         lens_profile_choice: crate::lens::choice::LensProfileChoice {
             setup: crate::lens::choice::LensProfileSetup::Custom,
@@ -41,7 +42,6 @@ fn everything_changed() -> Recipe {
         lens_manual_distortion: -0.2,
         lens_ca: true,
         preset_name: "Film".into(),
-        preset_settings: [("Exposure2012".to_string(), "1".to_string())].into(),
         sharpening_radius: 1.5,
         sharpening_detail: 0.6,
         sharpening_masking: 0.7,
@@ -71,6 +71,20 @@ fn everything_changed() -> Recipe {
         grading: [[0.5, 0.2, 0.1]; 3],
         noise_luma: 0.3,
         noise_chroma: 0.4,
+        ai_denoise: crate::model::ai_denoise::AiDenoise {
+            enabled: true,
+            amount: 0.7,
+        },
+        // HDR off, with values kept for when it is switched back on.
+        hdr: crate::model::hdr::HdrSettings {
+            enabled: false,
+            limit: 3.5,
+            sdr: crate::model::hdr::SdrRendition {
+                brightness: 0.2,
+                blend: -0.3,
+                ..Default::default()
+            },
+        },
         sharpening: 0.5,
         crop: [0.1, 0.1, 0.9, 0.9],
         straighten: 2.,
@@ -94,6 +108,7 @@ fn everything_changed() -> Recipe {
         feather: 0.5,
         opacity: 1.,
         offset: [0.02, 0.],
+        patch: None,
     });
     r.red_eye.push(crate::model::red_eye::RedEyeOp {
         kind: Default::default(),
@@ -112,6 +127,12 @@ fn everything_changed() -> Recipe {
     r.panels.set(Panel::Detail, PanelState::Off);
     r.curve_saturation = 0.4;
     r.profile_amount = 0.6;
+    r.negative = Some(crate::model::negative::NegativeConversion {
+        base: [0.9, 0.55, 0.3],
+        dmin: [0.1, 0.12, 0.15],
+        dmax: [1.2, 1.3, 1.4],
+        ..crate::model::negative::NegativeConversion::new(crate::model::negative::FilmType::Colour)
+    });
     r.unknown
         .insert("from_a_newer_release".into(), Value::Bool(true));
     let e = &mut r.effects;
@@ -256,7 +277,14 @@ fn each_group_transfers_exactly_its_settings() {
         let to = Recipe::default();
         let moved = changed(
             &to,
-            &transfer(from(&source, &m), &to, &selection, target).recipe,
+            &transfer(
+                from(&source, &m),
+                &to,
+                &selection,
+                target,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )
+            .recipe,
         );
         let mut expected: BTreeSet<String> = kinds
             .iter()
@@ -291,7 +319,8 @@ fn each_group_transfers_exactly_its_settings() {
             // The source has Detail switched off.
             SettingGroup::Sharpening
             | SettingGroup::LuminanceNoiseReduction
-            | SettingGroup::ColorNoiseReduction => {
+            | SettingGroup::ColorNoiseReduction
+            | SettingGroup::AiDenoise => {
                 expected.insert("panels".into());
             }
             _ => {}
@@ -324,16 +353,29 @@ fn nothing_selected_changes_nothing_and_the_photos_own_settings_never_move() {
     };
     let to = Recipe::default();
     assert_eq!(
-        transfer(from(&source, &m), &to, &GroupSelection::none(), target).recipe,
+        transfer(
+            from(&source, &m),
+            &to,
+            &GroupSelection::none(),
+            target,
+            &crate::lens::lensfun::installed::Handle::none()
+        )
+        .recipe,
         to
     );
-    let all = transfer(from(&source, &m), &to, &GroupSelection::all(), target).recipe;
+    let all = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::all(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     for key in [
         "rotation",
         "flip_x",
         "flip_y",
         "preset_name",
-        "preset_settings",
         // Red eye corrections belong to their photo; Lightroom never copies them.
         "red_eye",
     ] {
@@ -341,7 +383,14 @@ fn nothing_selected_changes_nothing_and_the_photos_own_settings_never_move() {
     }
     assert!(all.unknown.is_empty());
     // Paste's default leaves spots and masks where they were made.
-    let pasted = transfer(from(&source, &m), &to, &GroupSelection::default(), target).recipe;
+    let pasted = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::default(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     assert!(pasted.retouch.is_empty() && pasted.masks.is_empty());
     assert_eq!(pasted.exposure, source.exposure);
 }
@@ -372,6 +421,7 @@ fn profile_and_white_balance_are_resolved_for_the_target_camera() {
             metadata: &sony,
             profiles: &sony_profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     let profile = out.recipe.profile.as_ref().unwrap();
     assert_eq!(profile.name, open::COLOR);
@@ -391,6 +441,7 @@ fn profile_and_white_balance_are_resolved_for_the_target_camera() {
             metadata: &sony,
             profiles: &[],
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     // Its own profile keeps its own Amount.
     assert_eq!(
@@ -418,6 +469,7 @@ fn upright_moves_its_mode_and_guided_needs_this_photos_guides() {
         &Recipe::default(),
         &GroupSelection::default(),
         target,
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(out.recipe.upright.mode, UprightMode::Off);
     assert!(!out.notes.is_empty());
@@ -425,7 +477,13 @@ fn upright_moves_its_mode_and_guided_needs_this_photos_guides() {
     source.upright.mode = UprightMode::Level;
     let mut to = Recipe::default();
     to.upright.corrections = vec![[1., 0., 0., 0., 1., 0., 0., 0., 1.]; 4];
-    let out = transfer(from(&source, &m), &to, &GroupSelection::default(), target);
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::default(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert_eq!(out.recipe.upright.mode, UprightMode::Level);
     assert_eq!(out.recipe.upright.corrections, to.upright.corrections);
 }
@@ -450,23 +508,58 @@ fn an_auto_straighten_is_measured_again_on_each_photo() {
         straighten: -1.,
         ..Default::default()
     };
-    let out = transfer(from(&source, &m), &to, &crop, target).recipe;
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &crop,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     assert_eq!(out.straighten, -1.);
     assert_eq!(out.straighten_auto, Some(AutoStraighten::Pending(-1.)));
     assert!(out.straighten_pending());
     // Paste's default groups include the Crop.
-    let pasted = transfer(from(&source, &m), &to, &GroupSelection::default(), target).recipe;
+    let pasted = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::default(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     assert!(pasted.straighten_pending());
     // A photo pasted to and not yet measured passes it on.
-    let again = transfer(from(&out, &m), &Recipe::default(), &crop, target).recipe;
+    let again = transfer(
+        from(&out, &m),
+        &Recipe::default(),
+        &crop,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     assert_eq!(again.straighten_auto, Some(AutoStraighten::Pending(0.)));
     // Without the Crop, nothing moves.
-    let out = transfer(from(&source, &m), &to, &GroupSelection::none(), target).recipe;
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::none(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     assert_eq!(out, to);
     // Moved since Auto: an angle like any other, copied as Lightroom does.
     source.straighten = 3.;
     assert_eq!(source.auto_straighten(), None);
-    let out = transfer(from(&source, &m), &to, &crop, target).recipe;
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &crop,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     assert_eq!((out.straighten, out.straighten_auto), (3., None));
     // A waiting photo's angle changed by hand is no longer waiting.
     let mut moved = again;
@@ -498,7 +591,14 @@ fn transform_keeps_what_it_shows_on_photos_turned_differently() {
         metadata: &m,
         profiles: &[],
     };
-    let out = transfer(from(&source, &m), &Recipe::default(), &selection, target).recipe;
+    let out = transfer(
+        from(&source, &m),
+        &Recipe::default(),
+        &selection,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
     let pasted = out.transform.displayed(turned(&out));
     assert_eq!((pasted.vertical, pasted.horizontal), (0.5, 0.));
 }
@@ -517,6 +617,7 @@ fn unselected_groups_and_unchanged_lenses_leave_upright_alone() {
         &to,
         &GroupSelection::none(),
         target,
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(out.recipe, to);
     // New lens corrections call for a new analysis.
@@ -529,7 +630,13 @@ fn unselected_groups_and_unchanged_lenses_leave_upright_alone() {
         ..Default::default()
     };
     source.upright.mode = UprightMode::Level;
-    let out = transfer(from(&source, &m), &to, &GroupSelection::default(), target);
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::default(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert_eq!(out.recipe.upright.mode, UprightMode::Level);
     assert!(out.recipe.upright.corrections.is_empty());
     // Lightroom's analysis details went with its corrections.
@@ -555,6 +662,7 @@ fn a_profile_resolves_to_the_targets_own_file_of_that_name() {
             metadata: &m,
             profiles: &profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert!(Arc::ptr_eq(out.recipe.profile.as_ref().unwrap(), &own));
 }
@@ -577,7 +685,13 @@ fn a_lens_panel_switched_off_or_another_process_version_needs_a_new_analysis() {
     let mut source = to.clone();
     source.upright.corrections.clear();
     source.panels.set(Panel::LensCorrections, PanelState::Off);
-    let out = transfer(from(&source, &m), &to, &GroupSelection::default(), target);
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &GroupSelection::default(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert!(out.recipe.upright.corrections.is_empty());
 }
 
@@ -614,6 +728,7 @@ fn guides_stay_with_their_photo_unless_upright_transforms_copies_the_correction(
         &Recipe::default(),
         &GroupSelection::default(),
         target,
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(out.recipe.upright.mode, UprightMode::Off);
     assert!(out.recipe.upright.guides.is_empty());
@@ -627,7 +742,13 @@ fn guides_stay_with_their_photo_unless_upright_transforms_copies_the_correction(
         lens_profile: true,
         ..source.clone()
     };
-    let out = transfer(from(&lens, &m), &to, &GroupSelection::default(), target);
+    let out = transfer(
+        from(&lens, &m),
+        &to,
+        &GroupSelection::default(),
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert_eq!(out.recipe.upright.mode, UprightMode::Guided);
     assert_eq!(out.recipe.upright.guides, guides);
     assert!(out.recipe.upright.corrections.is_empty());
@@ -641,7 +762,13 @@ fn guides_stay_with_their_photo_unless_upright_transforms_copies_the_correction(
             lens_profile,
             ..Default::default()
         };
-        let out = transfer(from(&source, &m), &to, &exact, target);
+        let out = transfer(
+            from(&source, &m),
+            &to,
+            &exact,
+            target,
+            &crate::lens::lensfun::installed::Handle::none(),
+        );
         assert_eq!(out.recipe.upright, source.upright, "{lens_profile}");
     }
     // Paste leaves it out unless asked, as Lightroom does.
@@ -672,6 +799,7 @@ fn a_black_and_white_profile_carries_its_treatment_to_another_camera() {
             metadata: &sony,
             profiles: &[],
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(
         out.recipe.treatment(),
@@ -704,6 +832,7 @@ fn a_lens_profile_the_target_cannot_use_is_reported() {
         &Recipe::default(),
         &GroupSelection::default(),
         target(&m),
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert!(out.notes.is_empty(), "{:?}", out.notes);
     // A photo without that profile keeps the choice and says so.
@@ -714,6 +843,7 @@ fn a_lens_profile_the_target_cannot_use_is_reported() {
         &Recipe::default(),
         &GroupSelection::default(),
         target(&bare),
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(
         out.recipe.lens_profile_choice.setup,
@@ -740,6 +870,7 @@ fn a_lens_profile_the_target_cannot_use_is_reported() {
         &Recipe::default(),
         &GroupSelection::default(),
         target(&m),
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert!(
         out.notes.iter().any(|n| n.contains("Camera Settings")),
@@ -780,7 +911,13 @@ fn masks_made_from_a_selection_stay_on_their_photo() {
         metadata: &m,
         profiles: &[],
     };
-    let out = transfer(from(&source, &m), &Recipe::default(), &selection, target);
+    let out = transfer(
+        from(&source, &m),
+        &Recipe::default(),
+        &selection,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert_eq!(out.recipe.masks, vec![gradient.clone()]);
     assert_eq!(out.notes.len(), 1);
     // A target that has its own selection keeps it, under the source's other masks.
@@ -790,14 +927,26 @@ fn masks_made_from_a_selection_stay_on_their_photo() {
         masks: vec![own.clone()],
         ..Default::default()
     };
-    let out = transfer(from(&source, &m), &to, &selection, target);
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &selection,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert_eq!(out.recipe.masks, vec![gradient.clone(), own.clone()]);
     // Even when the source fills every slot, the target's own selection survives.
     let full = Recipe {
-        masks: vec![gradient.clone(); crate::model::masks::MAX_GROUPS],
+        masks: vec![gradient; crate::model::masks::MAX_GROUPS],
         ..Default::default()
     };
-    let out = transfer(from(&full, &m), &to, &selection, target);
+    let out = transfer(
+        from(&full, &m),
+        &to,
+        &selection,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
     assert_eq!(out.recipe.masks.len(), crate::model::masks::MAX_GROUPS);
     assert_eq!(out.recipe.masks.last(), Some(&own));
 }
@@ -828,7 +977,9 @@ fn syncing_from_a_raw_to_a_jpeg_keeps_the_jpegs_white_balance_and_profile() {
     let mut to = Recipe::for_rendered(&jpeg);
     to.incremental_temperature = 30.;
     to.update_wb(&jpeg);
-    let profiles = crate::camera_profiles::installed(&jpeg).0;
+    let profiles = crate::camera_profiles::ProfileLibrary::none()
+        .installed(&jpeg)
+        .0;
     let out = transfer(
         from(&source, &raw),
         &to,
@@ -837,6 +988,7 @@ fn syncing_from_a_raw_to_a_jpeg_keeps_the_jpegs_white_balance_and_profile() {
             metadata: &jpeg,
             profiles: &profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     let r = &out.recipe;
     assert_eq!(r.exposure, 0.5);
@@ -854,6 +1006,74 @@ fn syncing_from_a_raw_to_a_jpeg_keeps_the_jpegs_white_balance_and_profile() {
     );
     assert_eq!(r.camera_exposure, 0.);
     assert_eq!(out.notes, vec![SEPARATE.to_string()]);
+}
+
+/// AI Denoise runs on a RAW's mosaic: syncing it onto a JPEG keeps the JPEG's own
+/// setting (off) and says so; between RAWs it transfers.
+#[test]
+fn ai_denoise_is_not_synced_onto_a_rendered_file() {
+    let raw = camera("Sony", "ILCE-7M2");
+    let jpeg = jpeg();
+    let source = Recipe {
+        ai_denoise: crate::model::ai_denoise::AiDenoise {
+            enabled: true,
+            amount: 0.8,
+        },
+        exposure: 0.5,
+        ..Default::default()
+    };
+    let to = Recipe::for_rendered(&jpeg);
+    let mut selection = GroupSelection::none();
+    selection.set(SettingGroup::AiDenoise, GroupInclusion::Included);
+    selection.set(SettingGroup::Exposure, GroupInclusion::Included);
+    let out = transfer(
+        from(&source, &raw),
+        &to,
+        &selection,
+        Target {
+            metadata: &jpeg,
+            profiles: &[],
+        },
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
+    assert_eq!(out.recipe.ai_denoise, to.ai_denoise);
+    assert_eq!(out.recipe.exposure, 0.5);
+    assert_eq!(
+        out.notes,
+        vec!["AI Denoise applies to RAW files only".to_string()]
+    );
+    // Skipped whole: a source with Detail off does not switch the JPEG's Detail off.
+    let mut detail_off = source.clone();
+    detail_off.panels.set(
+        crate::model::panels::Panel::Detail,
+        crate::model::panels::PanelState::Off,
+    );
+    let mut ai_only = GroupSelection::none();
+    ai_only.set(SettingGroup::AiDenoise, GroupInclusion::Included);
+    let out = transfer(
+        from(&detail_off, &raw),
+        &to,
+        &ai_only,
+        Target {
+            metadata: &jpeg,
+            profiles: &[],
+        },
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
+    assert_eq!(out.recipe, to);
+    let other = camera("Canon", "EOS R10");
+    let out = transfer(
+        from(&source, &raw),
+        &Recipe::default(),
+        &selection,
+        Target {
+            metadata: &other,
+            profiles: &[],
+        },
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
+    assert_eq!(out.recipe.ai_denoise, source.ai_denoise);
+    assert!(out.notes.is_empty());
 }
 
 #[test]
@@ -882,6 +1102,7 @@ fn syncing_from_a_jpeg_to_a_raw_keeps_the_raws_white_balance_and_profile() {
             metadata: &raw,
             profiles: &profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     let r = &out.recipe;
     assert_eq!(r.exposure, 0.5);
@@ -912,6 +1133,7 @@ fn syncing_from_a_jpeg_to_a_raw_keeps_the_raws_white_balance_and_profile() {
             metadata: &raw,
             profiles: &profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(out.recipe.exposure, 0.5);
     assert!(out.notes.is_empty(), "{:?}", out.notes);
@@ -933,7 +1155,7 @@ fn a_fitted_look_moves_as_the_sources_own() {
         profile: Some(source_fit.clone()),
         ..Default::default()
     };
-    let profiles = [target_fit.clone()];
+    let profiles = [target_fit];
     let out = transfer(
         from(&source, &m),
         &Recipe::default(),
@@ -942,6 +1164,7 @@ fn a_fitted_look_moves_as_the_sources_own() {
             metadata: &m,
             profiles: &profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(out.recipe.profile.as_deref(), Some(&*source_fit));
     // Another camera keeps its own profile, with a note.
@@ -955,6 +1178,7 @@ fn a_fitted_look_moves_as_the_sources_own() {
             metadata: &other,
             profiles: &profiles,
         },
+        &crate::lens::lensfun::installed::Handle::none(),
     );
     assert_eq!(out.recipe.profile, kept.profile);
     assert!(!out.notes.is_empty());
@@ -975,4 +1199,438 @@ fn film_section_has_four_independent_copy_groups_and_migrates_the_old_selection(
         old.groups().map(|g| g.label()).collect::<Vec<_>>(),
         ["Halation", "Bloom"]
     );
+}
+/// An AI Remove spot's patch was made from its own photo: Copy and Sync with
+/// Spot Removal never take one to another photo, and the target keeps its own.
+#[test]
+fn spot_removal_leaves_ai_remove_spots_on_their_photo() {
+    use crate::model::retouch::RetouchPatch;
+    let generated = |id: char| RetouchOp {
+        mode: RetouchMode::Generate,
+        shape: RetouchShape::Spot {
+            center: [0.5, 0.5],
+            radius: 0.02,
+        },
+        feather: 0.5,
+        opacity: 1.,
+        offset: [0.; 2],
+        patch: Some(RetouchPatch {
+            id: format!("sha256:{}", id.to_string().repeat(64)),
+            width: 4,
+            height: 4,
+            rect: [0.4, 0.4, 0.6, 0.6],
+            generator: "dev.pch.ai-remove/remove".into(),
+            model: "m".into(),
+            ai_denoise: false,
+            summary: None,
+        }),
+    };
+    let mut source = everything_changed();
+    let heal = source.retouch[0].clone();
+    source.retouch.push(generated('a'));
+    let mut to = Recipe::default();
+    to.retouch.push(generated('b'));
+    let m = camera("Fujifilm", "X100F");
+    let target = Target {
+        metadata: &m,
+        profiles: &[],
+    };
+    let mut spots = GroupSelection::none();
+    spots.set(SettingGroup::SpotRemoval, GroupInclusion::Included);
+    let copied = transfer(
+        from(&source, &m),
+        &to,
+        &spots,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
+    assert_eq!(copied.retouch, [heal, generated('b')]);
+}
+
+#[test]
+fn changed_names_the_chosen_groups_an_edit_changed() {
+    let before = Recipe::default();
+    let mut after = before.clone();
+    after.exposure = 0.5;
+    after.contrast = 0.1;
+    after.effects.grain = 0.2;
+    let mut chosen = GroupSelection::none();
+    for group in [
+        SettingGroup::Exposure,
+        SettingGroup::Grain,
+        SettingGroup::Shadows,
+    ] {
+        chosen.set(group, GroupInclusion::Included);
+    }
+    let changed = chosen.changed(&before, &after);
+    // Contrast changed but is not chosen; Shadows is chosen but unchanged.
+    assert_eq!(
+        changed.groups().collect::<Vec<_>>(),
+        [SettingGroup::Exposure, SettingGroup::Grain]
+    );
+    assert!(GroupSelection::all().changed(&after, &after).is_empty());
+    let mut more = GroupSelection::none();
+    more.set(SettingGroup::Crop, GroupInclusion::Included);
+    more.add(&changed);
+    assert_eq!(more.groups().count(), 3);
+}
+
+/// A panel's switch is no setting of the groups beside the one edited: Sharpening
+/// moved with Detail off turns Detail on, which leaves its noise reductions as
+/// they were; the switch alone is a change of the panel, not of any group.
+#[test]
+fn a_panel_switch_changes_no_group_beside_the_one_edited() {
+    let mut before = Recipe::default();
+    before.panels.set(Panel::Detail, PanelState::Off);
+    let mut after = before.clone();
+    after.panels.set(Panel::Detail, PanelState::On);
+    after.sharpening = before.sharpening + 0.5;
+    let all = GroupSelection::all();
+    assert_eq!(
+        all.changed(&before, &after).groups().collect::<Vec<_>>(),
+        [SettingGroup::Sharpening]
+    );
+    assert_eq!(
+        all.switches_changed(&before, &after)
+            .into_iter()
+            .collect::<Vec<_>>(),
+        [Panel::Detail]
+    );
+    let mut switched = before.clone();
+    switched.panels.set(Panel::Detail, PanelState::On);
+    assert!(all.changed(&before, &switched).is_empty());
+    // A panel none of the chosen groups is in is not named.
+    let mut exposure = GroupSelection::none();
+    exposure.set(SettingGroup::Exposure, GroupInclusion::Included);
+    assert!(exposure.switches_changed(&before, &switched).is_empty());
+}
+
+/// What copying works out from a recipe is no change of it: the order Copy gives
+/// spots (AI Remove's last), and black & white from the profile alone.
+#[test]
+fn what_copying_works_out_is_no_change() {
+    let generated = RetouchOp {
+        mode: RetouchMode::Generate,
+        shape: RetouchShape::Spot {
+            center: [0.3, 0.3],
+            radius: 0.02,
+        },
+        feather: 0.5,
+        opacity: 1.,
+        offset: [0.; 2],
+        patch: None,
+    };
+    let heal = RetouchOp {
+        mode: RetouchMode::Heal,
+        offset: [0.02, 0.],
+        ..generated.clone()
+    };
+    let before = Recipe {
+        retouch: vec![generated, heal],
+        ..Recipe::default()
+    };
+    let mut after = before.clone();
+    after.exposure = 0.5;
+    let all = GroupSelection::all();
+    assert_eq!(
+        all.changed(&before, &after).groups().collect::<Vec<_>>(),
+        [SettingGroup::Exposure]
+    );
+    let mut mono = crate::camera_profiles::open::color(&camera("Fujifilm", "X100F")).unwrap();
+    mono.enhanced.as_mut().unwrap().monochrome = true;
+    let before = Recipe {
+        profile: Some(Arc::new(mono)),
+        ..Recipe::default()
+    };
+    assert!(!before.effects.monochrome);
+    assert_eq!(
+        before.treatment(),
+        crate::model::recipe::Treatment::BlackWhite
+    );
+    let mut after = before.clone();
+    after.exposure = 0.5;
+    assert_eq!(
+        all.changed(&before, &after).groups().collect::<Vec<_>>(),
+        [SettingGroup::Exposure]
+    );
+}
+
+#[test]
+fn copy_as_set_copies_only_the_selection() {
+    let from = everything_changed();
+    let mut to = Recipe::default();
+    let mut exposure = GroupSelection::none();
+    exposure.set(SettingGroup::Exposure, GroupInclusion::Included);
+    exposure.copy_as_set(&from, &mut to);
+    assert_eq!(to.exposure, from.exposure);
+    assert_eq!(to.contrast, Recipe::default().contrast);
+    assert!(exposure.complement().contains(SettingGroup::Contrast));
+    assert!(!exposure.complement().contains(SettingGroup::Exposure));
+}
+
+/// The Negative Conversion group carries the conversion, and only it: a roll's frames
+/// share their film, so Paste and Sync move it. Copied from a photo without one, it
+/// turns the target's off. Between a RAW and a rendered file, whose decoded values
+/// differ, the target keeps its own, and says so.
+#[test]
+fn the_negative_conversion_group_moves_the_conversion_and_nothing_else() {
+    let m = camera("Fujifilm", "X100F");
+    let target = Target {
+        metadata: &m,
+        profiles: &[],
+    };
+    let source = everything_changed();
+    let mut selection = GroupSelection::none();
+    selection.set(SettingGroup::NegativeConversion, GroupInclusion::Included);
+    let to = Recipe::default();
+    let out = transfer(
+        from(&source, &m),
+        &to,
+        &selection,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
+    assert_eq!(out.recipe.negative, source.negative);
+    assert_eq!(
+        changed(&to, &out.recipe),
+        BTreeSet::from(["negative".to_string()])
+    );
+    assert!(out.notes.is_empty(), "{:?}", out.notes);
+    let back = transfer(
+        from(&to, &m),
+        &out.recipe,
+        &selection,
+        target,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )
+    .recipe;
+    assert_eq!(back, to);
+    // Paste's default carries it; a preset's Amount doesn't scale it.
+    assert!(GroupSelection::default().contains(SettingGroup::NegativeConversion));
+    assert!(!SettingGroup::NegativeConversion.scales_with_amount());
+    assert_eq!(SettingGroup::SECTIONS[0].title, "Negative Conversion");
+    // A RAW's conversion onto a scanned TIFF: kept as the TIFF had it.
+    let tiff = jpeg();
+    let own = Recipe::for_rendered(&tiff);
+    let out = transfer(
+        from(&source, &m),
+        &own,
+        &selection,
+        Target {
+            metadata: &tiff,
+            profiles: &[],
+        },
+        &crate::lens::lensfun::installed::Handle::none(),
+    );
+    assert_eq!(out.recipe.negative, None);
+    assert_eq!(
+        out.notes,
+        vec!["Negative Conversion applies to RAW and rendered files separately".to_string()]
+    );
+}
+
+/// What a colour negative conversion turned on over RAWmakase Color brings another
+/// photo (`Recipe::set_negative_film`): the conversion and RAWmakase Standard.
+fn colour_conversion_step(
+    m: &Metadata,
+) -> (
+    Recipe,
+    GroupSelection,
+    Vec<Arc<crate::camera_profiles::CameraProfile>>,
+) {
+    use crate::model::negative::FilmType;
+    use crate::model::recipe::ProfilePreference;
+    let profiles = crate::camera_profiles::listed_from(&[], m).profiles;
+    let mut source = Recipe::with_profile_preference(m, &profiles, ProfilePreference::Rawmakase);
+    source.set_negative_film(Some(FilmType::Colour));
+    assert_eq!(
+        source.profile.as_ref().unwrap().name,
+        crate::camera_profiles::open::STANDARD
+    );
+    let mut selection = GroupSelection::none();
+    selection.set(SettingGroup::NegativeConversion, GroupInclusion::Included);
+    selection.set(SettingGroup::TreatmentAndProfile, GroupInclusion::Included);
+    (source, selection, profiles)
+}
+
+/// RAWmakase Standard brought over a raw of the same camera whose profile is
+/// RAWmakase Color at 100% only takes the look off: the photo takes its own Color's
+/// Standard, and keeps its white balance (gains, Temp and Tint) and its baseline
+/// exposure bit for bit, an as-shot white balance beyond the controls' range and a
+/// baseline the camera's data no longer gives among them. (It used to reset the
+/// baseline and read Temp and Tint back through Standard, which moved those gains.)
+#[test]
+fn rawmakase_standard_over_rawmakase_color_keeps_white_balance_and_baseline() {
+    use crate::camera_profiles::open;
+    use crate::model::recipe::ProfilePreference;
+    let fuji = camera("Fujifilm", "X100F");
+    let (source, selection, profiles) = colour_conversion_step(&fuji);
+    let mut ordinary =
+        Recipe::with_profile_preference(&fuji, &profiles, ProfilePreference::Rawmakase);
+    ordinary.temperature = 6500.;
+    ordinary.tint = -8.;
+    ordinary.update_wb(&fuji);
+    let far = Metadata {
+        wb: [8., 1., 1.],
+        ..fuji.clone()
+    };
+    let mut far_shot =
+        Recipe::with_profile_preference(&far, &profiles, ProfilePreference::Rawmakase);
+    assert_eq!(far_shot.wb, [1.; 3]);
+    assert_ne!(far_shot.camera_exposure, 0.);
+    far_shot.camera_exposure = 0.;
+    // A Color saved when the camera's matrix was another: its own base, not today's.
+    let older = Metadata {
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.1, 0.3, 0.7]],
+        ..fuji.clone()
+    };
+    let older_color = Recipe {
+        profile: open::color(&older).map(Arc::new),
+        ..ordinary.clone()
+    };
+    for (m, to) in [(&fuji, ordinary), (&far, far_shot), (&fuji, older_color)] {
+        let out = transfer(
+            from(&source, &fuji),
+            &to,
+            &selection,
+            Target {
+                metadata: m,
+                profiles: &profiles,
+            },
+            &crate::lens::lensfun::installed::Handle::none(),
+        );
+        let own = open::standard_of(to.profile.as_deref().unwrap()).unwrap();
+        let want = Recipe {
+            negative: source.negative.clone(),
+            profile: Some(Arc::new(own)),
+            ..to
+        };
+        assert_eq!(out.recipe, want);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+    }
+}
+
+/// RAWmakase Standard brought over a raw of the same camera already on RAWmakase
+/// Standard (a frame converted before it) changes nothing of its profile: it keeps
+/// its own Standard, white balance (gains, Temp and Tint) and baseline exposure bit
+/// for bit, as one with RAWmakase Color does. (It used to take the source's
+/// Standard, reset the baseline and read Temp and Tint back, which moved gains the
+/// controls can't show.)
+#[test]
+fn rawmakase_standard_over_rawmakase_standard_keeps_white_balance_and_baseline() {
+    use crate::camera_profiles::open;
+    use crate::model::negative::FilmType;
+    use crate::model::recipe::ProfilePreference;
+    let fuji = camera("Fujifilm", "X100F");
+    let (source, selection, profiles) = colour_conversion_step(&fuji);
+    // A frame converted before, from Color, so its profile is its own Standard.
+    let converted = |m: &Metadata| {
+        let mut r = Recipe::with_profile_preference(m, &profiles, ProfilePreference::Rawmakase);
+        r.set_negative_film(Some(FilmType::Colour));
+        assert_eq!(r.profile.as_ref().unwrap().name, open::STANDARD);
+        r
+    };
+    let mut ordinary = converted(&fuji);
+    ordinary.temperature = 6500.;
+    ordinary.tint = -8.;
+    ordinary.update_wb(&fuji);
+    let far = Metadata {
+        wb: [8., 1., 1.],
+        ..fuji.clone()
+    };
+    let mut far_shot = converted(&far);
+    assert_eq!(far_shot.wb, [1.; 3]);
+    assert_ne!(far_shot.camera_exposure, 0.);
+    far_shot.camera_exposure = 0.;
+    // A Standard saved when the camera's matrix was another: kept, not today's.
+    let older = Metadata {
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.1, 0.3, 0.7]],
+        ..fuji.clone()
+    };
+    let older_standard = Recipe {
+        profile: open::standard(&older).map(Arc::new),
+        ..ordinary.clone()
+    };
+    for (m, to) in [(&fuji, ordinary), (&far, far_shot), (&fuji, older_standard)] {
+        let out = transfer(
+            from(&source, &fuji),
+            &to,
+            &selection,
+            Target {
+                metadata: m,
+                profiles: &profiles,
+            },
+            &crate::lens::lensfun::installed::Handle::none(),
+        );
+        let want = Recipe {
+            negative: source.negative.clone(),
+            ..to
+        };
+        assert_eq!(out.recipe, want);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+    }
+}
+
+/// Any other profile change goes on as before: the photo takes the camera's baseline
+/// and reads its gains as the new profile's Temp and Tint. That is a profile other
+/// than Standard over Color, and Standard over RAWmakase Color at another Amount.
+/// Process Version still brings the camera's own baseline when the profile change
+/// only takes Color's look off; the white balance stays.
+#[test]
+fn a_profile_change_that_is_not_only_colors_look_works_out_baseline_and_white_balance() {
+    use crate::camera_profiles::{CameraProfile, open};
+    use crate::model::recipe::ProfilePreference;
+    let fuji = camera("Fujifilm", "X100F");
+    let far = Metadata {
+        wb: [8., 1., 1.],
+        ..fuji.clone()
+    };
+    let (standard_source, selection, profiles) = colour_conversion_step(&fuji);
+    let mut to = Recipe::with_profile_preference(&far, &profiles, ProfilePreference::Rawmakase);
+    to.camera_exposure = 0.;
+    let matrix_source = Recipe {
+        profile: CameraProfile::camera_matrix_default(&fuji).map(Arc::new),
+        ..standard_source.clone()
+    };
+    let lowered = Recipe {
+        profile_amount: 0.6,
+        ..to.clone()
+    };
+    let transferred = |source: &Recipe, to: &Recipe, selection: &GroupSelection| {
+        transfer(
+            from(source, &fuji),
+            to,
+            selection,
+            Target {
+                metadata: &far,
+                profiles: &profiles,
+            },
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .recipe
+    };
+    let mut with_process = selection.clone();
+    with_process.set(SettingGroup::ProcessVersion, GroupInclusion::Included);
+    let out = transferred(&standard_source, &to, &with_process);
+    let mut baseline = to.clone();
+    baseline.use_camera_baseline(&far);
+    assert_ne!(baseline.camera_exposure, 0.);
+    assert_eq!(
+        (out.camera_exposure, out.wb, out.temperature, out.tint),
+        (baseline.camera_exposure, to.wb, to.temperature, to.tint)
+    );
+    for (source, to) in [(&matrix_source, &to), (&standard_source, &lowered)] {
+        let out = transferred(source, to, &selection);
+        let mut want = to.clone();
+        selection.copy_as_set(source, &mut want);
+        want.use_camera_baseline(&far);
+        want.sync_white_balance_controls(&far);
+        assert_ne!(want.camera_exposure, 0.);
+        assert_eq!(
+            (out.camera_exposure, out.wb, out.temperature, out.tint),
+            (want.camera_exposure, want.wb, want.temperature, want.tint)
+        );
+        assert_ne!(out.profile.as_ref().unwrap().name, open::COLOR);
+    }
 }

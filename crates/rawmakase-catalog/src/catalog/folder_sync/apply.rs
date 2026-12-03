@@ -190,7 +190,7 @@ impl Catalog {
                 Err(_) => skip(&mut applied, file, "no longer there"),
             }
         }
-        let computer = self.computer.id.clone();
+        let computer = self.opener.computer.id.clone();
         let (moved, protected, removed, folders_removed, skipped) = self.db.write(|w| {
             // Where each destination goes, by this transaction's locations.
             let placing = crate::catalog::ingest::Matcher::read(w, &computer)?;
@@ -301,6 +301,9 @@ impl Catalog {
                         &[&m.photo],
                     )?;
                 }
+                // Its editable preview, if the file found isn't what it was
+                // built from.
+                crate::catalog::editable_previews::note_found(w, m.photo, &m.identity)?;
                 moved.push(m.photo);
             }
             for (id, path) in &removals {
@@ -386,14 +389,25 @@ impl Catalog {
             }
             keep
         });
-        let (added, report) = self.insert(
-            Path::new(""),
-            files.to_vec(),
-            &placed.places,
-            defaults,
-            crate::catalog::ingest::ImportKind::Sync,
-        )?;
-        Ok((added, report, not_placed))
+        let crate::catalog::ingest::Inserted {
+            added,
+            report,
+            importing,
+        } = self
+            .insert(
+                Path::new(""),
+                files.to_vec(),
+                &placed.places,
+                defaults,
+                crate::catalog::ingest::ImportKind::Sync,
+                || true,
+            )?
+            .unwrap_or_default();
+        not_placed.extend(importing.into_iter().map(|path| NotChecked {
+            path,
+            reason: "being imported".into(),
+        }));
+        Ok((added.len(), report, not_placed))
     }
 }
 

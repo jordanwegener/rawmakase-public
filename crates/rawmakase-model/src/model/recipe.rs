@@ -20,6 +20,14 @@ pub struct Recipe {
     /// recipes, which therefore render without it.
     #[serde(default)]
     pub lens_builtin: bool,
+    /// Apply the lens correction the file always carries
+    /// ([`Self::fixed_lens_correction`]: a DNG's opcodes, the makers' `default_on`
+    /// data). On by default and saved only when off, so every edit made before the
+    /// switch existed renders as it did. Off, the photo renders and is measured
+    /// without it; corrections that follow Enable Profile Corrections are not
+    /// affected.
+    #[serde(skip_serializing_if = "is_true")]
+    pub lens_file_correction: bool,
     /// Lightroom's Enable Profile Corrections: use an imported Adobe lens profile that
     /// matches the lens, in place of the built-in correction.
     #[serde(default)]
@@ -47,11 +55,19 @@ pub struct Recipe {
     /// photo itself, in place of any lens data's lateral CA (`crs:AutoLateralCA`).
     #[serde(default)]
     pub lens_ca: bool,
+    /// Film negative conversion: a scanned negative turned into a positive first in
+    /// the per-pixel stage, before white balance (`develop::negative`). RAWmakase's
+    /// own, so XMP neither reads nor writes it. Omitted when off, so a recipe without
+    /// it is written as before; releases that predate it keep it as an unknown setting
+    /// and render the scan as the negative it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub negative: Option<crate::model::negative::NegativeConversion>,
     pub effects: crate::model::effects::Effects,
     pub preset_name: String,
-    pub preset_settings: std::collections::BTreeMap<String, String>,
     /// A saved Embedded profile loads with today's tone curve (`CameraProfile::loaded`),
     /// wherever a recipe is read: sessions, the catalog, History, presets and sidecars.
+    /// Written inline; a catalog stores it once and names it by id
+    /// ([`crate::model::stored_recipe`]), and both forms are read.
     #[serde(deserialize_with = "loaded_profile")]
     pub profile: Option<std::sync::Arc<crate::camera_profiles::CameraProfile>>,
     /// Lightroom's Profile Amount (`crs:Look` `Amount`, 0–2, 1 = 100%): the strength of
@@ -101,11 +117,35 @@ pub struct Recipe {
     /// Lightroom's Point Color swatches, at most eight (`crs:PointColors` and
     /// `crs:ColorVariance`). Omitted when empty, so releases that predate it read the
     /// recipe (and keep the swatches when they are set).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ///
+    /// Swatches Camera Raw would drop, and any past the eighth, are left out as the
+    /// recipe is read ([`crate::model::point_color::read_list`]) and refused on
+    /// save ([`Self::validate`]).
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "crate::model::point_color::read_list"
+    )]
     pub point_colors: Vec<crate::model::point_color::PointColor>,
     pub grading: [[f32; 3]; 3],
     pub noise_luma: f32,
     pub noise_chroma: f32,
+    /// AI Denoise (Detail). Omitted when off at the default Amount, so releases that
+    /// predate it read the recipe; any other value needs the saved format that knows it
+    /// (`saved_format::schema_for`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model::ai_denoise::AiDenoise::is_default"
+    )]
+    pub ai_denoise: crate::model::ai_denoise::AiDenoise,
+    /// High Dynamic Range editing. Omitted when off with every value at its default,
+    /// so releases that predate it read the recipe; an active HDR edit needs the saved
+    /// format that knows it (`saved_format::schema_for`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model::hdr::HdrSettings::is_default"
+    )]
+    pub hdr: crate::model::hdr::HdrSettings,
     pub sharpening: f32,
     pub crop: [f32; 4],
     pub straighten: f32,
@@ -173,25 +213,31 @@ impl LocalEdits {
     pub fn is_empty(&self) -> bool {
         self.retouch.is_empty() && self.red_eye.is_blank() && self.masks.is_empty()
     }
+    /// Whether the retouching, red eye and masks are whole. A failure is
+    /// [`crate::error::Invalid`], printed as the check that failed.
     pub fn validate(&self) -> Result<()> {
-        crate::model::retouch::validate(&self.retouch)?;
-        crate::model::red_eye::validate(&self.red_eye)?;
-        crate::model::masks::validate(&self.masks)
+        let check = || -> Result<()> {
+            crate::model::retouch::validate(&self.retouch)?;
+            crate::model::red_eye::validate(&self.red_eye)?;
+            crate::model::masks::validate(&self.masks)
+        };
+        check().map_err(|e| crate::error::Invalid::from_error(e).into())
     }
 }
 impl Default for Recipe {
     fn default() -> Self {
         Self {
             lens_builtin: true,
+            lens_file_correction: true,
             lens_profile: false,
             lens_profile_choice: Default::default(),
             lens_distortion: 1.,
             lens_vignetting: 1.,
             lens_manual_distortion: 0.,
             lens_ca: false,
+            negative: None,
             effects: Default::default(),
             preset_name: String::new(),
-            preset_settings: Default::default(),
             profile: None,
             sharpening_radius: 0.8,
             sharpening_detail: 0.25,
@@ -222,6 +268,8 @@ impl Default for Recipe {
             grading: [[0.; 3]; 3],
             noise_luma: 0.,
             noise_chroma: 0.,
+            ai_denoise: Default::default(),
+            hdr: Default::default(),
             sharpening: 0.35,
             crop: [0., 0., 1., 1.],
             straighten: 0.,
@@ -274,6 +322,14 @@ pub fn camera_matching_profile<'a>(
     })
 }
 impl Recipe {
+    /// The values [`Self::crop`] may hold. A Lightroom crop on the photo keeps its place
+    /// where it reaches past the frame Straighten enlarges, so it can lie outside 0–1
+    /// (`xmp/crop.rs`); the photo's size is not known here, so the range is wider than
+    /// any but a long panorama turned far needs; such a crop shrinks into the enlarged
+    /// frame when read.
+    pub const CROP_RANGE: std::ops::RangeInclusive<f32> = -1.0..=2.0;
+    /// The smallest width and height [`Self::crop`] may have, in its 0–1 coordinates.
+    pub const MIN_CROP_SIZE: f32 = 0.01;
     /// The Treatment the photo renders with: Black & White by its own setting or by a
     /// black & white profile.
     pub fn treatment(&self) -> Treatment {
@@ -331,19 +387,29 @@ impl Recipe {
         r.add_look_settings(&look.settings);
         std::borrow::Cow::Owned(r)
     }
-    /// A look's Exposure, Saturation and colour mixer added to the user's, and its
-    /// vignette in place of the user's, as Camera Raw 18.7 renders them. Its
-    /// parametric curve and split toning render as passes of their own.
+    /// A look's Exposure, Whites, Vibrance, Saturation, color mixer, Texture and
+    /// calibration added to the user's, and its vignette in place of the user's, as
+    /// Camera Raw 18.7 renders them. Its parametric curve and split toning render as
+    /// passes of their own.
     fn add_look_settings(&mut self, s: &crate::camera_profiles::LookSettings) {
         let add = |a: f32, b: f32| (a + b).clamp(-1., 1.);
         self.exposure = (self.exposure + s.exposure).clamp(-8., 8.);
         self.saturation = add(self.saturation, s.saturation);
+        self.whites = add(self.whites, s.whites);
+        self.vibrance = add(self.vibrance, s.vibrance);
         for (band, look) in self.hsl.iter_mut().zip(s.hsl) {
             for (v, l) in band.iter_mut().zip(look) {
                 *v = add(*v, l);
             }
         }
         let e = &mut self.effects;
+        e.texture = add(e.texture, s.texture);
+        for (primary, look) in e.calibration.iter_mut().zip(s.calibration) {
+            for (v, l) in primary.iter_mut().zip(look) {
+                *v = add(*v, l);
+            }
+        }
+        e.shadow_tint = add(e.shadow_tint, s.shadow_tint);
         if let Some(v) = s.vignette {
             e.vignette = v.amount.clamp(-1., 1.);
             e.vignette_midpoint = v.midpoint;
@@ -385,6 +451,19 @@ impl Recipe {
             ..Self::default()
         }
     }
+    /// What a rendered photo without a saved edit starts from: [`Self::for_rendered`],
+    /// and for an HDR file an HDR edit at a limit its own light renders within
+    /// (docs/records/hdr-stage4-design.md). Saved edits, Lightroom's among them, read
+    /// on `for_rendered`'s settings, where a missing HDR field means HDR off, as it
+    /// did before HDR files opened.
+    pub fn for_new_rendered(m: &Metadata) -> Self {
+        let mut recipe = Self::for_rendered(m);
+        if let Some(source) = m.hdr_source {
+            recipe.hdr.enabled = true;
+            recipe.hdr.limit = crate::model::hdr::limit_containing(source.peak);
+        }
+        recipe
+    }
     /// Lightroom's Adobe Default: the settings a photo starts from.
     pub fn with_profiles(
         m: &Metadata,
@@ -414,7 +493,7 @@ impl Recipe {
         };
         // As in Lightroom: Adobe Color, else Adobe Standard. Without those, a DNG
         // keeps the profile it embeds, and any other file gets RAWmakase Color, or
-        // the Camera Look fitted as the default of a photo without colour data (only
+        // the Camera Look fitted as the default of a photo without color data (only
         // that photo's list has one).
         if let Some(profile) = own
             .or_else(|| find("Adobe Color"))
@@ -442,8 +521,17 @@ impl Recipe {
         recipe.reset_white_balance(m);
         recipe
     }
+    /// Whether every setting is in its range and every part is whole. A
+    /// failure is [`crate::error::Invalid`], printed as the check that failed.
     pub fn validate(&self) -> Result<()> {
+        self.check()
+            .map_err(|e| crate::error::Invalid::from_error(e).into())
+    }
+    fn check(&self) -> Result<()> {
         self.effects.validate()?;
+        if let Some(negative) = &self.negative {
+            negative.validate()?;
+        }
         ensure!(
             self.lens_profile_choice
                 .lensfun()
@@ -513,10 +601,12 @@ impl Recipe {
                 .all(|v| (0. ..=1.).contains(v)),
             "Invalid detail adjustment"
         );
+        ensure!(self.ai_denoise.is_valid(), "Invalid AI Denoise Amount");
+        self.hdr.validate()?;
         ensure!(
-            self.crop.iter().all(|v| (0. ..=1.).contains(v))
-                && self.crop[2] - self.crop[0] >= 0.01
-                && self.crop[3] - self.crop[1] >= 0.01,
+            self.crop.iter().all(|v| Self::CROP_RANGE.contains(v))
+                && self.crop[2] - self.crop[0] >= Self::MIN_CROP_SIZE
+                && self.crop[3] - self.crop[1] >= Self::MIN_CROP_SIZE,
             "Invalid crop"
         );
         ensure!(
@@ -539,15 +629,28 @@ impl Recipe {
             (0. ..=2.).contains(&self.profile_amount),
             "Invalid Profile Amount"
         );
+        ensure!(
+            self.point_colors.len() <= crate::model::point_color::MAX_SWATCHES,
+            "More than 8 Point Color swatches"
+        );
+        ensure!(
+            self.point_colors
+                .iter()
+                .all(crate::model::point_color::PointColor::is_valid),
+            "Invalid Point Color swatch"
+        );
         // Every other number is range-checked above, which also rejects NaN.
         crate::model::retouch::validate(&self.retouch)?;
         crate::model::red_eye::validate(&self.red_eye)?;
         crate::model::masks::validate(&self.masks)?;
         Ok(())
     }
-    /// The content IDs of the mask rasters this recipe refers to.
+    /// The content IDs of the stored rasters this recipe refers to: its masks'
+    /// rasters and its AI Remove patches, which the asset store, edit rows,
+    /// History, snapshots and catalog export keep alike.
     pub fn mask_asset_ids(&self) -> impl Iterator<Item = &str> {
         crate::model::masks::bitmap_ids(&self.masks)
+            .chain(crate::model::retouch::patch_ids(&self.retouch))
     }
     /// The recipe as saved, without spots and masks, and those apart.
     pub fn split_local(&self) -> (Recipe, LocalEdits) {
@@ -607,6 +710,28 @@ impl Recipe {
         }
         self.lens_profile_choice.resolve(&m.lens_profiles, m)
     }
+    /// Whether a mask holds a Color Range area sample: it is saved in a format
+    /// releases before area samples refuse (`saved_format::schema_for`).
+    pub fn uses_area_samples(&self) -> bool {
+        self.masks
+            .iter()
+            .flat_map(|m| &m.components)
+            .any(|c| c.shape.has_area_samples())
+    }
+    /// Whether the edit holds an AI Remove spot (a generated patch): it is saved
+    /// in a format releases before AI Remove refuse (`saved_format::schema_for`,
+    /// the catalog's version 7), rather than dropping the spot.
+    pub fn uses_generated(&self) -> bool {
+        self.retouch
+            .iter()
+            .any(crate::model::retouch::RetouchOp::is_generated)
+    }
+    /// Whether the edit renders in HDR or uses an HDR camera profile: it is saved in
+    /// a format releases before HDR refuse (`saved_format::schema_for`, the catalog's
+    /// version 6). Values kept while HDR is off do not count.
+    pub fn uses_hdr(&self) -> bool {
+        self.hdr.is_active() || self.profile.as_ref().is_some_and(|p| p.is_hdr())
+    }
     /// Whether the edit names a Lensfun lens, in use or not, resolved or not: it is
     /// saved in a format releases before Lensfun refuse (`saved_format::schema_for`,
     /// the catalog's version 4).
@@ -622,6 +747,14 @@ impl Recipe {
     /// Why Enable Profile Corrections cannot render with the profile it should here,
     /// and what renders instead, when it is on.
     pub fn missing_lens_profile(&self, m: &Metadata) -> Option<String> {
+        // A DNG's opcodes by what they are to the reader, not by their format's term.
+        let builtin_name = |c: &crate::optics::LensCorrection| -> String {
+            if c.source == crate::optics::LensCorrection::DNG_OPCODES {
+                "the lens correction stored in the file".into()
+            } else {
+                c.source.clone()
+            }
+        };
         // A Lens Corrections panel switched off renders no lens correction at all.
         let panel = self
             .panels
@@ -640,14 +773,17 @@ impl Recipe {
             let profile = format!("Lensfun profile \"{}\" {why}", lensfun.name());
             return Some(match (&applied.correction, self.builtin_correction(m)) {
                 (Some(_), _) => profile,
-                (None, Some(builtin)) => format!("{profile}; using {}", builtin.source),
+                (None, Some(builtin)) => format!("{profile}; using {}", builtin_name(builtin)),
                 (None, None) => format!("{profile}; no lens correction"),
             });
         }
         let resolved = self.lens_profile_in_use(m);
         // The profile the RAW carries renders as its built-in correction.
         if let Some(id) = self.lens_profile_choice.adobe().filter(|id| id.embedded) {
-            return self.builtin_correction(m).is_none().then(|| {
+            // The file's own correction switched off is not a missing one.
+            let none =
+                self.builtin_correction(m).is_none() && !self.file_lens_correction_left_out(m);
+            return none.then(|| {
                 format!(
                     "Lens profile \"{}\" comes with the camera, but this file has none; no lens correction",
                     id.label()
@@ -662,7 +798,7 @@ impl Recipe {
         };
         let instead = match (resolved.used, self.builtin_correction(m)) {
             (Some(used), _) => format!("using {}", used.profile.name),
-            (None, Some(builtin)) => format!("using {}", builtin.source),
+            (None, Some(builtin)) => format!("using {}", builtin_name(builtin)),
             (None, None) => "no lens correction".to_string(),
         };
         Some(format!("{profile}; {instead}"))
@@ -670,6 +806,23 @@ impl Recipe {
     /// Adds a Heal or Clone operation.
     pub fn add_retouch(&mut self, op: crate::model::retouch::RetouchOp) {
         self.retouch.push(op);
+    }
+    /// AI Denoise's switch, as Lightroom's Denoise switch edits: switched on, manual
+    /// Luminance and Color noise reduction go to 0 (Camera Raw 18.7 writes them so; the
+    /// AI result has no noise left for them); switched off, Color's defaults come back
+    /// while it is still at the 0 switching on left (Camera Raw restores them). Amount is
+    /// kept either way.
+    pub fn switch_ai_denoise(&mut self, on: bool) {
+        if self.ai_denoise.enabled == on {
+            return;
+        }
+        self.ai_denoise.enabled = on;
+        if on {
+            self.noise_luma = 0.;
+            self.noise_chroma = 0.;
+        } else if self.noise_chroma == 0. {
+            self.set_color_noise_defaults();
+        }
     }
     /// Color noise reduction at its defaults: Lightroom's Amount 25 for raw files
     /// (Detail and Smoothness 50).
@@ -691,7 +844,9 @@ impl Recipe {
     /// The built-in correction this edit renders when no Adobe profile is in use: with
     /// Enable Profile Corrections on, the camera's fuller data where it has some (Sony's
     /// tables, standing in for the Adobe profile Lightroom would use), else what the
-    /// camera applies; none with built-in corrections off.
+    /// camera applies; none with built-in corrections off. The file's always-on
+    /// correction renders only while [`Self::lens_file_correction`] is on; a stand-in
+    /// takes the place of a profile, so it renders either way, as it did before.
     pub fn builtin_correction<'a>(
         &self,
         m: &'a Metadata,
@@ -701,7 +856,70 @@ impl Recipe {
         }
         (m.lens_stand_in.as_ref())
             .filter(|_| self.lens_profile)
-            .or(m.lens.as_ref())
+            .or(m
+                .lens
+                .as_ref()
+                .filter(|l| !l.default_on || self.lens_file_correction))
+    }
+    /// The file's always-on correction this edit applies unless
+    /// [`Self::lens_file_correction`] is off: the switch's subject, whatever else
+    /// Enable Profile Corrections would use. None for a correction that follows that
+    /// switch, or one an edit saved before `lens_builtin` existed keeps off.
+    pub fn file_lens_correction<'a>(
+        &self,
+        m: &'a Metadata,
+    ) -> Option<&'a crate::optics::LensCorrection> {
+        m.lens
+            .as_ref()
+            .filter(|l| l.default_on && self.lens_builtin)
+    }
+    /// Whether something else renders in place of the file's own correction now, so
+    /// [`Self::lens_file_correction`] changes nothing: Enable Profile Corrections on
+    /// with an imported profile or a Lensfun lens that corrects this photo, or with
+    /// the camera's fuller data standing in for a profile (Sony's tables), which
+    /// holds the file's correction.
+    pub fn file_lens_correction_replaced(&self, m: &Metadata) -> bool {
+        self.lens_profile
+            && (self.lens_profile_in_use(m).used.is_some()
+                || self
+                    .lensfun_in_use()
+                    .is_some_and(|l| l.apply(m).correction.is_some())
+                || (self.lens_builtin && m.lens_stand_in.is_some()))
+    }
+    /// Whether the render leaves the file's own correction out because
+    /// [`Self::lens_file_correction`] is off; the photo's measures leave it out
+    /// then too (`pipeline::measurement_source` in the engine).
+    pub fn file_lens_correction_left_out(&self, m: &Metadata) -> bool {
+        !self.lens_file_correction
+            && self.file_lens_correction(m).is_some()
+            && !self.file_lens_correction_replaced(m)
+    }
+    /// The correction stored in the file that renders whether Enable Profile
+    /// Corrections is on or off, and whatever the profile amounts say: the file's
+    /// `default_on` correction ([`Self::lens_amounts`]), unless the edit's choice
+    /// holds an imported Adobe profile or a Lensfun lens that replaces it once the
+    /// switch is on. Corrections that follow the switch
+    /// (Nikon's optional profile, Canon's, Sony's tables beyond the lateral CA) are
+    /// never it, nor is a correction an edit saved before `lens_builtin` existed
+    /// keeps off. It is returned whichever way [`Self::lens_file_correction`] is set.
+    pub fn fixed_lens_correction<'a>(
+        &self,
+        m: &'a Metadata,
+    ) -> Option<&'a crate::optics::LensCorrection> {
+        let lens = m
+            .lens
+            .as_ref()
+            .filter(|l| l.default_on && self.lens_builtin)?;
+        // What the choice would use with the switch on, so the answer is the same
+        // whether it is on or off.
+        let replaced = self
+            .lens_profile_choice
+            .resolve(&m.lens_profiles, m)
+            .used
+            .is_some()
+            || (self.lens_profile_choice.lensfun())
+                .is_some_and(|l| l.apply(m).correction.is_some());
+        (!replaced).then_some(lens)
     }
     /// Lightroom's profile Distortion and Vignetting amounts (1 = 100%) as they apply
     /// to the lens correction in use. They scale a profile: an imported Adobe one, or
@@ -764,10 +982,29 @@ impl Recipe {
             .or_else(|| self.builtin_correction(m))
             .map(Cow::Borrowed)
     }
-    /// Recipe as rendered: switched-off panels bypassed, profile-internal adjustments
-    /// and the default profile. A monochrome photo renders without white balance
-    /// gains, whatever an edit from another photo or a preset gave it.
+    /// Recipe as rendered in SDR: switched-off panels bypassed, profile-internal
+    /// adjustments and the default profile. A monochrome photo renders without white
+    /// balance gains, whatever an edit from another photo or a preset gave it.
+    ///
+    /// An HDR edit renders here as its SDR rendition: the edit with HDR off
+    /// (docs/records/hdr-stage1-results.md#sdr-rendition). Only
+    /// [`Self::resolved_hdr`] renders its HDR master, so no SDR caller can receive
+    /// HDR pixels.
+    ///
+    /// The SDR rendition's sliders stay with an HDR edit's, which its SDR rendition
+    /// renders (`develop::sdr_rendition`); an edit with HDR off has none, as Camera Raw
+    /// keeps values set while HDR was off without applying them.
     pub fn resolved(&self, m: &Metadata) -> std::borrow::Cow<'_, Self> {
+        let mut r = self.resolved_hdr(m);
+        if r.hdr.is_active() {
+            r.to_mut().hdr.enabled = false;
+        } else if r.hdr.sdr != crate::model::hdr::SdrRendition::default() {
+            r.to_mut().hdr.sdr = Default::default();
+        }
+        r
+    }
+    /// [`Self::resolved`] keeping HDR on: the recipe of an edit's HDR master.
+    pub fn resolved_hdr(&self, m: &Metadata) -> std::borrow::Cow<'_, Self> {
         let mut r = match self.as_rendered() {
             std::borrow::Cow::Borrowed(r) => r.with_profile_adjustments(),
             std::borrow::Cow::Owned(r) => {
@@ -804,6 +1041,57 @@ impl Recipe {
     pub fn profile_changed(&mut self, m: &Metadata) {
         self.use_camera_baseline(m);
         self.sync_white_balance_controls(m);
+    }
+    /// Makes `profile` the photo's at 100%, as Lightroom's profile choice does, with
+    /// the settings that follow it ([`Self::profile_changed`]) when the photo's
+    /// metadata is known. Returns the old profile, for the Treatment to follow.
+    pub fn choose_profile(
+        &mut self,
+        profile: Option<std::sync::Arc<crate::camera_profiles::CameraProfile>>,
+        m: Option<&Metadata>,
+    ) -> Option<std::sync::Arc<crate::camera_profiles::CameraProfile>> {
+        let old = std::mem::replace(&mut self.profile, profile);
+        self.profile_amount = 1.;
+        if let Some(m) = m {
+            self.profile_changed(m);
+        }
+        old
+    }
+    /// Sets the film of the negative conversion, or turns it off with `None`, as the
+    /// Negative panel's Film switch does. A change of film keeps what was measured of
+    /// the scan ([`NegativeConversion::with_film`]).
+    ///
+    /// Turning a colour conversion on, from off or from black & white, over RAWmakase
+    /// Color at full Amount also makes the profile RAWmakase Standard, the base Color
+    /// is built on ([`open::standard_of`]). RAWmakase Color is the default look, and
+    /// its table and curve are colour enhancement made for digital captures: on a
+    /// converted negative they add saturation and part of a cast. Standard has the same
+    /// matrices and exposure, so nothing else changes, bit for bit: not the white
+    /// balance's gains, Temp or Tint, nor a saved baseline exposure. The profile is
+    /// replaced rather than chosen as [`Self::choose_profile`] chooses it, which reads
+    /// Temp and Tint back through the new profile (a few thousandths off, which Sync
+    /// and Auto Sync then carry as a change of white balance) and resets the baseline
+    /// to the camera's. Any other profile, or RAWmakase Color at another Amount, was
+    /// chosen and stays. Black & white, Off and the same film again never change the
+    /// profile.
+    ///
+    /// [`NegativeConversion::with_film`]: crate::model::negative::NegativeConversion::with_film
+    /// [`open::standard_of`]: crate::camera_profiles::open::standard_of
+    pub fn set_negative_film(&mut self, film: Option<crate::model::negative::FilmType>) {
+        use crate::camera_profiles::open;
+        use crate::model::negative::{FilmType, NegativeConversion};
+        let was = self.negative.as_ref().map(|n| n.film);
+        self.negative = film.map(|film| match &self.negative {
+            Some(n) => n.with_film(film),
+            None => NegativeConversion::new(film),
+        });
+        if film == Some(FilmType::Colour)
+            && was != film
+            && self.profile_amount == 1.
+            && let Some(standard) = self.profile.as_deref().and_then(open::standard_of)
+        {
+            self.profile = Some(std::sync::Arc::new(standard));
+        }
     }
     /// The Crop panel's Auto straighten, while Straighten still has the angle it is
     /// about.
@@ -932,7 +1220,7 @@ impl Recipe {
         self.profile_amount = own.profile_amount;
         self.camera_exposure = own.camera_exposure;
     }
-    /// White balance from `gains` that make a picked colour neutral (the eyedropper's,
+    /// White balance from `gains` that make a picked color neutral (the eyedropper's,
     /// Auto's): a RAW's gains, or for a rendered file the nearest Temp and Tint, which
     /// carry its white balance (`white_balance::rendered_white_balance`).
     pub fn pick_white_balance(&mut self, gains: [f32; 3], m: &Metadata) {
@@ -979,13 +1267,43 @@ impl Recipe {
 fn is_zero(v: &f32) -> bool {
     *v == 0.
 }
-/// [`Recipe::profile`] as a saved edit stores it, with a stored Embedded profile given
-/// today's tone curve.
+/// [`Recipe::profile`] as a saved edit stores it: inline, with a stored Embedded
+/// profile given today's tone curve, or as a catalog's reference to its stored copy
+/// (a string, resolved by [`crate::storage::recipe_assets`]), or null. The branch is
+/// on the JSON type, and an inline profile is read as before, strictly.
 fn loaded_profile<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<std::sync::Arc<crate::camera_profiles::CameraProfile>>, D::Error> {
-    let profile = Option::<crate::camera_profiles::CameraProfile>::deserialize(deserializer)?;
-    Ok(profile.map(|p| std::sync::Arc::new(p.loaded())))
+    struct Profile;
+    impl<'de> serde::de::Visitor<'de> for Profile {
+        type Value = Option<std::sync::Arc<crate::camera_profiles::CameraProfile>>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a camera profile, a stored profile's id or null")
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_str<E: serde::de::Error>(self, id: &str) -> Result<Self::Value, E> {
+            crate::storage::recipe_assets::profile(id)
+                .map(Some)
+                .map_err(E::custom)
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            let p = crate::camera_profiles::CameraProfile::deserialize(
+                serde::de::value::MapAccessDeserializer::new(map),
+            )?;
+            Ok(Some(std::sync::Arc::new(
+                crate::camera_profiles::asset::normalized(p),
+            )))
+        }
+    }
+    deserializer.deserialize_any(Profile)
 }
 fn is_one(v: &f32) -> bool {
     *v == 1.
@@ -1009,6 +1327,9 @@ pub fn is_monochrome(profile: Option<&crate::camera_profiles::CameraProfile>) ->
 pub enum ProfileCorrections {
     On,
     Off,
+}
+fn is_true(on: &bool) -> bool {
+    *on
 }
 fn one() -> f32 {
     1.
@@ -1051,7 +1372,7 @@ mod tests {
         );
     }
 
-    /// Only the Embedded profile itself: one named so with a colour matrix or a look
+    /// Only the Embedded profile itself: one named so with a color matrix or a look
     /// table, or any other profile, keeps the tone curve it was saved with.
     #[test]
     fn other_profiles_keep_their_saved_tone_curve() {
@@ -1105,7 +1426,6 @@ mod tests {
                 "noise_chroma",
                 "noise_luma",
                 "preset_name",
-                "preset_settings",
                 "profile",
                 "rotation",
                 "saturation",
@@ -1131,6 +1451,199 @@ mod tests {
         assert_eq!(serde_json::to_string(&LocalEdits::default()).unwrap(), "{}");
     }
 
+    /// A stored Point Color swatch Camera Raw accepts.
+    fn stored_swatch() -> serde_json::Value {
+        serde_json::json!({
+            "source": [1.0, 0.5, 0.5], "shift": [0.25, 0.0, -0.5], "range": 0.5,
+            "hue_range": [0.0, 0.25, 0.75, 1.0], "saturation_range": [0.0, 0.25, 0.75, 1.0],
+            "luminance_range": [0.0, 0.25, 0.75, 1.0], "variance": 0.125,
+        })
+    }
+
+    /// Issue #1426: a swatch Camera Raw would drop (ranges out of order, or a
+    /// value that is not a finite number) is refused on save, like any other
+    /// setting out of its range.
+    #[test]
+    fn validate_refuses_a_point_color_swatch_camera_raw_would_drop() {
+        use crate::model::point_color::PointColor;
+        let good: PointColor = serde_json::from_value(stored_swatch()).unwrap();
+        let with = |bad: PointColor| Recipe {
+            point_colors: vec![good, bad],
+            ..Default::default()
+        };
+        assert!(with(good).validate().is_ok());
+        let mut out_of_order = good;
+        out_of_order.hue_range = [0.75, 0.25, 0.5, 1.0];
+        let mut not_a_number = good;
+        not_a_number.shift[1] = f32::NAN;
+        let mut infinite = good;
+        infinite.saturation_range[3] = f32::INFINITY;
+        let mut infinite_source = good;
+        infinite_source.source[0] = f32::NEG_INFINITY;
+        for bad in [out_of_order, not_a_number, infinite, infinite_source] {
+            let error = with(bad).validate().unwrap_err();
+            assert!(error.is::<crate::error::Invalid>(), "{error:#}");
+            assert!(format!("{error:#}").contains("Point Color"), "{error:#}");
+        }
+    }
+
+    /// Issue #1426: a stored edit holding swatches Camera Raw would drop still
+    /// opens, without them: one with its ranges out of order, and one with a value
+    /// that was not a number, which JSON stores as `null`. The valid swatch and
+    /// every other setting are kept, and the edit saves again.
+    #[test]
+    fn a_stored_edit_opens_without_the_swatches_camera_raw_would_drop() {
+        let valid = stored_swatch();
+        let mut out_of_order = valid.clone();
+        out_of_order["hue_range"] = serde_json::json!([0.75, 0.25, 0.5, 1.0]);
+        let mut not_a_number = valid.clone();
+        not_a_number["shift"] = serde_json::json!([0.25, null, 0.0]);
+        let stored = serde_json::json!({
+            "exposure": 0.5,
+            "point_colors": [out_of_order, valid, not_a_number],
+            "from_a_later_release": [1, 2],
+        });
+        let r: Recipe = serde_json::from_value(stored).unwrap();
+        assert_eq!(
+            r,
+            Recipe {
+                exposure: 0.5,
+                point_colors: vec![serde_json::from_value(valid.clone()).unwrap()],
+                // Missing in older recipes, which render without it.
+                lens_builtin: false,
+                unknown: [("from_a_later_release".into(), serde_json::json!([1, 2]))].into(),
+                ..Default::default()
+            }
+        );
+        r.validate().unwrap();
+        let saved = serde_json::to_value(&r).unwrap();
+        assert_eq!(saved["point_colors"], serde_json::json!([valid]));
+        assert_eq!(serde_json::from_value::<Recipe>(saved).unwrap(), r);
+    }
+
+    /// Issue #1426: before saves refused them, a swatch holding NaN or infinity
+    /// was written with the value as `null`, which then failed to read back, and
+    /// the whole edit with it. Such an edit now opens without that swatch.
+    #[test]
+    fn an_edit_saved_with_a_swatch_that_is_not_a_number_reads_back_without_it() {
+        use crate::model::point_color::PointColor;
+        let good: PointColor = serde_json::from_value(stored_swatch()).unwrap();
+        let mut not_a_number = good;
+        not_a_number.variance = f32::NAN;
+        let mut infinite = good;
+        infinite.range = f32::INFINITY;
+        let edit = Recipe {
+            contrast: 0.25,
+            point_colors: vec![not_a_number, good, infinite],
+            ..Default::default()
+        };
+        let text = crate::model::saved_format::to_text(&edit);
+        assert!(
+            text.contains(r#""variance":null"#) && text.contains(r#""range":null"#),
+            "{text}"
+        );
+        let back = crate::model::saved_format::from_text(&text).unwrap();
+        assert_eq!(
+            back,
+            Recipe {
+                point_colors: vec![good],
+                ..edit
+            }
+        );
+    }
+
+    /// Distinct valid swatches, as stored.
+    fn stored_swatches(n: usize) -> Vec<serde_json::Value> {
+        (0..n)
+            .map(|i| {
+                let p = crate::model::point_color::PointColor {
+                    shift: [0.25, 0., 0.],
+                    ..crate::model::point_color::PointColor::sampled([i as f32 * 0.45, 0.5, 0.5])
+                };
+                serde_json::to_value(p).unwrap()
+            })
+            .collect()
+    }
+
+    /// Reading keeps the swatches the renderer used before: the first eight, then
+    /// the valid ones among them. Dropping an invalid one must not bring a ninth
+    /// into the picture.
+    #[test]
+    fn a_stored_edit_keeps_the_swatches_the_renderer_used() {
+        use crate::model::point_color::{MAX_SWATCHES, PointColor};
+        let mut stored = stored_swatches(9);
+        stored[3]["hue_range"] = serde_json::json!([0.75, 0.25, 0.5, 1.0]);
+        let read: Recipe =
+            serde_json::from_value(serde_json::json!({"point_colors": stored})).unwrap();
+        let as_stored: Vec<PointColor> = stored
+            .iter()
+            .map(|p| serde_json::from_value(p.clone()).unwrap())
+            .collect();
+        let rendered: Vec<PointColor> = as_stored
+            .iter()
+            .take(MAX_SWATCHES)
+            .filter(|p| p.is_valid())
+            .copied()
+            .collect();
+        assert_eq!(rendered.len(), 7);
+        assert_eq!(read.point_colors, rendered);
+        read.validate().unwrap();
+
+        let twelve = stored_swatches(12);
+        let read: Recipe =
+            serde_json::from_value(serde_json::json!({"point_colors": twelve})).unwrap();
+        let first_eight: Vec<PointColor> = twelve[..MAX_SWATCHES]
+            .iter()
+            .map(|p| serde_json::from_value(p.clone()).unwrap())
+            .collect();
+        assert_eq!(read.point_colors, first_eight);
+        read.validate().unwrap();
+    }
+
+    /// A save refuses more swatches than Camera Raw keeps.
+    #[test]
+    fn validate_refuses_more_than_eight_swatches() {
+        use crate::model::point_color::{MAX_SWATCHES, PointColor};
+        let list: Vec<PointColor> = stored_swatches(MAX_SWATCHES + 1)
+            .into_iter()
+            .map(|p| serde_json::from_value(p).unwrap())
+            .collect();
+        assert!(list.iter().all(PointColor::is_valid));
+        let eight = Recipe {
+            point_colors: list[..MAX_SWATCHES].to_vec(),
+            ..Default::default()
+        };
+        eight.validate().unwrap();
+        let error = Recipe {
+            point_colors: list,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(error.is::<crate::error::Invalid>(), "{error:#}");
+        assert!(format!("{error:#}").contains("Point Color"), "{error:#}");
+    }
+
+    /// Valid swatches read back exactly as they were saved, in their order.
+    #[test]
+    fn valid_point_color_swatches_round_trip_unchanged() {
+        use crate::model::point_color::PointColor;
+        let edit = Recipe {
+            point_colors: vec![
+                serde_json::from_value(stored_swatch()).unwrap(),
+                PointColor::sampled([4.5, 0.25, 0.75]),
+                PointColor::sampled([0.0, 1.0, 0.01]),
+            ],
+            ..Default::default()
+        };
+        assert!(edit.point_colors.iter().all(PointColor::is_valid));
+        edit.validate().unwrap();
+        let text = serde_json::to_string(&edit).unwrap();
+        assert_eq!(serde_json::from_str::<Recipe>(&text).unwrap(), edit);
+        let saved = crate::model::saved_format::to_text(&edit);
+        assert_eq!(crate::model::saved_format::from_text(&saved).unwrap(), edit);
+    }
+
     /// Settings a recipe was saved without take their defaults, and ones this build
     /// does not know are kept to be saved again.
     #[test]
@@ -1151,6 +1664,7 @@ mod tests {
         let stored = serde_json::json!({
             "lens_profile_choice": {"setup": "Custom"},
             "lens_vignetting": 0.5,
+            "lens_file_correction": false,
             "lens_manual_distortion": 0.25,
             "profile_amount": 0.5,
             "incremental_temperature": 12.0,
@@ -1277,5 +1791,445 @@ mod tests {
         r.lens_builtin = false;
         r.set_profile_corrections(&m, ProfileCorrections::On);
         assert!(r.lens_correction(&m).is_none());
+    }
+
+    /// The file's own lens correction has a switch: on by default and in every edit
+    /// saved before it existed, saved only when off, and off it turns off only what
+    /// the file always applies. A Sony stand-in, which takes a profile's place with
+    /// Enable Profile Corrections on, still renders, scaled by the amounts in full;
+    /// corrections that follow Enable Profile Corrections keep following it (#1289).
+    #[test]
+    fn the_files_own_lens_correction_switches_off_alone() {
+        use crate::optics::{LensCorrection, Radial};
+        let opcodes = LensCorrection {
+            source: LensCorrection::DNG_OPCODES.into(),
+            default_on: true,
+            distortion: Radial::new(vec![0., 1.], vec![1., 1.02]),
+            ..Default::default()
+        };
+        let dng = Metadata {
+            lens: Some(opcodes.clone()),
+            ..Default::default()
+        };
+        let mut r = Recipe::for_metadata(&dng);
+        assert!(r.lens_file_correction && Recipe::default().lens_file_correction);
+        let saved = serde_json::to_value(&r).unwrap();
+        assert!(saved.get("lens_file_correction").is_none(), "{saved}");
+        let old: Recipe = serde_json::from_str(r#"{"lens_builtin": true}"#).unwrap();
+        assert!(old.lens_file_correction);
+        assert!(r.lens_correction(&dng).is_some());
+        r.lens_file_correction = false;
+        let saved = serde_json::to_value(&r).unwrap();
+        assert_eq!(saved["lens_file_correction"], serde_json::json!(false));
+        let read: Recipe = serde_json::from_value(saved).unwrap();
+        assert_eq!(read, r);
+        for on in [ProfileCorrections::Off, ProfileCorrections::On] {
+            r.set_profile_corrections(&dng, on);
+            assert!(r.lens_correction(&dng).is_none());
+            assert!(!r.lens_file_correction);
+            // The switch governs this correction whichever way it is set.
+            assert!(r.fixed_lens_correction(&dng).is_some());
+        }
+        // A switched-off panel renders its defaults: the correction is on again.
+        let mut panel_off = r.clone();
+        panel_off.panels.set(
+            crate::model::panels::Panel::LensCorrections,
+            crate::model::panels::PanelState::Off,
+        );
+        assert!(panel_off.resolved(&dng).lens_correction(&dng).is_some());
+        // Nikon's optional correction follows Enable Profile Corrections, not it.
+        let optional = Metadata {
+            lens: Some(LensCorrection {
+                default_on: false,
+                ..opcodes
+            }),
+            ..Default::default()
+        };
+        let mut nikon = Recipe {
+            lens_file_correction: false,
+            ..Recipe::for_metadata(&optional)
+        };
+        assert!(nikon.fixed_lens_correction(&optional).is_none());
+        nikon.set_profile_corrections(&optional, ProfileCorrections::On);
+        assert!(nikon.lens_correction(&optional).is_some());
+        // Sony: the CA it always applies goes; the stand-in still renders with
+        // Enable Profile Corrections on, exactly as with the switch on.
+        let ca = Radial::new(vec![0., 1.], vec![1., 1.001]).unwrap();
+        let full = LensCorrection {
+            source: LensCorrection::SONY_BUILTIN.into(),
+            default_on: true,
+            vignetting: Radial::new(vec![0., 1.], vec![1., 1.8]),
+            distortion: Radial::new(vec![0., 1.], vec![1., 1.02]),
+            chromatic: Some([ca.clone(), ca]),
+            ..Default::default()
+        };
+        let sony = Metadata {
+            lens: Some(LensCorrection {
+                vignetting: None,
+                ..full.clone()
+            }),
+            lens_stand_in: Some(full),
+            ..Default::default()
+        };
+        let mut r = Recipe {
+            lens_file_correction: false,
+            lens_distortion: 0.5,
+            lens_vignetting: 0.25,
+            ..Recipe::for_metadata(&sony)
+        };
+        assert!(r.lens_correction(&sony).is_none());
+        assert!(r.file_lens_correction_left_out(&sony));
+        r.set_profile_corrections(&sony, ProfileCorrections::On);
+        assert_eq!(
+            r.lens_correction(&sony).as_deref(),
+            sony.lens_stand_in.as_ref()
+        );
+        assert!(r.file_lens_correction_replaced(&sony));
+        assert!(!r.file_lens_correction_left_out(&sony));
+        assert_eq!(r.lens_amounts(&sony), [1., 0.25]);
+        r.lens_file_correction = true;
+        assert_eq!(r.lens_amounts(&sony), [1., 0.25]);
+    }
+
+    /// As Camera Raw 18.7 writes it: Denoise on sets manual noise reduction to 0, off
+    /// brings Color's defaults back; the Amount stays.
+    #[test]
+    fn switching_ai_denoise_follows_lightrooms_noise_reduction() {
+        let mut r = Recipe {
+            noise_luma: 0.3,
+            ..Default::default()
+        };
+        r.set_color_noise_defaults();
+        r.ai_denoise.amount = 0.7;
+        r.switch_ai_denoise(true);
+        assert!(r.ai_denoise.enabled);
+        assert_eq!((r.noise_luma, r.noise_chroma), (0., 0.));
+        r.switch_ai_denoise(false);
+        assert_eq!(r.noise_chroma, 0.25);
+        assert_eq!(r.ai_denoise.amount, 0.7);
+        // A Color amount set while on is the user's: kept when switching off.
+        r.switch_ai_denoise(true);
+        r.noise_chroma = 0.4;
+        r.switch_ai_denoise(false);
+        assert_eq!(r.noise_chroma, 0.4);
+    }
+
+    /// A film negative conversion round-trips under its stored name; a recipe without
+    /// one writes nothing for it, byte for byte as before, and stays at the schema
+    /// every release since the one engine reads.
+    #[test]
+    fn a_negative_conversion_round_trips_and_is_omitted_when_off() {
+        use crate::model::negative::{FilmType, NegativeConversion};
+        let plain = Recipe {
+            exposure: 0.5,
+            ..Default::default()
+        };
+        let before = serde_json::to_string(&plain).unwrap();
+        assert!(!before.contains("negative"), "{before}");
+        let read: Recipe = serde_json::from_str(&before).unwrap();
+        assert_eq!(read.negative, None);
+        assert_eq!(serde_json::to_string(&read).unwrap(), before);
+
+        let converted = Recipe {
+            negative: Some(NegativeConversion {
+                base: [0.9, 0.55, 0.3],
+                dmin: [0.05, 0.1, 0.15],
+                dmax: [1.1, 1.3, 1.4],
+                ..NegativeConversion::new(FilmType::Colour)
+            }),
+            ..plain
+        };
+        let saved = serde_json::to_value(&converted).unwrap();
+        assert_eq!(saved["negative"]["film"], "colour");
+        let back: Recipe = serde_json::from_value(saved).unwrap();
+        assert!(back.unknown.is_empty(), "{:?}", back.unknown.keys());
+        assert_eq!(back, converted);
+        back.validate().unwrap();
+        assert_eq!(
+            crate::model::saved_format::schema_for(&converted),
+            crate::model::saved_format::SCHEMA
+        );
+    }
+
+    /// How a release that predates the conversion reads a recipe holding one: as a
+    /// setting it doesn't know, kept and written back as it was, so going back to this
+    /// release finds the conversion again. That release renders the scan unconverted.
+    #[test]
+    fn a_release_before_the_conversion_keeps_it_as_an_unknown_setting() {
+        use crate::model::negative::{FilmType, NegativeConversion};
+        /// The part of `Recipe` that matters here, as every release since unknown
+        /// settings were kept reads it.
+        #[derive(Deserialize, Serialize)]
+        struct Older {
+            exposure: f32,
+            #[serde(flatten)]
+            unknown: std::collections::BTreeMap<String, serde_json::Value>,
+        }
+        let converted = Recipe {
+            exposure: 0.25,
+            negative: Some(NegativeConversion {
+                base: [0.8, 0.5, 0.3],
+                ..NegativeConversion::new(FilmType::BlackWhite)
+            }),
+            ..Default::default()
+        };
+        let written = serde_json::to_value(&converted).unwrap();
+        let older: Older = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(older.unknown["negative"], written["negative"]);
+        assert!(!crate::model::saved_format::is_obsolete("negative"));
+        let rewritten = serde_json::to_value(&older).unwrap();
+        let back: Recipe = serde_json::from_value(rewritten).unwrap();
+        assert_eq!(back.negative, converted.negative);
+    }
+
+    /// `Recipe::validate` refuses a conversion its own validation refuses, and a
+    /// conversion with a field this release doesn't know is not read as one.
+    #[test]
+    fn a_recipe_with_an_invalid_negative_conversion_is_refused() {
+        use crate::model::negative::{FilmType, NegativeConversion};
+        let mut r = Recipe {
+            negative: Some(NegativeConversion::new(FilmType::Colour)),
+            ..Default::default()
+        };
+        r.validate().unwrap();
+        r.negative.as_mut().unwrap().base[1] = 0.;
+        assert!(r.validate().is_err());
+        r.negative.as_mut().unwrap().base[1] = 0.5;
+        r.negative.as_mut().unwrap().dmax[2] = r.negative.as_ref().unwrap().dmin[2];
+        assert!(r.validate().is_err());
+        let json = serde_json::json!({"negative": {
+            "film": "colour", "base": [1.0, 1.0, 1.0],
+            "dmin": [0.0, 0.0, 0.0], "dmax": [1.0, 1.0, 1.0],
+            "from_a_later_release": 1,
+        }});
+        assert!(serde_json::from_value::<Recipe>(json).is_err());
+    }
+
+    /// A camera with a color matrix, and its profiles as the Profile menu lists them.
+    fn camera_and_profiles() -> (
+        Metadata,
+        Vec<std::sync::Arc<crate::camera_profiles::CameraProfile>>,
+    ) {
+        let m = Metadata {
+            make: "Fujifilm".into(),
+            model: "X100F".into(),
+            wb: [2., 1., 1.8],
+            daylight_wb: [2., 1., 1.8],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            cam_xyz: [[0.9, -0.3, -0.1], [-0.4, 1.2, 0.2], [-0.1, 0.2, 0.6]],
+            ..Default::default()
+        };
+        let profiles = crate::camera_profiles::listed_from(&[], &m).profiles;
+        (m, profiles)
+    }
+
+    /// Turning a colour conversion on, from off or from black & white, over RAWmakase
+    /// Color, the default look, chooses RAWmakase Standard, its base: the same matrices
+    /// and baseline without the look's colour enhancement. Only the profile and the
+    /// conversion change; every other setting stays bit for bit, the white balance's
+    /// gains, Temp and Tint, and a saved baseline exposure the camera's data no longer
+    /// gives among them. (Choosing the profile as the Profile menu does read Temp and
+    /// Tint back through it, a few thousandths off, which Auto Sync then took as a
+    /// change of white balance, and reset the baseline.)
+    #[test]
+    fn turning_a_colour_conversion_on_over_rawmakase_color_changes_only_the_profile() {
+        use crate::camera_profiles::open;
+        use crate::model::negative::{FilmType, NegativeConversion};
+        use crate::model::settings_groups::{GroupInclusion, GroupSelection, SettingGroup};
+        let (m, profiles) = camera_and_profiles();
+        let mut warm = Recipe::with_profile_preference(&m, &profiles, ProfilePreference::Rawmakase);
+        assert_eq!(warm.profile.as_ref().unwrap().name, open::COLOR);
+        warm.temperature = 4300.;
+        warm.tint = 12.;
+        warm.update_wb(&m);
+        // A baseline saved by a release whose camera data differed.
+        let mut saved_baseline = warm.clone();
+        assert_ne!(saved_baseline.camera_exposure, 0.);
+        saved_baseline.camera_exposure = 0.;
+        // An as-shot white balance beyond what Temp and Tint can show: the gains are 1,
+        // and the controls the nearest they reach.
+        let far = Metadata {
+            wb: [8., 1., 1.],
+            ..m.clone()
+        };
+        let far_shot =
+            Recipe::with_profile_preference(&far, &profiles, ProfilePreference::Rawmakase);
+        assert_eq!(far_shot.wb, [1.; 3]);
+        let measured = NegativeConversion {
+            base: [0.8, 0.5, 0.3],
+            dmin: [0.05, 0.1, 0.15],
+            dmax: [1.1, 1.3, 1.4],
+            film: FilmType::BlackWhite,
+        };
+        for (photo, start) in [(&m, warm), (&m, saved_baseline), (&far, far_shot)] {
+            let standard = std::sync::Arc::new(open::standard(photo).unwrap());
+            for (from, conversion) in [
+                (None, NegativeConversion::new(FilmType::Colour)),
+                (Some(measured.clone()), measured.with_film(FilmType::Colour)),
+            ] {
+                let before = Recipe {
+                    negative: from,
+                    ..start.clone()
+                };
+                let mut r = before.clone();
+                r.set_negative_film(Some(FilmType::Colour));
+                let want = Recipe {
+                    negative: Some(conversion),
+                    profile: Some(standard.clone()),
+                    ..before.clone()
+                };
+                assert_eq!(r, want);
+                r.validate().unwrap();
+                // What Sync and Auto Sync take from the step: the conversion and the
+                // profile, never a white balance.
+                let changed = GroupSelection::all().changed(&before, &r);
+                let mut expected = GroupSelection::none();
+                expected.set(SettingGroup::NegativeConversion, GroupInclusion::Included);
+                expected.set(SettingGroup::TreatmentAndProfile, GroupInclusion::Included);
+                assert_eq!(changed, expected);
+            }
+        }
+    }
+
+    /// Another photo of the same camera, with a white balance of its own, synced the
+    /// step that turned a colour conversion on keeps its white balance and takes the
+    /// conversion and RAWmakase Standard, bit for bit (see `settings_groups::transfer`).
+    #[test]
+    fn syncing_the_step_keeps_another_photos_white_balance() {
+        use crate::camera_profiles::open;
+        use crate::model::negative::FilmType;
+        use crate::model::settings_groups::{GroupSelection, Source, Target, transfer};
+        let (m, profiles) = camera_and_profiles();
+        let mut before =
+            Recipe::with_profile_preference(&m, &profiles, ProfilePreference::Rawmakase);
+        before.temperature = 4300.;
+        before.tint = 12.;
+        before.update_wb(&m);
+        let mut after = before.clone();
+        after.set_negative_film(Some(FilmType::Colour));
+        let mut other =
+            Recipe::with_profile_preference(&m, &profiles, ProfilePreference::Rawmakase);
+        other.temperature = 6500.;
+        other.tint = -8.;
+        other.update_wb(&m);
+        let synced = transfer(
+            Source {
+                recipe: &after,
+                metadata: &m,
+            },
+            &other,
+            &GroupSelection::all().changed(&before, &after),
+            Target {
+                metadata: &m,
+                profiles: &profiles,
+            },
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .recipe;
+        assert_eq!(
+            (synced.wb, synced.temperature, synced.tint),
+            (other.wb, other.temperature, other.tint)
+        );
+        assert_eq!(synced.negative, after.negative);
+        assert_eq!(synced.profile.as_ref().unwrap().name, open::STANDARD);
+    }
+
+    /// Any profile but RAWmakase Color at full Amount is a choice the user (or the
+    /// default profile setting) made, and turning a colour conversion on keeps it: a
+    /// DCP, Adobe Color, a creative look, the camera matrix, a rendered file's
+    /// Embedded, and RAWmakase Color at another Amount. Black & white and Off never
+    /// change the profile.
+    #[test]
+    fn a_chosen_profile_stays_when_a_conversion_is_turned_on_or_off() {
+        use crate::camera_profiles::{CameraProfile, open};
+        use crate::model::negative::{FilmType, NegativeConversion};
+        use std::sync::Arc;
+        let (m, profiles) = camera_and_profiles();
+        let start = Recipe::with_profile_preference(&m, &profiles, ProfilePreference::Rawmakase);
+        let color = start.profile.clone().unwrap();
+        let renamed = |name: &str| {
+            let mut p = (*color).clone();
+            p.name = name.into();
+            Some(Arc::new(p))
+        };
+        let mut dcp = CameraProfile::camera_matrix_default(&m).unwrap();
+        dcp.name = "Fujifilm X100F Camera Provia".into();
+        let look = profiles
+            .iter()
+            .find(|p| p.enhanced.is_some() && p.name != open::COLOR)
+            .cloned()
+            .expect("a creative look is listed");
+        let kept = [
+            (Some(Arc::new(dcp)), 1.),
+            (renamed("Adobe Color"), 1.),
+            (Some(look), 1.),
+            (
+                Some(Arc::new(CameraProfile::camera_matrix_default(&m).unwrap())),
+                1.,
+            ),
+            (None, 1.),
+            (Some(color.clone()), 0.6),
+        ];
+        for (profile, amount) in kept {
+            let r = Recipe {
+                profile,
+                profile_amount: amount,
+                ..start.clone()
+            };
+            let mut on = r.clone();
+            on.set_negative_film(Some(FilmType::Colour));
+            assert_eq!(
+                (&on.profile, on.profile_amount),
+                (&r.profile, r.profile_amount)
+            );
+        }
+        let rendered = Metadata {
+            source: crate::camera_data::Source::Rendered,
+            ..Default::default()
+        };
+        let mut scan = Recipe::for_rendered(&rendered);
+        let embedded = scan.profile.clone();
+        scan.set_negative_film(Some(FilmType::Colour));
+        assert_eq!(scan.profile, embedded);
+        // Black & white and Off leave RAWmakase Color.
+        let mut bw = start.clone();
+        bw.set_negative_film(Some(FilmType::BlackWhite));
+        assert_eq!(
+            bw.negative,
+            Some(NegativeConversion::new(FilmType::BlackWhite))
+        );
+        assert_eq!(bw.profile, Some(color.clone()));
+        let mut off = Recipe {
+            negative: Some(NegativeConversion::new(FilmType::Colour)),
+            ..start
+        };
+        off.set_negative_film(None);
+        assert_eq!((off.negative, off.profile), (None, Some(color)));
+    }
+
+    /// Choosing a profile, as the Profile menu and the Looks tab do: it starts at
+    /// 100% whatever the old one's Amount was, and the old one comes back for the
+    /// Treatment to follow.
+    #[test]
+    fn choosing_a_profile_starts_it_at_full_amount_and_returns_the_old_one() {
+        use std::sync::Arc;
+        let m = Metadata {
+            source: crate::camera_data::Source::Rendered,
+            ..Default::default()
+        };
+        let a = Arc::new(crate::camera_profiles::CameraProfile::embedded(&m));
+        let mut b = (*a).clone();
+        b.name = "B".into();
+        let b = Arc::new(b);
+        for metadata in [Some(&m), None] {
+            let mut r = Recipe {
+                profile: Some(a.clone()),
+                profile_amount: 0.4,
+                ..Recipe::default()
+            };
+            assert_eq!(r.choose_profile(Some(b.clone()), metadata), Some(a.clone()));
+            assert_eq!(r.profile, Some(b.clone()));
+            assert_eq!(r.profile_amount, 1.);
+        }
     }
 }

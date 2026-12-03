@@ -1,0 +1,1146 @@
+use super::*;
+use crate::library::DefaultChoice;
+use crate::model::recipe::Recipe;
+
+const CHART: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/corpus/charts/synthetic-d65.dng"
+);
+
+/// A copy of the synthetic chart in `dir`, named `name`.
+fn chart(dir: &Path, name: &str) -> PathBuf {
+    let photo = dir.join(name);
+    std::fs::copy(CHART, &photo).unwrap();
+    photo
+}
+
+/// An XMP preset in `dir` that sets Exposure to `exposure`.
+fn exposure_xmp(dir: &Path, name: &str, exposure: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        format!(
+            r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Normal" crs:Version="15.0" crs:Exposure2012="{exposure}"><crs:Name><rdf:Alt><rdf:li xml:lang="x-default">{name}</rdf:li></rdf:Alt></crs:Name></rdf:Description></rdf:RDF></x:xmpmeta>"#
+        ),
+    )
+    .unwrap();
+    path
+}
+
+/// Raw defaults whose master is the preset at `preset`, which need not exist.
+fn defaults(preset: &Path) -> RawDefaults {
+    RawDefaults {
+        master: DefaultChoice::Preset {
+            id: preset.to_string_lossy().into_owned(),
+            name: "Brighter".into(),
+        },
+        ..Default::default()
+    }
+}
+
+/// The context the binary makes for a command, without its folders: with
+/// `gpu`, the GPU opened and the exports on it, as `--gpu` asks.
+fn context_for(gpu: bool) -> Result<Context> {
+    use crate::library::Gpu;
+    let builder = if gpu {
+        Context::builder()
+            .gpu(Gpu::Open(Default::default()))
+            .gpu_exports(true)
+    } else {
+        Context::builder().gpu(Gpu::Off)
+    };
+    Ok(builder.build()?)
+}
+
+/// What a command printed, and how it ended.
+struct Run {
+    result: Result<()>,
+    out: String,
+    err: String,
+}
+
+fn run(command: impl FnOnce(&mut Console<'_>) -> Result<()>) -> Run {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let result = command(&mut Console {
+        out: &mut out,
+        err: &mut err,
+    });
+    Run {
+        result,
+        out: String::from_utf8(out).unwrap(),
+        err: String::from_utf8(err).unwrap(),
+    }
+}
+
+/// `render` of `photo` to a small TIFF, saving the recipe it used: the Exposure it
+/// rendered with, and what it printed.
+fn exposure_rendered(
+    photo: &Path,
+    raw_defaults: &RawDefaults,
+    change: impl FnOnce(&mut Render),
+) -> (f32, Run) {
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = photo.parent().unwrap();
+    let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let recipe = dir.join(format!("recipe-{n}.json"));
+    let mut options = Render {
+        input: photo.to_path_buf(),
+        output: dir.join(format!("out-{n}.tif")),
+        save_recipe: Some(recipe.clone()),
+        max_edge: 64,
+        ..Default::default()
+    };
+    change(&mut options);
+    let run = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &|| raw_defaults.clone(),
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    let exposure = crate::presets::load_preset(&recipe)
+        .unwrap()
+        .recipe
+        .exposure;
+    (exposure, run)
+}
+
+/// The edit `render` starts from: `--recipe`, else a legacy sidecar (not with
+/// `--catalog`), else the catalog's edit or the raw defaults the caller passed;
+/// then `--exposure`, and the `--xmp` preset with `--exposure` again over it.
+#[test]
+fn render_layers_its_edit_sources_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let photos = dir.path().join("photos");
+    std::fs::create_dir(&photos).unwrap();
+    let photo = chart(&photos, "chart.dng");
+    let brighter = defaults(&exposure_xmp(dir.path(), "Brighter.xmp", "+0.70"));
+
+    // Nothing but the raw defaults, which the caller passes, not the session's.
+    assert_eq!(exposure_rendered(&photo, &brighter, |_| {}).0, 0.7);
+
+    let catalog = dir.path().join("photos.rawmakase");
+    let mut c = crate::catalog::Catalog::create(&catalog).unwrap();
+    c.add_folder(&photos).unwrap();
+    drop(c);
+
+    // A legacy sidecar comes before them.
+    let metadata = crate::photo::open(&photo, &crate::photo::LensProfiles::none())
+        .unwrap()
+        .metadata;
+    let sidecar = Recipe {
+        exposure: 0.3,
+        ..Recipe::for_metadata(&metadata)
+    };
+    crate::catalog::legacy_sidecar::save(
+        &photo,
+        &sidecar,
+        &ExportOptions::default(),
+        &crate::environment::data_dir(),
+    )
+    .unwrap();
+    assert_eq!(exposure_rendered(&photo, &brighter, |_| {}).0, 0.3);
+
+    // An explicit recipe before both.
+    let explicit = dir.path().join("explicit.json");
+    let darker = Recipe {
+        exposure: -1.,
+        ..Default::default()
+    };
+    crate::presets::save_preset(&explicit, &darker, &metadata).unwrap();
+    let with_recipe = |o: &mut Render| o.recipe = Some(explicit.clone());
+    assert_eq!(exposure_rendered(&photo, &brighter, with_recipe).0, -1.);
+
+    // --exposure over whichever it is.
+    let (exposure, _) = exposure_rendered(&photo, &brighter, |o| {
+        with_recipe(o);
+        o.exposure = Some(0.25);
+    });
+    assert_eq!(exposure, 0.25);
+
+    // An XMP preset over the edit, and --exposure again over the preset.
+    let xmp = exposure_xmp(dir.path(), "Bright.xmp", "+1.50");
+    let with_xmp = |o: &mut Render| o.xmp = Some(xmp.clone());
+    assert_eq!(exposure_rendered(&photo, &brighter, with_xmp).0, 1.5);
+    let (exposure, _) = exposure_rendered(&photo, &brighter, |o| {
+        with_xmp(o);
+        o.exposure = Some(0.25);
+    });
+    assert_eq!(exposure, 0.25);
+
+    // With a catalog the sidecar is not read: a photo the catalog has no edit of
+    // starts from the raw defaults. (The catalog was made before the sidecar, which
+    // adding the folder would have imported.)
+    let (exposure, _) = exposure_rendered(&photo, &brighter, |o| o.catalog = Some(catalog.clone()));
+    assert_eq!(exposure, 0.7);
+}
+
+/// What resolving the edit warns about is printed on standard error, and the render
+/// goes on: here, raw defaults whose preset is gone start from Adobe Default.
+#[test]
+fn render_prints_the_edits_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let gone = defaults(&dir.path().join("Gone.xmp"));
+    let (exposure, run) = exposure_rendered(&photo, &gone, |_| {});
+    assert_eq!(exposure, 0.);
+    assert!(run.err.contains("Brighter"), "{}", run.err);
+    assert!(!run.out.contains("Brighter"), "{}", run.out);
+    // What it rendered goes to standard output.
+    assert!(run.out.contains("| develop "), "{}", run.out);
+}
+
+/// An existing output is refused, and left as it was, unless `--overwrite`.
+#[test]
+fn render_refuses_an_existing_output_without_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let output = dir.path().join("taken.jpg");
+    std::fs::write(&output, b"kept").unwrap();
+    let options = Render {
+        input: photo,
+        output: output.clone(),
+        max_edge: 64,
+        ..Default::default()
+    };
+    let raw_defaults = defaults(&dir.path().join("none.xmp"));
+    let refused = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &|| raw_defaults.clone(),
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    let error = refused.result.unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error:#}");
+    assert_eq!(std::fs::read(&output).unwrap(), b"kept");
+    let replaced = run(|console| {
+        render(
+            &Render {
+                overwrite: true,
+                ..options.clone()
+            },
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &|| raw_defaults.clone(),
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(replaced.result.is_ok(), "{:?}", replaced.result);
+    let written = image::open(&output).unwrap();
+    assert_eq!(written.width().max(written.height()), 64);
+}
+
+/// The raw defaults are read only when the photo starts from them: an explicit
+/// recipe, a sidecar or a refused output never wait on the presets the defaults
+/// read.
+#[test]
+fn render_asks_for_what_the_desktop_keeps_only_when_it_needs_it() {
+    use std::cell::Cell;
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let raw_defaults = defaults(&dir.path().join("none.xmp"));
+    let defaults_read = Cell::new(0);
+    let read_defaults = || {
+        defaults_read.set(defaults_read.get() + 1);
+        raw_defaults.clone()
+    };
+    let render_to = |output: &str, change: &dyn Fn(&mut Render)| {
+        let mut options = Render {
+            input: photo.clone(),
+            output: dir.path().join(output),
+            max_edge: 64,
+            ..Default::default()
+        };
+        change(&mut options);
+        let run = run(|console| {
+            render(
+                &options,
+                &Desktop {
+                    context: &context_for,
+                    libraries: &Default::default(),
+                    raw_defaults: &read_defaults,
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        (run.result.is_ok(), defaults_read.replace(0))
+    };
+    // A refused output doesn't ask.
+    assert_eq!(render_to("out.webp", &|_| {}), (false, 0));
+    assert_eq!(
+        render_to("out.tif", &|o| o.jxl_quality = Some(80)),
+        (false, 0)
+    );
+    assert_eq!(render_to("out.tif", &|o| o.quality = Some(80)), (false, 0));
+    // An explicit recipe needs no raw defaults.
+    let explicit = dir.path().join("explicit.json");
+    let metadata = crate::photo::open(&photo, &crate::photo::LensProfiles::none())
+        .unwrap()
+        .metadata;
+    crate::presets::save_preset(&explicit, &Recipe::default(), &metadata).unwrap();
+    assert_eq!(
+        render_to("recipe.tif", &|o| o.recipe = Some(explicit.clone())),
+        (true, 0)
+    );
+    // A stage tap renders without AI Denoise.
+    assert_eq!(
+        render_to("tap.tif", &|o| o.tap = Some(Tap::SceneOutput)),
+        (true, 1)
+    );
+    // A photo without an edit reads them once.
+    assert_eq!(render_to("plain.tif", &|_| {}), (true, 1));
+}
+
+/// `--quality` sets a JPEG's quality, 92 when it isn't given as before, and is
+/// refused for another format before anything renders.
+#[test]
+fn render_writes_a_jpeg_at_the_quality_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let raw_defaults = defaults(&dir.path().join("none.xmp"));
+    let jpeg = |name: &str, quality: Option<u8>| {
+        let output = dir.path().join(name);
+        let options = Render {
+            input: photo.clone(),
+            output: output.clone(),
+            max_edge: 256,
+            quality,
+            ..Default::default()
+        };
+        let run = run(|console| {
+            render(
+                &options,
+                &Desktop {
+                    context: &context_for,
+                    libraries: &Default::default(),
+                    raw_defaults: &|| raw_defaults.clone(),
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        run.result.map(|()| std::fs::read(&output).unwrap())
+    };
+    let (low, high) = (
+        jpeg("10.jpg", Some(10)).unwrap(),
+        jpeg("100.jpg", Some(100)).unwrap(),
+    );
+    assert!(low.len() * 2 < high.len(), "{} / {}", low.len(), high.len());
+    assert_eq!(
+        jpeg("default.jpg", None).unwrap(),
+        jpeg("92.jpg", Some(92)).unwrap()
+    );
+    let refused = jpeg("out.tif", Some(80)).unwrap_err();
+    assert!(refused.to_string().contains("--quality"), "{refused:#}");
+    assert!(!dir.path().join("out.tif").exists());
+}
+
+/// `render-batch --quality` sets its JPEG jobs' quality, and leaves its other
+/// formats as they were.
+#[test]
+fn render_batch_writes_its_jpegs_at_the_quality_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let xmp = exposure_xmp(dir.path(), "a.xmp", "0");
+    let batch = |folder: &str, quality: Option<u8>| {
+        let folder = dir.path().join(folder);
+        std::fs::create_dir(&folder).unwrap();
+        let jobs = serde_json::json!([
+            {"xmp": xmp, "output": folder.join("a.jpg"), "max_edge": 256},
+            {"xmp": xmp, "output": folder.join("a.png"), "max_edge": 64},
+        ]);
+        let listing = folder.join("jobs.json");
+        std::fs::write(&listing, jobs.to_string()).unwrap();
+        let options = RenderBatch {
+            input: photo.clone(),
+            jobs: listing,
+            color_space: OutputSpace::Srgb,
+            quality,
+            gpu: false,
+        };
+        let run = run(|console| {
+            render_batch(
+                &options,
+                &Desktop {
+                    context: &context_for,
+                    libraries: &Default::default(),
+                    raw_defaults: &RawDefaults::default,
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        assert!(run.result.is_ok() && run.err.is_empty(), "{}", run.err);
+        let read = |name: &str| std::fs::read(folder.join(name)).unwrap();
+        (read("a.jpg"), read("a.png"))
+    };
+    let (default_jpeg, default_png) = batch("default", None);
+    let (jpeg_92, _) = batch("92", Some(92));
+    let (jpeg_10, png_10) = batch("10", Some(10));
+    assert_eq!(default_jpeg, jpeg_92);
+    assert!(jpeg_10.len() * 2 < default_jpeg.len());
+    assert_eq!(png_10, default_png);
+}
+
+/// `render-batch` skips a job whose output exists, reports a job that fails on
+/// standard error and renders the rest, and succeeds.
+#[test]
+fn render_batch_skips_existing_outputs_and_reports_failed_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let out = |name: &str| dir.path().join(name);
+    std::fs::write(out("kept.tif"), b"kept").unwrap();
+    let broken = dir.path().join("broken.xmp");
+    std::fs::write(&broken, "not XMP").unwrap();
+    // A preset naming a profile this camera lacks applies only in part: the
+    // command takes a preset whole or refuses it, as the corpus gate relies on.
+    let partial = dir.path().join("partial.xmp");
+    std::fs::write(
+        &partial,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Normal" crs:Version="15.0" crs:Exposure2012="+1.00" crs:CameraProfile="No Such Profile"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let jobs = serde_json::json!([
+        {"xmp": exposure_xmp(dir.path(), "a.xmp", "0"), "output": out("kept.tif")},
+        {"xmp": broken, "output": out("broken.tif"), "max_edge": 64},
+        {"xmp": partial, "output": out("partial.tif"), "max_edge": 64},
+        {"xmp": exposure_xmp(dir.path(), "b.xmp", "+1.00"), "output": out("new.tif"), "max_edge": 64},
+    ]);
+    let listing = dir.path().join("jobs.json");
+    std::fs::write(&listing, jobs.to_string()).unwrap();
+    let batch = run(|console| {
+        render_batch(
+            &RenderBatch {
+                input: photo.clone(),
+                jobs: listing.clone(),
+                color_space: OutputSpace::Srgb,
+                quality: None,
+                gpu: false,
+            },
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &RawDefaults::default,
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(batch.result.is_ok(), "{:?}", batch.result);
+    assert_eq!(std::fs::read(out("kept.tif")).unwrap(), b"kept");
+    assert!(!batch.err.contains("kept.tif"), "{}", batch.err);
+    assert!(batch.err.contains("broken.tif"), "{}", batch.err);
+    assert!(!out("broken.tif").exists());
+    assert!(batch.err.contains("partial.tif"), "{}", batch.err);
+    assert!(
+        !out("partial.tif").exists(),
+        "a preset applied in part is not rendered"
+    );
+    assert!(out("new.tif").is_file());
+}
+
+fn tap() -> crate::rendered::Rendered {
+    crate::rendered::Rendered {
+        width: 2,
+        height: 1,
+        pixels: vec![[0.1, 0.2, 0.3], [0.4, 0.5, 0.6]],
+    }
+}
+
+#[test]
+fn stage_taps_never_replace_raws_their_source_or_unasked_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = dir.path().join("photo.dng");
+    std::fs::write(&raw, b"raw bytes").unwrap();
+    // Over the RAW it was rendered from, with or without --overwrite.
+    for overwrite in [false, true] {
+        assert!(save_stage(&raw, &raw, tap(), overwrite).is_err());
+        assert_eq!(std::fs::read(&raw).unwrap(), b"raw bytes");
+    }
+    // Over the source under a non-RAW name.
+    let source = dir.path().join("source.tif");
+    std::fs::write(&source, b"source").unwrap();
+    assert!(save_stage(&source, &source, tap(), true).is_err());
+    assert_eq!(std::fs::read(&source).unwrap(), b"source");
+    // An existing file only with --overwrite.
+    let output = dir.path().join("tap.tif");
+    std::fs::write(&output, b"old").unwrap();
+    assert!(save_stage(&output, &raw, tap(), false).is_err());
+    assert_eq!(std::fs::read(&output).unwrap(), b"old");
+    save_stage(&output, &raw, tap(), true).unwrap();
+    let written = image::open(&output).unwrap().to_rgb32f();
+    assert_eq!(written.dimensions(), (2, 1));
+    assert_eq!(written.get_pixel(1, 0).0, [0.4, 0.5, 0.6]);
+}
+
+/// An output whose format can't hold the space is refused before anything is read.
+#[test]
+fn prophoto_is_refused_outside_tiff() {
+    use crate::color::OutputSpace;
+    for name in ["a.jpg", "a.png"] {
+        let refused = check_output(std::path::Path::new(name), OutputSpace::ProPhoto);
+        assert!(refused.unwrap_err().to_string().contains("TIFF"), "{name}");
+        check_output(std::path::Path::new(name), OutputSpace::AdobeRgb).unwrap();
+    }
+    check_output(std::path::Path::new("a.tiff"), OutputSpace::ProPhoto).unwrap();
+    assert!(check_output(std::path::Path::new("a.webp"), OutputSpace::Srgb).is_err());
+}
+
+#[test]
+fn a_stage_tap_is_only_written_under_a_tiff_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("photo.dng");
+    for name in ["tap.jpg", "tap.png", "tap.exr", "tap"] {
+        let output = dir.path().join(name);
+        let refused = save_stage(&output, &source, tap(), false).unwrap_err();
+        assert!(refused.to_string().contains(".tif"), "{name}: {refused}");
+        assert!(!output.exists(), "{name}");
+    }
+    for name in ["tap.tif", "tap.TIFF"] {
+        save_stage(&dir.path().join(name), &source, tap(), false).unwrap();
+    }
+}
+
+/// `--gpu` on `render` and `render-batch` succeeds (using GPU when available and
+/// falling back cleanly to CPU otherwise) and matches the CPU default output.
+#[test]
+fn render_and_render_batch_with_gpu_flag_match_cpu_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let xmp = exposure_xmp(dir.path(), "a.xmp", "+0.25");
+
+    // Single `render` to PNG (Rgb8 zero-copy) and 16-bit TIFF (Rgb16 zero-copy).
+    for ext in ["png", "tif"] {
+        let cpu_out = dir.path().join(format!("single-cpu.{ext}"));
+        let gpu_out = dir.path().join(format!("single-gpu.{ext}"));
+        for (gpu, out) in [(false, &cpu_out), (true, &gpu_out)] {
+            let options = Render {
+                input: photo.clone(),
+                output: out.clone(),
+                xmp: Some(xmp.clone()),
+                max_edge: 128,
+                gpu,
+                ..Default::default()
+            };
+            let res = run(|console| {
+                render(
+                    &options,
+                    &Desktop {
+                        context: &context_for,
+                        libraries: &Default::default(),
+                        raw_defaults: &RawDefaults::default,
+                    },
+                    Cancel::NEVER,
+                    console,
+                )
+            });
+            assert!(
+                res.result.is_ok(),
+                "{ext} gpu={gpu}: {:?} {}",
+                res.result,
+                res.err
+            );
+        }
+        if ext == "png" {
+            let a = image::open(&cpu_out).unwrap().to_rgb8();
+            let b = image::open(&gpu_out).unwrap().to_rgb8();
+            assert_eq!(a.dimensions(), b.dimensions());
+            let max_diff = a
+                .as_raw()
+                .iter()
+                .zip(b.as_raw())
+                .map(|(&x, &y)| x.abs_diff(y))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 1, "PNG max diff {max_diff}");
+        } else {
+            let a = image::open(&cpu_out).unwrap().to_rgb16();
+            let b = image::open(&gpu_out).unwrap().to_rgb16();
+            assert_eq!(a.dimensions(), b.dimensions());
+            let max_diff = a
+                .as_raw()
+                .iter()
+                .zip(b.as_raw())
+                .map(|(&x, &y)| x.abs_diff(y))
+                .max()
+                .unwrap_or(0);
+            assert!(max_diff <= 6, "TIFF max diff {max_diff}");
+        }
+    }
+
+    // `render-batch` with `--gpu` vs CPU default across multiple jobs.
+    let run_batch = |folder: &str, gpu: bool| {
+        let folder = dir.path().join(folder);
+        std::fs::create_dir(&folder).unwrap();
+        let jobs = serde_json::json!([
+            {"xmp": xmp, "output": folder.join("a.png"), "max_edge": 96},
+            {"xmp": xmp, "output": folder.join("b.tif"), "max_edge": 96},
+        ]);
+        let listing = folder.join("jobs.json");
+        std::fs::write(&listing, jobs.to_string()).unwrap();
+        let options = RenderBatch {
+            input: photo.clone(),
+            jobs: listing,
+            color_space: OutputSpace::Srgb,
+            quality: None,
+            gpu,
+        };
+        let res = run(|console| {
+            render_batch(
+                &options,
+                &Desktop {
+                    context: &context_for,
+                    libraries: &Default::default(),
+                    raw_defaults: &RawDefaults::default,
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        assert!(
+            res.result.is_ok() && res.err.is_empty(),
+            "gpu={gpu}: {}",
+            res.err
+        );
+        (folder.join("a.png"), folder.join("b.tif"))
+    };
+    let (cpu_png, cpu_tif) = run_batch("batch-cpu", false);
+    let (gpu_png, gpu_tif) = run_batch("batch-gpu", true);
+    let a = image::open(&cpu_png).unwrap().to_rgb8();
+    let b = image::open(&gpu_png).unwrap().to_rgb8();
+    assert_eq!(a.dimensions(), b.dimensions());
+    let png_diff = a
+        .as_raw()
+        .iter()
+        .zip(b.as_raw())
+        .map(|(&x, &y)| x.abs_diff(y))
+        .max()
+        .unwrap_or(0);
+    assert!(png_diff <= 1, "batch PNG max diff {png_diff}");
+    let a = image::open(&cpu_tif).unwrap().to_rgb16();
+    let b = image::open(&gpu_tif).unwrap().to_rgb16();
+    assert_eq!(a.dimensions(), b.dimensions());
+    let tif_diff = a
+        .as_raw()
+        .iter()
+        .zip(b.as_raw())
+        .map(|(&x, &y)| x.abs_diff(y))
+        .max()
+        .unwrap_or(0);
+    assert!(tif_diff <= 6, "batch TIFF max diff {tif_diff}");
+}
+
+/// An XMP is the photo's own settings, as Camera Raw saved them: what it
+/// records of the photo is kept, Upright's corrections among them, which
+/// a preset applied to another photo would leave out (a regression the
+/// library's preset application brought, as it re-analyses Upright).
+#[test]
+fn an_xmp_keeps_the_upright_it_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let upright = dir.path().join("upright.xmp");
+    std::fs::write(
+        &upright,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Version="17.0" crs:ProcessVersion="15.4" crs:Exposure2012="+0.30" crs:PerspectiveUpright="2" crs:UprightTransformCount="6" crs:UprightTransform_0="1,0,0,0,1,0,0,0,1" crs:UprightTransform_1="0.9962,-0.0872,0,0.0872,0.9962,0,0,0,1" crs:UprightTransform_2="0.9962,-0.0872,0,0.0872,0.9962,0,0,0,1" crs:UprightTransform_3="1,0,0,0,1,0,0,0,1" crs:UprightTransform_4="1,0,0,0,1,0,0,0,1" crs:UprightTransform_5="1,0,0,0,1,0,0,0,1" crs:HasSettings="True"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let render_to = |name: &str, change: &dyn Fn(&mut Render)| {
+        let mut options = Render {
+            input: photo.clone(),
+            output: dir.path().join(name),
+            max_edge: 128,
+            ..Default::default()
+        };
+        change(&mut options);
+        let run = run(|console| {
+            render(
+                &options,
+                &Desktop {
+                    context: &context_for,
+                    libraries: &Default::default(),
+                    raw_defaults: &RawDefaults::default,
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+        image::open(dir.path().join(name)).unwrap().to_rgb8()
+    };
+    let with_upright = render_to("upright.tif", &|o| o.xmp = Some(upright.clone()));
+    let without = render_to("plain.tif", &|o| o.exposure = Some(0.3));
+    assert_ne!(with_upright, without, "the XMP's Upright is rendered");
+}
+
+/// The command line writes JPEG XL losslessly unless `render --jxl-quality`
+/// asks, as `render-batch`'s help says.
+#[test]
+fn the_command_lines_jpeg_xl_is_lossless() {
+    assert!(!command_line_settings().jxl_lossy);
+}
+
+/// `--fast` with `--hdr-export` writes the HDR export it asks for from the
+/// half-size decode, as it always has, never an SDR file in its place.
+#[test]
+fn a_fast_hdr_export_is_an_hdr_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let metadata = crate::photo::open(&photo, &crate::photo::LensProfiles::none())
+        .unwrap()
+        .metadata;
+    let mut hdr = Recipe::for_metadata(&metadata);
+    hdr.hdr.enabled = true;
+    let recipe = dir.path().join("hdr.json");
+    crate::presets::save_preset(&recipe, &hdr, &metadata).unwrap();
+    let out = dir.path().join("fast-hdr.tif");
+    let options = Render {
+        input: photo,
+        output: out.clone(),
+        recipe: Some(recipe),
+        fast: true,
+        hdr_export: Some(HdrTransferArg::Pq),
+        ..Default::default()
+    };
+    let run = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &RawDefaults::default,
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    assert!(run.out.contains("HDR export, peak"), "{}", run.out);
+    // A PQ master in Rec. 2020 at half the chart's size: 16 bits a sample.
+    let written = image::open(&out).unwrap();
+    assert_eq!(written.width(), 485, "half size");
+    assert!(
+        matches!(written, image::DynamicImage::ImageRgb16(_)),
+        "{:?}",
+        written.color()
+    );
+}
+
+/// `--gpu` is the one input that decides where a command renders: the
+/// context is made for it, so a GPU run is never the CPU's by a context
+/// that disagrees with the option.
+#[test]
+fn the_context_is_made_as_gpu_asks() {
+    use std::cell::RefCell;
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let asked = RefCell::new(Vec::new());
+    let context = |gpu: bool| {
+        asked.borrow_mut().push(gpu);
+        context_for(gpu)
+    };
+    for gpu in [false, true] {
+        let options = Render {
+            input: photo.clone(),
+            output: dir.path().join(format!("gpu-{gpu}.png")),
+            max_edge: 64,
+            gpu,
+            ..Default::default()
+        };
+        let run = run(|console| {
+            render(
+                &options,
+                &Desktop {
+                    context: &context,
+                    libraries: &Default::default(),
+                    raw_defaults: &RawDefaults::default,
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    }
+    assert_eq!(*asked.borrow(), [false, true]);
+}
+/// `--rule-dump` writes the global tone rule's diagnostics beside a stage tap,
+/// for `scripts/corpus/scene-tone-rule.py`; a tap without it writes none.
+#[test]
+fn a_stage_tap_writes_the_tone_rules_diagnostics_only_when_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let xmp = dir.path().join("shadows.xmp");
+    std::fs::write(
+        &xmp,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:Version="15.0" crs:ProcessVersion="11.0" crs:Shadows2012="+100"/></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let dump = dir.path().join("rule");
+    let tap = |output: &str, rule_dump: Option<PathBuf>| {
+        let options = Render {
+            input: photo.clone(),
+            output: dir.path().join(output),
+            xmp: Some(xmp.clone()),
+            tap: Some(Tap::SceneInput),
+            rule_dump,
+            ..Default::default()
+        };
+        let run = run(|console| {
+            render(
+                &options,
+                &Desktop {
+                    context: &context_for,
+                    libraries: &Default::default(),
+                    raw_defaults: &RawDefaults::default,
+                },
+                Cancel::NEVER,
+                console,
+            )
+        });
+        assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    };
+    tap("plain.tif", None);
+    assert!(!dump.with_extension("map").exists());
+    tap("dumped.tif", Some(dump.clone()));
+    for written in [
+        dump.clone(),
+        dump.with_extension("map"),
+        dump.with_extension("white"),
+    ] {
+        assert!(written.is_file(), "{}", written.display());
+    }
+}
+
+/// What an export has to say of its file is said on the error stream, as
+/// the desktop says it: a Guided Upright whose one guide can't be solved.
+#[test]
+fn render_says_what_its_export_noted() {
+    use crate::model::transform::{UprightGuide, UprightMode};
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let metadata = crate::photo::open(&photo, &crate::photo::LensProfiles::none())
+        .unwrap()
+        .metadata;
+    let mut guided = Recipe::for_metadata(&metadata);
+    guided.upright.mode = UprightMode::Guided;
+    guided.upright.guides = vec![UprightGuide {
+        a: [0.2, 0.1],
+        b: [0.2, 0.9],
+    }];
+    // A preset can't hold Guided's guides: an edit an older release saved
+    // beside the photo can.
+    crate::catalog::legacy_sidecar::save(
+        &photo,
+        &guided,
+        &crate::export_settings::ExportOptions::default(),
+        dir.path(),
+    )
+    .unwrap();
+    let out = dir.path().join("guided.tif");
+    let options = Render {
+        input: photo,
+        output: out,
+        max_edge: 64,
+        ..Default::default()
+    };
+    let run = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &RawDefaults::default,
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    assert!(
+        run.err.contains("Guided Upright: draw two or more guides"),
+        "{}",
+        run.err
+    );
+}
+/// Guides corrected as nearly as they allow when `render --xmp` applies the
+/// XMP on the full decode say why, once: the export then has nothing left to
+/// measure.
+#[test]
+fn render_says_why_its_xmp_corrected_guides_only_partly() {
+    use crate::model::transform::{UprightGuide, UprightMode};
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let metadata = crate::photo::open(&photo, &crate::photo::LensProfiles::none())
+        .unwrap()
+        .metadata;
+    let mut guided = Recipe::for_metadata(&metadata);
+    guided.upright.mode = UprightMode::Guided;
+    let guide = |a, b| UprightGuide { a, b };
+    // Two that solve, and one too short to use.
+    guided.upright.guides = vec![
+        guide([0.2, 0.1], [0.27, 0.9]),
+        guide([0.8, 0.1], [0.73, 0.9]),
+        guide([0.5, 0.5], [0.5, 0.505]),
+    ];
+    crate::catalog::legacy_sidecar::save(
+        &photo,
+        &guided,
+        &crate::export_settings::ExportOptions::default(),
+        dir.path(),
+    )
+    .unwrap();
+    // Auto Settings measure the photo, so the XMP is applied on its decode.
+    let auto = dir.path().join("auto.xmp");
+    std::fs::write(
+        &auto,
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:PresetType="Normal" crs:Version="15.0" crs:AutoTone="True"><crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Auto</rdf:li></rdf:Alt></crs:Name></rdf:Description></rdf:RDF></x:xmpmeta>"#,
+    )
+    .unwrap();
+    let out = dir.path().join("guided.tif");
+    let options = Render {
+        input: photo,
+        output: out.clone(),
+        xmp: Some(auto),
+        max_edge: 64,
+        ..Default::default()
+    };
+    let run = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &RawDefaults::default,
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    let why = format!(
+        "{}: Guided Upright: a guide is too short to use; drag it longer",
+        out.display()
+    );
+    assert_eq!(run.err.matches(&why).count(), 1, "{}", run.err);
+}
+
+/// The command line reads the desktop's decode cache and adds no decode to
+/// it: a render keeps nothing of the photo there.
+#[test]
+fn a_render_adds_no_decode_to_the_desktops_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = chart(dir.path(), "chart.dng");
+    let cache = dir.path().join("cache");
+    let context = |gpu: bool| -> Result<Context> {
+        assert!(!gpu);
+        Ok(with_desktops_cache(
+            Context::builder(),
+            cache.clone(),
+            "test",
+            None,
+            Default::default(),
+        )
+        .build()?)
+    };
+    let options = Render {
+        input: photo,
+        output: dir.path().join("out.tif"),
+        auto: true,
+        ..Default::default()
+    };
+    let run = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context,
+                libraries: &Default::default(),
+                raw_defaults: &RawDefaults::default,
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    let decoded = std::fs::read_dir(cache.join("decoded")).map_or(0, |d| d.count());
+    assert_eq!(decoded, 0, "no decode kept");
+}
+
+/// A minimal 16×16 uncompressed Fujifilm DNG carrying an `Adobe\0MakN`
+/// `FUJIFILM` maker note with FilmMode `0x1401 = 0x0600` ("Classic Chrome").
+fn fujifilm_classic_chrome_dng() -> Vec<u8> {
+    let le16 = |v: u16| v.to_le_bytes().to_vec();
+    let le32 = |v: u32| v.to_le_bytes().to_vec();
+    let srational = |n: i32, d: i32| [n.to_le_bytes(), d.to_le_bytes()].concat();
+    let rational = |n: u32, d: u32| [n.to_le_bytes(), d.to_le_bytes()].concat();
+
+    // FUJIFILM maker note: 8-byte signature + u32 offset (12) + 1-entry IFD (0x1401 = 0x0600, SHORT).
+    let mut makn_body = b"FUJIFILM".to_vec();
+    makn_body.extend(le32(12));
+    makn_body.extend(le16(1));
+    makn_body.extend(le16(0x1401));
+    makn_body.extend(le16(3)); // SHORT
+    makn_body.extend(le32(1));
+    makn_body.extend(le16(0x0600)); // Classic Chrome
+    makn_body.extend(le16(0));
+    makn_body.extend(le32(0));
+
+    // Adobe DNGPrivateData record: "Adobe\0" + "MakN" + big-endian length +
+    // 6-byte Adobe MakN header ("II\0\0\0\0") + FUJIFILM maker note body.
+    let mut private = b"Adobe\0MakN".to_vec();
+    private.extend((makn_body.len() as u32 + 6).to_be_bytes());
+    private.extend(b"II\0\0\0\0");
+    private.extend(makn_body);
+
+    let (width, height) = (16u32, 16u32);
+    let strip = width * height * 2;
+    let color_matrix: Vec<u8> = [
+        10000, 0, 0, //
+        0, 10000, 0, //
+        0, 0, 10000,
+    ]
+    .into_iter()
+    .flat_map(|n| srational(n, 10000))
+    .collect();
+    let as_shot_neutral: Vec<u8> = [rational(1, 1), rational(1, 1), rational(1, 1)].concat();
+
+    let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+        (254, 4, 1, le32(0)),
+        (256, 4, 1, le32(width)),
+        (257, 4, 1, le32(height)),
+        (258, 3, 1, le16(16)),
+        (259, 3, 1, le16(1)),
+        (262, 3, 1, le16(32803)),
+        (271, 2, 9, b"FUJIFILM\0".to_vec()),
+        (272, 2, 5, b"X-T5\0".to_vec()),
+        (277, 3, 1, le16(1)),
+        (278, 4, 1, le32(height)),
+        (279, 4, 1, le32(strip)),
+        (33421, 3, 2, [le16(2), le16(2)].concat()),
+        (33422, 1, 4, vec![0, 1, 1, 2]),
+        (50706, 1, 4, vec![1, 4, 0, 0]),
+        (50721, 10, 9, color_matrix),
+        (50728, 5, 3, as_shot_neutral),
+        (50740, 1, private.len() as u32, private),
+        (50778, 3, 1, le16(21)),
+    ];
+    entries.sort_by_key(|e| e.0);
+    let ifd_at = 8u32;
+    let ifd_len = 2 + 12 * (entries.len() as u32 + 1) + 4;
+    let image_at = ifd_at + ifd_len;
+    let mut values_at = image_at + strip;
+    let mut f = b"II*\0".to_vec();
+    f.extend(le32(ifd_at));
+    f.extend(le16(entries.len() as u16 + 1));
+    let mut values: Vec<u8> = Vec::new();
+    let mut put = |f: &mut Vec<u8>, tag: u16, kind: u16, count: u32, v: &[u8]| {
+        f.extend(le16(tag));
+        f.extend(le16(kind));
+        f.extend(le32(count));
+        if v.len() <= 4 {
+            f.extend(v.iter().copied().chain([0; 4]).take(4));
+        } else {
+            f.extend(le32(values_at));
+            values.extend(v);
+            values_at += v.len() as u32;
+        }
+    };
+    for (tag, kind, count, v) in &entries {
+        if *tag == 279 {
+            put(&mut f, 273, 4, 1, &le32(image_at));
+        }
+        put(&mut f, *tag, *kind, *count, v);
+    }
+    f.extend(le32(0));
+    // Mid-grey pixels so the decoded image is non-degenerate.
+    for _ in 0..(width * height) {
+        f.extend(le16(8192));
+    }
+    f.extend(values);
+    f
+}
+
+/// `rawmakase render` maps desktop picture-style raw defaults through
+/// [`library_raw_defaults`] and applies a matching `(camera, style)` rule.
+#[test]
+fn render_applies_a_picture_style_raw_default_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let photo = dir.path().join("xt5.dng");
+    std::fs::write(&photo, fujifilm_classic_chrome_dng()).unwrap();
+    let preset = exposure_xmp(dir.path(), "Classic Chrome Boost.xmp", "+1.25");
+
+    let mut desktop = crate::raw_defaults::RawDefaults {
+        master: crate::raw_defaults::DefaultChoice::Adobe,
+        camera_overrides: false,
+        cameras: vec![],
+        styles: vec![],
+    };
+    desktop.set_style(
+        "Fujifilm X-T5",
+        "Classic Chrome",
+        crate::raw_defaults::DefaultChoice::Preset {
+            id: preset.to_string_lossy().into_owned(),
+            name: "Classic Chrome Boost".into(),
+        },
+    );
+    let mapped = library_raw_defaults(&desktop);
+    assert_eq!(mapped.styles.len(), 1);
+    assert_eq!(mapped.styles[0].style, "Classic Chrome");
+
+    let (exposure, first_run) = exposure_rendered(&photo, &mapped, |_| {});
+    assert!(first_run.err.is_empty(), "{}", first_run.err);
+    assert!((exposure - 1.25).abs() < 1e-4, "got {exposure}");
+
+    // Also check a DefaultChoice::Profile style rule maps and resolves.
+    let mut profile_desktop = crate::raw_defaults::RawDefaults::default();
+    profile_desktop.set_style(
+        "Fujifilm X-T5",
+        "Classic Chrome",
+        crate::raw_defaults::DefaultChoice::Profile {
+            name: crate::camera_profiles::open::STANDARD.into(),
+            uuid: None,
+        },
+    );
+    let profile_mapped = library_raw_defaults(&profile_desktop);
+    let recipe_path = dir.path().join("profile-recipe.json");
+    let options = Render {
+        input: photo,
+        output: dir.path().join("profile-out.tif"),
+        save_recipe: Some(recipe_path.clone()),
+        max_edge: 64,
+        ..Default::default()
+    };
+    let run = run(|console| {
+        render(
+            &options,
+            &Desktop {
+                context: &context_for,
+                libraries: &Default::default(),
+                raw_defaults: &|| profile_mapped.clone(),
+            },
+            Cancel::NEVER,
+            console,
+        )
+    });
+    assert!(run.result.is_ok(), "{:?}: {}", run.result, run.err);
+    assert!(run.err.is_empty(), "{}", run.err);
+    let saved = crate::presets::load_preset(&recipe_path).unwrap();
+    assert_eq!(
+        saved.recipe.profile.as_ref().map(|p| p.name.as_str()),
+        Some(crate::camera_profiles::open::STANDARD)
+    );
+}

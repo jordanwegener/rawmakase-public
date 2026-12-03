@@ -6,9 +6,11 @@
 //! and kept, within a budget, until it is shown. An offline photo shows its
 //! cached preview.
 use super::{Action, Library, thumbnails};
-use crate::app::design::{Tone, text};
-use crate::app::navigator::Zoom;
-use crate::app::theme;
+use crate::app::preferences::monitor::DisplayProfile;
+use crate::app::ui::design::text;
+use crate::app::ui::theme;
+use crate::app::view::backdrop::Backdrop;
+use crate::app::view::navigator::Zoom;
 use crate::app::worker::Latest;
 use crate::catalog::{Photo, PhotoId};
 use eframe::egui::{self, Color32, Vec2};
@@ -25,8 +27,9 @@ const EDGE_STEP: u32 = 512;
 /// Prepared neighbours kept, in bytes; the oldest go first.
 const PREFETCHED_BYTES: usize = 64 << 20;
 
-/// A preview as asked for: photo, file (photo ids can be reused) and edge.
-type Key = (PhotoId, PathBuf, u32);
+/// A preview as asked for: photo, file (photo ids can be reused), edge and
+/// the monitor profile it is converted to.
+type Key = (PhotoId, PathBuf, u32, DisplayProfile);
 
 struct Job {
     ticket: u64,
@@ -38,6 +41,7 @@ struct Job {
     /// For an offline RAW: the identity of its stored Standard preview, read
     /// from the preview cache instead of the file.
     stored: Option<String>,
+    display: DisplayProfile,
     cancel: Arc<AtomicBool>,
 }
 struct Done {
@@ -79,8 +83,17 @@ pub(super) struct Loupe {
     pub(super) view: Vec2,
     /// The zoom before the last click toggled it, and when, for a
     /// double-click to undo.
-    before_click: Option<(bool, f64, Option<PhotoId>)>,
+    before_click: Option<(Zoom, f64, Option<PhotoId>)>,
     pub state: State,
+    /// The photo's failure, until the Library says it in the top bar.
+    unreported: Option<String>,
+    /// The monitor profile the preview and the zoomed region are converted to.
+    display: DisplayProfile,
+    /// The file shown was saved again: made again, the one shown staying.
+    stale: bool,
+    /// Counts what voids the neighbours prepared ahead (a save, a reset), so
+    /// one prepared before is dropped when it comes.
+    ahead_generation: u64,
 }
 impl Loupe {
     pub(super) fn new(ctx: &egui::Context) -> Self {
@@ -103,9 +116,13 @@ impl Loupe {
                         Some(identity) => stored(&job.path, identity),
                         None => crate::raster::decode(&job.path),
                     };
-                    image.map(|image| Prepared {
-                        full: image.dimensions(),
-                        image: thumbnails::downscale(&image, job.edge),
+                    image.map(|image| {
+                        let mut shown = thumbnails::downscale(&image, job.edge);
+                        job.display.convert(&mut shown);
+                        Prepared {
+                            full: image.dimensions(),
+                            image: shown,
+                        }
                     })
                 }));
                 match prepared {
@@ -133,13 +150,23 @@ impl Loupe {
             view: Vec2::ZERO,
             before_click: None,
             state: State::Loading,
+            unreported: None,
+            display: DisplayProfile::default(),
+            stale: false,
+            ahead_generation: 0,
         }
+    }
+    /// A new request: the earlier one's result, and its failure not yet
+    /// said, are dropped.
+    fn next_ticket(&mut self) {
+        self.ticket += 1;
+        self.unreported = None;
     }
     /// Asks for `photo` at `edge` pixels, unless that is already on its way;
     /// from its stored preview with that identity when `stored` says so.
     fn request(&mut self, ctx: &egui::Context, photo: &Photo, edge: u32, stored: Option<String>) {
-        let wanted = key(photo, edge);
-        let asked = self.requested.as_ref() == Some(&wanted);
+        let wanted = key(photo, edge, &self.display);
+        let asked = self.requested.as_ref() == Some(&wanted) && !std::mem::take(&mut self.stale);
         if asked && self.state == State::Ready {
             return;
         }
@@ -148,7 +175,7 @@ impl Loupe {
         if let Some(at) = self.prefetched.iter().position(|(k, _)| *k == wanted) {
             let (_, prepared) = self.prefetched.remove(at).unwrap();
             self.cancel.store(true, Ordering::Relaxed);
-            self.ticket += 1;
+            self.next_ticket();
             self.requested = Some(wanted);
             self.show(ctx, prepared);
             return;
@@ -162,7 +189,7 @@ impl Loupe {
         // Moving on cancels the photo being prepared; its result is dropped.
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Default::default();
-        self.ticket += 1;
+        self.next_ticket();
         if !same_photo {
             self.texture = None;
             self.full = None;
@@ -174,12 +201,13 @@ impl Loupe {
             path: photo.path.clone(),
             edge,
             stored,
+            display: self.display.clone(),
             cancel: self.cancel.clone(),
         });
     }
     /// Prepares `photo`, the next one along, unless it is ready or on its way.
     fn prepare_ahead(&mut self, photo: &Photo, edge: u32) {
-        let wanted = key(photo, edge);
+        let wanted = key(photo, edge, &self.display);
         if self.ahead_requested.as_ref() == Some(&wanted)
             || self.prefetched.iter().any(|(k, _)| *k == wanted)
         {
@@ -189,11 +217,12 @@ impl Loupe {
         self.ahead_cancel = Default::default();
         self.ahead_requested = Some(wanted.clone());
         self.ahead.submit(Job {
-            ticket: 0,
+            ticket: self.ahead_generation,
             ahead: Some(wanted.clone()),
             path: photo.path.clone(),
             edge: wanted.2,
             stored: None,
+            display: self.display.clone(),
             cancel: self.ahead_cancel.clone(),
         });
     }
@@ -207,6 +236,30 @@ impl Loupe {
         ));
         self.state = State::Ready;
     }
+    /// The file at `path` was saved again: the preview of it shown is made
+    /// again, the one shown staying until then; one prepared ahead and the
+    /// zoomed region, decoded from the version before, go.
+    pub(super) fn renew(&mut self, path: &std::path::Path) {
+        self.prefetched.retain(|(key, _)| key.1 != path);
+        // A neighbour on its way, or come and not taken yet, may be of the
+        // version before: dropped, and prepared again.
+        self.ahead_cancel.store(true, Ordering::Relaxed);
+        self.ahead_requested = None;
+        self.ahead_generation += 1;
+        if self.requested.as_ref().is_some_and(|key| key.1 == path) {
+            self.stale = true;
+            self.regions.release();
+        }
+    }
+    /// Converts to `display` from now on: what was converted for another
+    /// goes, and the photo shown is asked for again.
+    pub(super) fn set_display(&mut self, display: DisplayProfile) {
+        if self.display != display {
+            self.display = display.clone();
+            self.regions.set_display(display);
+            self.reset();
+        }
+    }
     /// Lets go of what the Loupe's own preview holds, unless already idle.
     fn idle(&mut self) {
         if self.requested.is_some() || self.texture.is_some() || self.regions.region.is_some() {
@@ -218,17 +271,27 @@ impl Loupe {
         self.cancel.store(true, Ordering::Relaxed);
         self.ahead_cancel.store(true, Ordering::Relaxed);
         self.ahead_requested = None;
+        self.ahead_generation += 1;
         self.prefetched.clear();
         self.regions.release();
         self.requested = None;
         self.full = None;
         self.texture = None;
         self.state = State::Loading;
+        // A result on its way is the forgotten photo's.
+        self.next_ticket();
+    }
+    /// The photo's failure, once, for the top bar.
+    pub(super) fn take_failure(&mut self) -> Option<String> {
+        self.unreported.take()
     }
     fn poll(&mut self, ctx: &egui::Context) {
         self.regions.poll(ctx);
         while let Ok(done) = self.results.try_recv() {
             if let Some(key) = done.ahead {
+                if done.ticket != self.ahead_generation {
+                    continue;
+                }
                 if let Ok(image) = done.result {
                     self.prefetched.push_back((key, image));
                     let bytes = |p: &std::collections::VecDeque<(Key, Prepared)>| {
@@ -245,9 +308,17 @@ impl Loupe {
             }
             match done.result {
                 Ok(prepared) => self.show(ctx, prepared),
-                Err(e) => self.state = State::Failed(e),
+                Err(e) => {
+                    self.unreported = Some(e.clone());
+                    self.state = State::Failed(e);
+                }
             }
         }
+    }
+    /// Takes the results that have come in, as a frame does.
+    #[cfg(test)]
+    pub(super) fn poll_now(&mut self, ctx: &egui::Context) {
+        self.poll(ctx);
     }
     #[cfg(test)]
     pub(super) fn wait(&mut self, ctx: &egui::Context) {
@@ -267,6 +338,10 @@ impl Loupe {
         }
     }
     #[cfg(test)]
+    pub(super) fn texture(&self) -> Option<&egui::TextureHandle> {
+        self.texture.as_ref()
+    }
+    #[cfg(test)]
     pub(super) fn texture_size(&self) -> Option<[usize; 2]> {
         self.texture.as_ref().map(|t| t.size())
     }
@@ -274,8 +349,8 @@ impl Loupe {
 
 /// The stored Standard preview of an offline RAW, else its 1:1 preview.
 fn stored(path: &std::path::Path, identity: &str) -> anyhow::Result<image::RgbImage> {
-    use crate::catalog::preview_cache::{PreviewCache, PreviewKind};
-    let cache = PreviewCache::open(&PreviewCache::path())?;
+    use crate::catalog::preview_cache::PreviewKind;
+    let cache = crate::environment::previews().open()?;
     match cache.load_sized(path, identity, PreviewKind::Standard)? {
         Some(image) => Ok(image),
         None => cache
@@ -283,22 +358,46 @@ fn stored(path: &std::path::Path, identity: &str) -> anyhow::Result<image::RgbIm
             .ok_or_else(|| anyhow::anyhow!("No stored preview")),
     }
 }
-fn key(photo: &Photo, edge: u32) -> Key {
+/// The full size a zoomed photo is laid out at: its regions' once one is read,
+/// else the size read with its preview, which places it zoomed at once. An
+/// offline RAW's preview is its stored Standard one, smaller than the 1:1
+/// preview its regions come from, so only the regions' size counts for it.
+pub(super) fn zoomed_size(
+    regions: Option<[u32; 2]>,
+    preview: Option<(u32, u32)>,
+    available: bool,
+) -> Option<[u32; 2]> {
+    regions.or_else(|| preview.filter(|_| available).map(|(w, h)| [w, h]))
+}
+/// Whether a zoomed photo whose size [`zoomed_size`] doesn't know yet waits for
+/// it, drawing nothing, rather than showing at Fit: while its preview is
+/// `loading`, and for an offline RAW (not `available`) until its 1:1 preview
+/// is read, unless reading it `failed`, as when it has none.
+pub(super) fn awaits_size(loading: bool, available: bool, failed: bool) -> bool {
+    loading || !available && !failed
+}
+fn key(photo: &Photo, edge: u32, display: &DisplayProfile) -> Key {
     (
         photo.id,
         photo.path.clone(),
         edge.div_ceil(EDGE_STEP).max(1) * EDGE_STEP,
+        display.clone(),
     )
 }
 
 impl Library {
+    /// The size of the Loupe's own preview, for a test.
+    #[cfg(test)]
+    pub(in crate::app) fn loupe_texture_size_for_tests(&self) -> Option<[usize; 2]> {
+        self.loupe.texture_size()
+    }
     pub(crate) fn loupe_open(&self) -> bool {
         self.loupe.open
     }
     /// E, Return or a double-click: the active photo, large.
     pub(crate) fn open_loupe(&mut self) {
         if self.selection.active.is_none() {
-            self.select(self.visible.first().map(|i| self.session.photos[*i].id));
+            self.select(self.visible.first().map(|i| self.session.photos()[*i].id));
         }
         self.loupe.open = self.selection.active.is_some();
         if self.loupe.open {
@@ -336,7 +435,7 @@ impl Library {
     /// it has an edit of its own.
     pub(super) fn develops(&self, photo: &Photo) -> bool {
         crate::storage::is_raw(&photo.path)
-            || self.session.catalog.has_edit(photo.id).unwrap_or(false)
+            || self.session.catalog().has_edit(photo.id).unwrap_or(false)
     }
     /// The zoom level at which the photo in the Loupe's own view fits, for
     /// stepping through the levels from it.
@@ -363,10 +462,10 @@ impl Library {
         self.loupe.view
     }
     /// What the minimap shows for a photo in the Loupe's own view: its
-    /// preview, and the part in view when zoomed.
+    /// preview, and the part in view when zoomed and not all of it shows.
     pub(in crate::app) fn loupe_minimap(
         &self,
-    ) -> Option<(crate::app::navigator::Photo, Option<[f32; 4]>)> {
+    ) -> Option<(crate::app::view::navigator::Photo, Option<[f32; 4]>)> {
         let photo = self.selection.active.and_then(|id| self.photo(id))?;
         // The Loupe's own preview once it is this photo's; until then the
         // grid's.
@@ -388,17 +487,20 @@ impl Library {
             .region
             .as_ref()
             .filter(|_| self.loupe.regions.photo == Some(photo.id))
-            .map(|(_, rect)| *rect);
-        Some(((texture.id(), texture.size_vec2()), shown))
+            .map(|(_, rect)| *rect)
+            .filter(|[_, _, w, h]| *w < 1. || *h < 1.);
+        let photo =
+            crate::app::view::navigator::Photo::turned(texture.id(), texture.size_vec2(), 0);
+        Some((photo, shown))
     }
     /// A click in the Loupe toggled the zoom away from `before`.
-    pub(in crate::app) fn loupe_zoom_toggled(&mut self, before: bool) {
+    pub(in crate::app) fn loupe_zoom_toggled(&mut self, before: Zoom) {
         let at = self.ctx.input(|i| i.time);
         self.loupe.before_click = Some((before, at, self.selection.active));
     }
     /// A double-click: back to the grid, as in Lightroom. Returns the zoom
     /// from before its first click, which is undone.
-    pub(in crate::app) fn loupe_double_click(&mut self) -> Option<bool> {
+    pub(in crate::app) fn loupe_double_click(&mut self) -> Option<Zoom> {
         // Only a toggle by this double-click's own first click counts.
         let now = self.ctx.input(|i| i.time);
         let before = self
@@ -406,7 +508,7 @@ impl Library {
             .before_click
             .take()
             .filter(|(_, at, photo)| now - at < 1. && *photo == self.selection.active)
-            .map(|(on, ..)| on);
+            .map(|(zoom, ..)| zoom);
         self.close_loupe();
         before
     }
@@ -429,7 +531,8 @@ impl Library {
         &mut self,
         ui: &mut egui::Ui,
         zoom: &mut Zoom,
-        magnifier: Option<&mut crate::app::magnifier::Magnifier>,
+        magnifier: Option<&mut crate::app::view::magnifier::Magnifier>,
+        backdrop: Backdrop,
     ) -> Action {
         let palette = theme::palette(ui.ctx());
         self.loupe.poll(ui.ctx());
@@ -447,10 +550,17 @@ impl Library {
         }
         let (rect, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        ui.painter().rect_filled(rect, 0., palette.photo_backdrop());
+        ui.painter().rect_filled(rect, 0., backdrop.fill(&palette));
+        // A right click anywhere chooses the backdrop, on the photo too, as
+        // nothing else takes it there.
+        let action = crate::app::view::backdrop::menu(&response, backdrop)
+            .map_or(Action::None, Action::Backdrop);
         let ppp = ui.ctx().pixels_per_point();
         // The photo fits within the margin, as drawn below.
-        self.loupe.view = rect.shrink(crate::app::workspace::PHOTO_MARGIN).size() * ppp;
+        self.loupe.view = rect
+            .shrink(crate::app::shell::workspace::PHOTO_MARGIN)
+            .size()
+            * ppp;
         let available = self.is_available(&photo.path);
         let edge = (rect.width().max(rect.height()) * ppp) as u32;
         // An offline RAW with a stored Standard preview shows it.
@@ -478,8 +588,13 @@ impl Library {
         } else if self.loupe.requested.is_some() {
             self.loupe.reset();
         }
+        // Said once the photo shown is the one asked for: a failure of the
+        // photo stepped away from was dropped by the request above.
+        if let Some(e) = self.loupe.take_failure() {
+            self.messages.warn(format!("Preview unavailable: {e}"));
+        }
         self.request_previews(&photo, ui.ctx());
-        let inset = rect.shrink(crate::app::workspace::PHOTO_MARGIN);
+        let inset = rect.shrink(crate::app::shell::workspace::PHOTO_MARGIN);
         // Until its own preview is in, the grid's stands in, enlarged.
         let own = available
             || stored.is_some()
@@ -510,25 +625,26 @@ impl Library {
         let double = response.double_clicked() || response.triple_clicked();
         // An offline RAW zooms into its stored 1:1 preview.
         let zoomable = available || stored.is_some();
-        if response.clicked() && !double && zoomable && (zoom.on || on_photo) {
-            if let Some((pos, fit)) = response
-                .interact_pointer_pos()
-                .zip(fit)
-                .filter(|_| !zoom.on)
-            {
-                zoom.pan = [
-                    ((pos.x - fit.left()) / fit.width()).clamp(0., 1.),
-                    ((pos.y - fit.top()) / fit.height()).clamp(0., 1.),
-                ];
+        let context = crate::app::ui::widgets::context_clicked(&response);
+        if response.clicked() && !double && !context && zoomable && (zoom.on || on_photo) {
+            self.loupe_zoom_toggled(*zoom);
+            if zoom.on {
+                zoom.fit();
+            } else {
+                if let Some((pos, fit)) = response.interact_pointer_pos().zip(fit) {
+                    zoom.pan = [
+                        ((pos.x - fit.left()) / fit.width()).clamp(0., 1.),
+                        ((pos.y - fit.top()) / fit.height()).clamp(0., 1.),
+                    ];
+                }
+                zoom.on = true;
             }
-            self.loupe_zoom_toggled(zoom.on);
-            zoom.on = !zoom.on;
         }
         // As in Lightroom, a double-click goes back to the grid; its first
         // click's zoom is undone.
         if double {
-            if let Some(on) = self.loupe_double_click() {
-                zoom.on = on;
+            if let Some(before) = self.loupe_double_click() {
+                *zoom = before;
             }
             return Action::None;
         }
@@ -540,9 +656,13 @@ impl Library {
             self.loupe.regions.release();
         }
         let regions = &mut self.loupe.regions;
-        let full = regions
-            .full
-            .filter(|_| zoom.on && zoomable && regions.photo == Some(photo.id));
+        let own_region = regions.photo == Some(photo.id);
+        let full = zoomed_size(
+            regions.full.filter(|_| own_region),
+            self.loupe.full,
+            available,
+        )
+        .filter(|_| zoom.on && zoomable);
         let shown = match full {
             Some(full) => {
                 // `level` screen pixels per image pixel.
@@ -567,6 +687,18 @@ impl Library {
                     size,
                 ))
             }
+            // Zoomed in, nothing rather than the photo at Fit until its size is
+            // known.
+            None if zoom.on
+                && zoomable
+                && awaits_size(
+                    self.loupe.state == State::Loading,
+                    available,
+                    own_region && regions.error.is_some(),
+                ) =>
+            {
+                None
+            }
             None => fit,
         };
         if zoom.on && zoomable {
@@ -580,9 +712,13 @@ impl Library {
         let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
         if let (Some(texture), Some(at)) = (&texture, shown) {
             painter.image(texture.id(), at, uv, Color32::WHITE);
+            crate::app::shell::lights::light(ui.ctx(), at.intersect(rect));
+        } else {
+            // No preview yet to size the photo by: the view stays lit.
+            crate::app::shell::lights::light(ui.ctx(), inset);
         }
         // The zoomed region over the enlarged Fit preview.
-        if let (Some(at), true) = (shown, full.is_some())
+        if let (Some(at), true) = (shown, full.is_some() && own_region)
             && let Some((region, [x, y, w, h])) = &regions.region
         {
             let place = egui::Rect::from_min_size(
@@ -604,7 +740,8 @@ impl Library {
                 .filter(|_| regions.photo == Some(photo.id))
                 .or(self.loupe.full.map(|(w, h)| [w, h]));
             if let Some(size) = size
-                && let Some(aim) = crate::app::magnifier::Aim::new(pos, fitted, size, level, ppp)
+                && let Some(aim) =
+                    crate::app::view::magnifier::Aim::new(pos, fitted, size, level, ppp)
             {
                 let [x, y, w, h] = aim.region(size);
                 let centre = [
@@ -620,10 +757,12 @@ impl Library {
                     .filter(|_| regions.photo == Some(photo.id))
                     .map(|(t, [rx, ry, rw, rh])| (t.id(), [rx * fw, ry * fh, rw * fw, rh * fh]));
                 let preview = texture.as_ref().map(|t| t.id());
-                crate::app::magnifier::paint_lens(ui, pos, &aim, level, sharp, preview, size);
+                crate::app::view::magnifier::paint_lens(ui, pos, &aim, level, sharp, preview, size);
             }
         }
-        if zoom.on && zoomable {
+        let pannable = shown
+            .is_some_and(|at| at.width() > rect.width() + 0.5 || at.height() > rect.height() + 0.5);
+        if zoom.on && zoomable && pannable {
             ui.ctx().set_cursor_icon(if response.dragged() {
                 egui::CursorIcon::Grabbing
             } else {
@@ -646,8 +785,8 @@ impl Library {
             ),
             _ if zoom.on && (self.loupe.regions.pending || full.is_none()) => "Loading…".into(),
             (State::Loading, ..) => "Loading…".into(),
-            (State::Ready, ..) => String::new(),
-            (State::Failed(e), ..) => format!("Preview unavailable: {e}"),
+            // A failure is said in the top bar.
+            (State::Ready | State::Failed(_), ..) => String::new(),
         };
         if !note.is_empty() {
             ui.painter().text(
@@ -655,10 +794,10 @@ impl Library {
                 egui::Align2::LEFT_BOTTOM,
                 note,
                 egui::FontId::proportional(text::SMALL),
-                palette.tone(Tone::LABEL),
+                backdrop.text(&palette, crate::app::ui::design::Tone::LABEL),
             );
         }
         self.loupe_overlay(ui.painter(), rect);
-        Action::None
+        action
     }
 }

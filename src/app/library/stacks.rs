@@ -11,8 +11,8 @@
 //! Each change of stacks is one undoable command; collapsing and expanding
 //! are a view, saved with the catalog, which Undo leaves alone.
 use super::{Library, Place};
-use crate::app::design::{self, Tone, button, inset, space, text};
-use crate::app::widgets::{self, plural};
+use crate::app::ui::design::{self, Tone, button, inset, space, text};
+use crate::app::ui::widgets::{self, plural};
 use crate::catalog::{
     BurstCandidate, Photo, PhotoId, SavedSequence, StackChange, StackId, StackState, StacksChanged,
 };
@@ -171,7 +171,7 @@ impl Library {
         };
         let mut members: Vec<&Photo> = self
             .session
-            .photos
+            .photos()
             .iter()
             .filter(|p| p.folder == photo.folder && p.stack.is_some_and(|s| s.id == place.id))
             .collect();
@@ -307,7 +307,7 @@ impl Library {
             StackAction::CollapseAll | StackAction::ExpandAll => {
                 let mut ids: Vec<StackId> = self
                     .session
-                    .photos
+                    .photos()
                     .iter()
                     .filter_map(|p| p.stack.map(|s| s.id))
                     .collect();
@@ -329,7 +329,7 @@ impl Library {
         }
         let StacksChanged { before, after } = committed.value;
         self.stack_done.push(StackCommand {
-            sequence: crate::edit_session::sequence(),
+            sequence: crate::app::shell::undo::sequence(),
             before,
             after,
             place_before,
@@ -337,6 +337,29 @@ impl Library {
             summary,
         });
         Ok(())
+    }
+    /// Stacks `photo`, made from `sources` (Merge to HDR's DNG, Edit In's
+    /// TIFF), on top of those of its `sources` still in its folder, as one
+    /// command Undo takes back (`StackChange::Join`) and History names
+    /// `summary`; false, changing nothing, when none is.
+    pub(in crate::app) fn stack_merge(
+        &mut self,
+        photo: PhotoId,
+        sources: Vec<PhotoId>,
+        summary: &str,
+    ) -> Result<bool> {
+        let Some(folder) = self.photo(photo).map(|p| p.folder) else {
+            anyhow::bail!("it isn't in the catalog");
+        };
+        let with: Vec<PhotoId> = sources
+            .into_iter()
+            .filter(|id| *id != photo && self.photo(*id).is_some_and(|p| p.folder == folder))
+            .collect();
+        if with.is_empty() {
+            return Ok(false);
+        }
+        self.record_stacks(summary.into(), StackChange::Join { photo, with })?;
+        Ok(true)
     }
     /// Puts stacks back as `state` has them, for Undo and Redo.
     pub(in crate::app) fn restore_stacks(&mut self, state: &StackState) -> Result<()> {
@@ -386,7 +409,7 @@ impl Library {
             let shown = self
                 .visible
                 .iter()
-                .map(|i| &self.session.photos[*i])
+                .map(|i| &self.session.photos()[*i])
                 .find(|p| p.folder == folder && p.stack.is_some_and(|s| s.id == stack))
                 .map(|p| p.id);
             if let Some(id) = shown {
@@ -400,7 +423,7 @@ impl Library {
     fn auto_stack_photos(&self) -> Vec<&Photo> {
         let available = |path: &std::path::Path| self.is_available(path);
         self.session
-            .photos
+            .photos()
             .iter()
             .filter(|p| p.stack.is_none() && self.filters.source_holds(p, available))
             .collect()
@@ -463,7 +486,7 @@ impl Library {
             return false;
         }
         if sequences.read.is_none() {
-            let mut stored = match self.session.catalog.sequences() {
+            let mut stored = match self.session.catalog().sequences() {
                 Ok(stored) => stored,
                 Err(e) => {
                     self.messages
@@ -518,7 +541,7 @@ impl Library {
             known.insert(id, sequence);
         }
         if !save.is_empty()
-            && let Err(e) = self.session.catalog.save_sequences(&save)
+            && let Err(e) = self.session.save_sequences(&save)
         {
             // Still used while the window is open; read again next time.
             self.messages
@@ -532,7 +555,7 @@ impl Library {
         let Some(mut dialog) = self.auto_stack.take() else {
             return;
         };
-        let palette = crate::app::theme::palette(ctx);
+        let palette = crate::app::ui::theme::palette(ctx);
         self.read_sequences(&mut dialog);
         let stacks = self.auto_stacks_of(&dialog);
         let photos: usize = stacks.iter().map(Vec::len).sum();
@@ -541,6 +564,7 @@ impl Library {
         let response = egui::Modal::new(egui::Id::new("auto-stack"))
             .frame(widgets::modal_frame(&palette).inner_margin(design::margin_same(inset::DIALOG)))
             .show(ctx, |ui| {
+                crate::app::ui::widgets::name_dialog(ui, "Auto-Stack by Capture Time");
                 ui.set_width(380.);
                 ui.label(
                     egui::RichText::new("Auto-Stack by Capture Time")
@@ -559,12 +583,15 @@ impl Library {
                 ui.add_space(space::M);
                 ui.horizontal(|ui| {
                     ui.label("Time Between Stacks");
-                    ui.add(
-                        egui::Slider::new(&mut dialog.seconds, 0.0..=MOST_SECONDS)
-                            .logarithmic(true)
-                            .smallest_positive(1.)
-                            .custom_formatter(|s, _| duration(s))
-                            .custom_parser(parse_duration),
+                    crate::app::ui::widgets::named(
+                        ui.add(
+                            egui::Slider::new(&mut dialog.seconds, 0.0..=MOST_SECONDS)
+                                .logarithmic(true)
+                                .smallest_positive(1.)
+                                .custom_formatter(|s, _| duration(s))
+                                .custom_parser(parse_duration),
+                        ),
+                        "Time Between Stacks",
                     );
                 });
                 ui.add_space(space::S);

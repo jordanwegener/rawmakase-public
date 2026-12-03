@@ -46,12 +46,12 @@ use super::plan::{self, Folders, occupied, shared};
 use super::proof::{self, Proof, Proofs};
 use super::recover::NOT_BACK;
 use super::{Trash, TrashError};
+use crate::fsops::{ContentHash, CopyError, EntryKind, FileId, FsError};
 use crate::storage::Identity;
-use crate::storage::fsops::{ContentHash, CopyError, EntryKind, FileId, FsError};
 use anyhow::{Context, Result};
+use rawmakase_cancel::Cancel;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What copying needs of a run or a recovery.
 pub(super) struct Cx<'a> {
@@ -185,7 +185,7 @@ pub(super) fn run(
     catalog: &mut Catalog,
     item: &plan::Item,
     id: OperationId,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     let temps = item.copy.as_ref().map_or(&[][..], |c| &c.temps[..]);
     for (ordinal, m) in item.members.iter().enumerate() {
@@ -231,7 +231,7 @@ fn copy_one(
     m: &journal::NewMember,
     (temp, to): (&Path, &Path),
     proofs: Proofs,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<(), Failed> {
     let disk = cx.disk;
     let (temp, made) = write(
@@ -283,13 +283,13 @@ pub(super) fn write(
     (source, source_id, identity): (&Path, FileId, &Identity),
     temp: &Path,
     proofs: Proofs,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<(PathBuf, FileId), Failed> {
     let disk = cx.disk;
     let journal = |catalog: &mut Catalog, f: &dyn Fn(&mut Write<'_>) -> Result<()>| {
         catalog.db.write(|w| f(w)).map_err(Failed::Journal)
     };
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return Err(Problem::Stopped.into());
     }
     // 1. Made where nothing is; what a crash leaves before it is journalled
@@ -333,9 +333,7 @@ pub(super) fn write(
     })?;
     // 2. Copied, durable, with the original's time.
     let content = disk
-        .copy_into(source, &temp, &mut into, &mut |_| {
-            !cancel.load(Ordering::Relaxed)
-        })
+        .copy_into(source, &temp, &mut into, &mut |_| !cancel.is_cancelled())
         .map_err(|e| match e {
             CopyError::Stopped => Problem::Stopped,
             CopyError::NotTheFile => Problem::Disk(e.to_string()),
@@ -385,7 +383,7 @@ pub(super) fn original_here(disk: &dyn Disk, m: &Member) -> bool {
 
 /// [`original_here`], as `proof` says: by its exact name alone where file
 /// ids don't stay.
-fn original_proven(disk: &dyn Disk, m: &Member, proof: Proof) -> bool {
+pub(super) fn original_proven(disk: &dyn Disk, m: &Member, proof: Proof) -> bool {
     let here = match (proof, m.id) {
         (Proof::Ids, Some(id)) => presence(disk, &m.source, id) == Presence::Here,
         (Proof::Ids, None) => false,
@@ -533,7 +531,7 @@ fn commit(w: &mut Write<'_>, cx: &Cx<'_>, item: &Item) -> Result<Option<String>>
     Ok(None)
 }
 
-fn name(path: &Path) -> String {
+pub(super) fn name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
         .to_string_lossy()
@@ -671,16 +669,24 @@ fn originals(disk: &dyn Disk, item: &Item, rule: Originals) -> bool {
 /// decided first (`restoring`), then each member's copies discarded; it
 /// ends `no_change`, or stays being put back when a copy can't be.
 pub(super) fn undo(cx: &Cx<'_>, catalog: &mut Catalog, id: OperationId, why: &str) -> Result<()> {
-    undo_as(cx, catalog, id, why, Originals::AsCopied)
+    undo_as(cx, catalog, id, why, Originals::AsCopied, discard)
 }
 
-/// [`undo`], the originals held to `rule`.
-fn undo_as(
+/// Removes an item's copies, the originals held to the given rule, and
+/// returns why not, unless every one is gone: [`discard`] for a photo's copy,
+/// [`tree_copy`](super::tree_copy)'s for a folder's.
+pub(super) type Discard =
+    fn(&Cx<'_>, &mut Catalog, &Item, Originals) -> Result<Option<&'static str>>;
+
+/// [`undo`], the originals held to `rule` and the copies removed by
+/// `discard`. A photo's copy and a folder's are undone alike.
+pub(super) fn undo_as(
     cx: &Cx<'_>,
     catalog: &mut Catalog,
     id: OperationId,
     why: &str,
     rule: Originals,
+    discard: Discard,
 ) -> Result<()> {
     catalog
         .db
@@ -696,7 +702,7 @@ fn undo_as(
 }
 
 /// Where a member's partial copy is.
-enum Partial {
+pub(super) enum Partial {
     /// Not there.
     Gone,
     /// There, at this name, and proven this run's.
@@ -709,7 +715,7 @@ enum Partial {
 /// spell it otherwise than it was given): by its journalled file object
 /// ([`copy_at`]); or, made but not journalled yet, the one such name, only
 /// while it is an empty plain file.
-fn partial(disk: &dyn Disk, m: &Member, temp: &Path, proofs: Proofs) -> Partial {
+pub(super) fn partial(disk: &dyn Disk, m: &Member, temp: &Path, proofs: Proofs) -> Partial {
     if proofs.copies == Proof::Names {
         return partial_named(disk, m, temp, proofs.since);
     }
@@ -772,7 +778,7 @@ fn partial_named(disk: &dyn Disk, m: &Member, temp: &Path, since: i64) -> Partia
 /// `proofs` says: by its file object ([`copy_at`]), or where names prove it
 /// by the name alone, holding the bytes copied. `Some(None)` when it isn't
 /// there, `None` when that can't be told.
-fn complete_at(
+pub(super) fn complete_at(
     disk: &dyn Disk,
     at: &Path,
     copy: &CopyRecord,
@@ -1021,5 +1027,5 @@ pub(super) fn decide(
             .write(|w| journal::set_state(w, id, left, Some(why)));
     }
     let why = item.error.as_deref().unwrap_or("it was interrupted");
-    undo_as(cx, catalog, id, why, rule)
+    undo_as(cx, catalog, id, why, rule, discard)
 }

@@ -1,5 +1,6 @@
 use super::digest::{
-    BACKGROUND_TABLES, PHOTO_TABLES, USER_COLUMNS, every_family, family, placement, user_state,
+    BACKGROUND_TABLES, FILLED_IN_ON_OPEN, PHOTO_TABLES, UNHASHED_PHOTO_TABLES, USER_COLUMNS,
+    every_family, family, placement, user_state,
 };
 use crate::catalog::Catalog;
 use anyhow::Result;
@@ -23,10 +24,17 @@ fn family_tables_cover_the_schema() {
             tables.push(table.clone());
         }
     }
-    let mut listed: Vec<String> = PHOTO_TABLES.iter().map(|(t, ..)| t.to_string()).collect();
+    let mut listed: Vec<String> = PHOTO_TABLES
+        .iter()
+        .map(|(t, ..)| t.to_string())
+        .chain(UNHASHED_PHOTO_TABLES.iter().map(|t| (*t).to_string()))
+        .collect();
     tables.sort();
     listed.sort();
     assert_eq!(listed, tables);
+    for unhashed in UNHASHED_PHOTO_TABLES {
+        assert!(!PHOTO_TABLES.iter().any(|(t, ..)| *t == unhashed));
+    }
 }
 
 #[test]
@@ -55,7 +63,10 @@ fn a_familys_digest_changes_with_any_of_its_rows() -> Result<()> {
     let copied = digest(&cat, a);
     assert_ne!(copied, tagged);
     cat.set_copy_name(copy, "Renamed")?;
-    assert_ne!(digest(&cat, a), copied);
+    let renamed = digest(&cat, a);
+    assert_ne!(renamed, copied);
+    cat.set_note(&[copy], "A note")?;
+    assert_ne!(digest(&cat, a), renamed);
     assert!(family(&cat.db, crate::catalog::PhotoId(9999))?.is_none());
     // Read a table at a time, every family's is the same.
     let every = every_family(&cat.db)?;
@@ -98,7 +109,7 @@ fn user_state_covers_the_photo_columns() {
         .collect();
     read.sort();
     assert_eq!(read, covered);
-    for table in BACKGROUND_TABLES {
+    for table in BACKGROUND_TABLES.into_iter().chain([FILLED_IN_ON_OPEN]) {
         assert!(PHOTO_TABLES.iter().any(|(t, ..)| *t == table));
     }
 }
@@ -144,9 +155,10 @@ fn placement_and_user_state_change_apart() -> Result<()> {
 mod scenarios {
     use super::super::{Accepted, Applied, SyncPlan, SyncScope, scan};
     use crate::catalog::{Catalog, FolderId, PhotoId, ReadChecksum};
-    use crate::storage::{ChecksumRead, FileChecksum};
+    use crate::storage::{ChecksumRead, FileChecksum, Identity};
     use crate::{export_settings::ExportOptions, model::recipe::Recipe};
     use anyhow::Result;
+    use rawmakase_cancel::Cancel;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicBool;
 
@@ -233,7 +245,7 @@ mod scenarios {
         }
         fn plan_with(&self, scope: SyncScope, online: &dyn Fn(&Path) -> bool) -> Result<SyncPlan> {
             let inputs = self.cat.sync_inputs(scope)?;
-            scan(&inputs, online, &AtomicBool::new(false), &|_| {})
+            scan(&inputs, online, Cancel::NEVER, &|_| {})
         }
         fn apply(&mut self, plan: &SyncPlan, accepted: &Accepted) -> Result<Applied> {
             self.cat
@@ -248,6 +260,7 @@ mod scenarios {
             self.cat.save_edit(
                 id,
                 &path,
+                &crate::storage::Identity::read(&path)?,
                 &recipe,
                 &ExportOptions::default(),
                 crate::catalog::HistoryUpdate::Keep,
@@ -269,6 +282,30 @@ mod scenarios {
     }
 
     #[test]
+    fn synchronized_photos_keep_the_name_and_size_they_were_added_with() -> Result<()> {
+        let mut f = fixture()?;
+        let new = f.root.join("Lisbon/IMG_2000.dng");
+        std::fs::write(&new, b"synthetic raw, synchronized")?;
+        let plan = f.plan(SyncScope::All)?;
+        let applied = f.apply(&plan, &plan.default_accepted())?;
+        assert_eq!(applied.added, 1);
+        let id = f.id("IMG_2000.dng");
+        assert_eq!(
+            f.cat.import_facts(id)?,
+            Some(("IMG_2000.dng".into(), None, Some(27), false))
+        );
+        // Renamed outside RAWmakase and found again: still the name it had.
+        let old = f.id("IMG_1001.dng");
+        let to = f.root.join("Lisbon/keep-01.dng");
+        copy_then_delete(&f.root.join("Lisbon/IMG_1001.dng"), &to)?;
+        let plan = f.plan(SyncScope::All)?;
+        f.apply(&plan, &plan.default_accepted())?;
+        assert_eq!(f.path_of(old), to);
+        assert_eq!(f.cat.import_facts(old)?.unwrap().0, "IMG_1001.dng");
+        Ok(())
+    }
+
+    #[test]
     fn a_photo_renamed_into_a_new_folder_keeps_its_rating_keywords_and_edit() -> Result<()> {
         let mut f = fixture()?;
         let id = f.id("IMG_1001.dng");
@@ -285,12 +322,46 @@ mod scenarios {
         assert_eq!((applied.moved, applied.protected), (vec![id], vec![]));
         assert_eq!(f.path_of(id), to);
         let photo = f.cat.photos()?.into_iter().find(|p| p.id == id).unwrap();
-        assert_eq!((photo.rating, photo.keywords.as_str()), (3, "Trip"));
+        assert_eq!(
+            (photo.rating, photo.keywords.as_slice()),
+            (3, &["Trip".to_string()][..])
+        );
         // The edit opens at the new path, its identity refreshed.
         assert_eq!(f.cat.load_edit(id, &to)?.unwrap().recipe, recipe);
         // A second sync finds nothing to do.
         let again = f.plan(SyncScope::All)?;
         assert!(again.moves.is_empty() && again.additions.is_empty() && again.missing.is_empty());
+        Ok(())
+    }
+
+    /// A photo Synchronize finds moved, as a version of its file other than
+    /// the one its editable preview was built from, puts the copy out of date;
+    /// a photo found moved as the same file keeps its copy.
+    #[test]
+    fn a_photo_moved_as_another_version_puts_its_editable_preview_out_of_date() -> Result<()> {
+        let mut f = fixture()?;
+        let (a, b) = (f.id("IMG_1001.dng"), f.id("IMG_1002.dng"));
+        // `a`'s copy is of an earlier version of its file.
+        let now = Identity::read(&f.path_of(a))?;
+        let earlier = Identity {
+            size: now.size + 1,
+            ..now
+        };
+        f.cat.record_editable_preview(a, &earlier)?;
+        f.cat
+            .record_editable_preview(b, &Identity::read(&f.path_of(b))?)?;
+        for name in ["IMG_1001.dng", "IMG_1002.dng"] {
+            copy_then_delete(
+                &f.root.join("Lisbon").join(name),
+                &f.root.join("Lisbon/selects").join(name),
+            )?;
+        }
+        let plan = f.plan(SyncScope::Folder(f.folder("Lisbon")))?;
+        assert_eq!(plan.moves.len(), 2);
+        let applied = f.apply(&plan, &plan.default_accepted())?;
+        assert_eq!(applied.moved.len(), 2);
+        assert!(f.cat.editable_preview(a)?.unwrap().out_of_date);
+        assert!(!f.cat.editable_preview(b)?.unwrap().out_of_date);
         Ok(())
     }
 
@@ -415,8 +486,9 @@ mod scenarios {
         };
         f.apply(&plan, &accepted)?;
         assert_eq!(f.path_of(id), to);
-        // Not verified: the edit stays bound to the file it was saved for.
-        assert!(f.cat.load_edit(id, &to).is_err());
+        // Not verified, but the same photo (`Identity::same_photo`): its edit
+        // still applies, whatever the copy's modification time.
+        assert!(f.cat.load_edit(id, &to)?.is_some());
         Ok(())
     }
 
@@ -425,14 +497,12 @@ mod scenarios {
         let mut f = fixture()?;
         let id = f.id("IMG_1001.dng");
         f.edit(id)?;
-        // The file changed after the edit was saved; the checksum is of the
-        // new version.
+        // The file's bytes changed after the edit was saved; the checksum is
+        // of the new version.
         let from = f.root.join("Lisbon/IMG_1001.dng");
-        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
-        std::fs::File::options()
-            .write(true)
-            .open(&from)?
-            .set_modified(later)?;
+        let mut bytes = std::fs::read(&from)?;
+        bytes[16] ^= 0xff;
+        std::fs::write(&from, bytes)?;
         f.checksum_all()?;
         let to = f.root.join("Lisbon/moved.dng");
         copy_then_delete(&from, &to)?;
@@ -619,6 +689,107 @@ mod scenarios {
         Ok(())
     }
 
+    /// Issue #941: a root stored under another spelling of its path than
+    /// the disk's own, as a Lightroom catalog or an earlier release may have
+    /// it. Here that is a symbolic link; on Windows, the path without the
+    /// `\\?\` prefix that the disk's own spelling has.
+    #[test]
+    fn a_root_stored_under_another_spelling_gets_its_new_and_moved_photos() -> Result<()> {
+        let mut f = fixture()?;
+        #[cfg(unix)]
+        let spelled = {
+            let link = f._dir.path().join("link");
+            std::os::unix::fs::symlink(&f.root, &link)?;
+            link
+        };
+        #[cfg(windows)]
+        let spelled = PathBuf::from(
+            f.root
+                .to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .expect("a canonical path")
+                .to_string(),
+        );
+        assert_ne!(spelled, f.root);
+        f.cat.db_for_tests().execute(
+            "UPDATE roots SET original_path=?",
+            [spelled.to_string_lossy()],
+        )?;
+        let moved = f.id("IMG_2001.dng");
+        copy_then_delete(
+            &f.root.join("Porto/IMG_2001.dng"),
+            &f.root.join("Lisbon/IMG_2001.dng"),
+        )?;
+        std::fs::write(f.root.join("Lisbon/IMG_1003.dng"), bytes(7))?;
+        std::fs::create_dir(f.root.join("Lisbon/new"))?;
+        std::fs::write(f.root.join("Lisbon/new/IMG_3001.dng"), bytes(8))?;
+        let plan = f.plan(SyncScope::All)?;
+        assert!(plan.not_checked.is_empty(), "{:?}", plan.not_checked);
+        assert_eq!(plan.additions.len(), 2, "{:?}", plan.additions);
+        let applied = f.apply(&plan, &plan.default_accepted())?;
+        assert!(applied.skipped.is_empty(), "{:?}", applied.skipped);
+        assert_eq!((applied.added, applied.moved), (2, vec![moved]));
+        assert_eq!(f.path_of(moved), spelled.join("Lisbon/IMG_2001.dng"));
+        assert_eq!(
+            f.path_of(f.id("IMG_3001.dng")),
+            spelled.join("Lisbon/new/IMG_3001.dng")
+        );
+        Ok(())
+    }
+
+    /// A directory spelled through the root's stored link, below a folder
+    /// located apart at the link's target, goes to that folder: the more
+    /// specific location wins whichever spelling matched.
+    #[cfg(unix)]
+    #[test]
+    fn a_location_found_only_as_the_disk_spells_it_still_wins() -> Result<()> {
+        use crate::catalog::ingest::{Matched, Matcher, Place};
+        let mut f = fixture()?;
+        let link = f._dir.path().join("link");
+        std::os::unix::fs::symlink(&f.root, &link)?;
+        std::fs::create_dir_all(f.root.join("Other/new"))?;
+        let porto = f.folder("Porto");
+        f.cat.relink_folder(porto, &f.root.join("Other"))?;
+        f.cat
+            .db_for_tests()
+            .execute("UPDATE roots SET original_path=?", [link.to_string_lossy()])?;
+        let directory = link.join("Other/new");
+        let placed = Matcher::new(&f.cat)?.place(&directory, &directory, &[]);
+        assert!(
+            matches!(&placed, Matched::Place(Place::Folder(_, logical)) if logical == "Porto/new"),
+            "{}",
+            match placed {
+                Matched::Place(Place::Folder(_, l)) => l,
+                _ => "not a folder".into(),
+            }
+        );
+        Ok(())
+    }
+
+    /// A catalog folder reached through a symbolic link keeps the photos
+    /// synchronized into it: the folder is the one the catalog names, not
+    /// the one the link points to.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_photo_in_a_folder_behind_a_link_joins_that_folder() -> Result<()> {
+        let mut f = fixture()?;
+        let old = f.id("IMG_1001.dng");
+        std::fs::rename(f.root.join("Lisbon"), f.root.join("Actual"))?;
+        std::os::unix::fs::symlink(f.root.join("Actual"), f.root.join("Lisbon"))?;
+        std::fs::write(f.root.join("Lisbon/IMG_1003.dng"), bytes(7))?;
+        let lisbon = f.folder("Lisbon");
+        let plan = f.plan(SyncScope::Folder(lisbon))?;
+        assert_eq!(plan.additions.len(), 1, "{:?}", plan.additions);
+        let applied = f.apply(&plan, &plan.default_accepted())?;
+        assert!(applied.skipped.is_empty(), "{:?}", applied.skipped);
+        assert_eq!(applied.added, 1);
+        let photos = f.cat.photos()?;
+        let folder_of = |id| photos.iter().find(|p| p.id == id).unwrap().folder;
+        assert_eq!(folder_of(f.id("IMG_1003.dng")), lisbon);
+        assert_eq!(folder_of(old), lisbon);
+        Ok(())
+    }
+
     #[test]
     fn a_checksum_replaced_after_the_scan_skips_the_move() -> Result<()> {
         let mut f = fixture()?;
@@ -801,10 +972,167 @@ mod scenarios {
         std::fs::write(f.root.join("Lisbon/new.dng"), bytes(81))?;
         let inputs = f.cat.sync_inputs(SyncScope::All)?;
         let cancel = AtomicBool::new(false);
-        let stopped = scan(&inputs, &|_| true, &cancel, &|_| {
+        let stopped = scan(&inputs, &|_| true, Cancel::new(&cancel), &|_| {
             cancel.store(true, std::sync::atomic::Ordering::Relaxed)
         });
-        assert!(stopped.is_err());
+        let stopped = stopped.unwrap_err();
+        // A stop the caller asked for, not a failure, and worded as it was.
+        assert!(stopped.is::<rawmakase_cancel::Cancelled>(), "{stopped:#}");
+        assert_eq!(format!("{stopped:#}"), "Synchronization stopped");
+        Ok(())
+    }
+
+    #[test]
+    fn present_photos_are_read_only_for_unknown_files_of_their_size() -> Result<()> {
+        let f = fixture()?;
+        f.cat
+            .db_for_tests()
+            .execute_batch("DELETE FROM photo_checksums")?;
+        // An unknown file no present photo shares a size with reads none.
+        std::fs::write(f.root.join("Lisbon/small.dng"), b"synthetic, small")?;
+        let _ = super::super::scan::take_present_reads();
+        let plan = f.plan(SyncScope::All)?;
+        assert!(super::super::scan::take_present_reads().is_empty());
+        assert_eq!(plan.additions.len(), 1);
+        assert!(plan.additions[0].copy_of.is_empty());
+        // A copy of one, the size of all three, reads each of them once.
+        let copy = f.root.join("Porto/copy.dng");
+        std::fs::copy(f.root.join("Lisbon/IMG_1002.dng"), &copy)?;
+        std::fs::write(f.root.join("Porto/other.dng"), bytes(82))?;
+        let plan = f.plan(SyncScope::All)?;
+        let mut read = super::super::scan::take_present_reads();
+        read.sort();
+        let mut expected = ["IMG_1001.dng", "IMG_1002.dng", "IMG_2001.dng"].map(|n| f.id(n));
+        expected.sort();
+        assert_eq!(read, expected);
+        let copied = plan.additions.iter().find(|a| a.file == copy).unwrap();
+        assert_eq!(copied.copy_of, [f.id("IMG_1002.dng")]);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_present_photo_that_cannot_be_read_is_tried_once_per_scan() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let f = fixture()?;
+        f.cat
+            .db_for_tests()
+            .execute_batch("DELETE FROM photo_checksums")?;
+        let unreadable = f.root.join("Lisbon/IMG_1001.dng");
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::File::open(&unreadable).is_ok() {
+            // Running as root: permissions don't stop the read.
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644))?;
+            return Ok(());
+        }
+        // Three unknown files of the photos' size, none a copy.
+        for seed in [81, 82, 83] {
+            std::fs::write(f.root.join(format!("Porto/new-{seed}.dng")), bytes(seed))?;
+        }
+        let _ = super::super::scan::take_present_reads();
+        let plan = f.plan(SyncScope::All);
+        let read = super::super::scan::take_present_reads();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644))?;
+        let plan = plan?;
+        let id = f.id("IMG_1001.dng");
+        assert_eq!(read.iter().filter(|r| **r == id).count(), 1, "{read:?}");
+        assert_eq!(read.len(), 3, "{read:?}");
+        assert!(plan.not_checked.is_empty(), "{:?}", plan.not_checked);
+        assert_eq!(plan.additions.len(), 3);
+        assert!(plan.additions.iter().all(|a| a.copy_of.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_stale_checksum_does_not_match_copies_of_the_old_bytes() -> Result<()> {
+        let f = fixture()?;
+        // The photo's file is replaced by one of another size; the checksum
+        // on record still describes the old bytes.
+        let replaced = f.root.join("Lisbon/IMG_1001.dng");
+        std::fs::write(&replaced, &bytes(9)[..100_000])?;
+        std::fs::write(f.root.join("Lisbon/old_copy_1.dng"), bytes(1))?;
+        std::fs::write(f.root.join("Lisbon/old_copy_2.dng"), bytes(1))?;
+        let inputs = f.cat.sync_inputs(SyncScope::All)?;
+        // No unknown file has the replacement's size, so it is never read.
+        let _ = super::super::scan::take_present_reads();
+        let plan = scan(&inputs, &|_| true, Cancel::NEVER, &|_| {})?;
+        assert!(super::super::scan::take_present_reads().is_empty());
+        assert!(plan.not_checked.is_empty(), "{:?}", plan.not_checked);
+        assert_eq!(plan.additions.len(), 2);
+        assert!(plan.additions.iter().all(|a| a.copy_of.is_empty()));
+        // Removing the replacement mid-scan doesn't leave either unchecked.
+        let plan = scan(&inputs, &|_| true, Cancel::NEVER, &|n| {
+            if n == 1 {
+                let _ = std::fs::remove_file(&replaced);
+            }
+        })?;
+        assert!(plan.not_checked.is_empty(), "{:?}", plan.not_checked);
+        assert_eq!(plan.additions.len(), 2);
+        assert!(plan.additions.iter().all(|a| a.copy_of.is_empty()));
+        Ok(())
+    }
+
+    #[test]
+    fn a_replaced_photo_matches_copies_of_its_new_bytes_only() -> Result<()> {
+        let f = fixture()?;
+        std::fs::write(f.root.join("Lisbon/IMG_1001.dng"), &bytes(9)[..100_000])?;
+        let new_copy = f.root.join("Lisbon/new_copy.dng");
+        let old_copy = f.root.join("Lisbon/old_copy.dng");
+        std::fs::write(&new_copy, &bytes(9)[..100_000])?;
+        std::fs::write(&old_copy, bytes(1))?;
+        let plan = f.plan(SyncScope::All)?;
+        let id = f.id("IMG_1001.dng");
+        let addition = |file: &Path| plan.additions.iter().find(|a| a.file == file).unwrap();
+        assert_eq!(addition(&new_copy).copy_of, [id]);
+        assert!(addition(&old_copy).copy_of.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_present_photo_with_stale_mtime_leaves_matching_files_unchecked() -> Result<()>
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        /// Makes the file readable again however the test ends, so the
+        /// temporary directory can be removed.
+        struct Readable<'a>(&'a Path);
+        impl Drop for Readable<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o644));
+            }
+        }
+        let mut f = fixture()?;
+        let present = f.root.join("Lisbon/present.dng");
+        let missing = f.root.join("Lisbon/missing.dng");
+        std::fs::write(&present, bytes(70))?;
+        std::fs::write(&missing, bytes(70))?;
+        f.cat.add_folder(&f.root)?;
+        f.checksum_all()?;
+        std::fs::remove_file(&missing)?;
+        let unknown = f.root.join("Lisbon/unknown.dng");
+        std::fs::copy(&present, &unknown)?;
+        // The same bytes and size, but the checksum on record no longer
+        // describes the file as it is now.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(30);
+        std::fs::File::options()
+            .write(true)
+            .open(&present)?
+            .set_modified(later)?;
+        let _readable = Readable(&present);
+        std::fs::set_permissions(&present, std::fs::Permissions::from_mode(0o000))?;
+        if std::fs::File::open(&present).is_ok() {
+            // Running as root: permissions don't stop the read.
+            return Ok(());
+        }
+        let inputs = f.cat.sync_inputs(SyncScope::All)?;
+        let plan = scan(&inputs, &|_| true, Cancel::NEVER, &|_| {})?;
+        // The unknown file may be a copy of the unreadable photo, so it is
+        // neither the missing photo moved nor a new photo.
+        assert!(plan.moves.is_empty(), "{:?}", plan.moves);
+        assert!(plan.choices.is_empty(), "{:?}", plan.choices);
+        assert!(plan.additions.is_empty(), "{:?}", plan.additions);
+        assert_eq!(plan.not_checked.len(), 1, "{:?}", plan.not_checked);
+        assert_eq!(plan.not_checked[0].path, unknown);
         Ok(())
     }
 
@@ -850,4 +1178,33 @@ mod scenarios {
         assert!(f.cat.previous_import()?.is_empty());
         Ok(())
     }
+}
+
+#[test]
+fn a_user_state_digest_is_what_releases_before_photo_uuids_journalled() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cat = Catalog::create(&dir.path().join("Photos.rawmakase"))?;
+    cat.db_for_tests().execute_batch(
+        "INSERT INTO roots(id, original_path) VALUES (1, '/photos/');
+         INSERT INTO folders(id, root, relative_path) VALUES (1, 1, '');
+         INSERT INTO photos(id, folder, filename, original_path, rating)
+             VALUES (1, 1, 'a.ARW', '/photos/a.ARW', 3);
+         INSERT INTO photos(id, folder, filename, original_path, master_id, copy_name)
+             VALUES (2, 1, 'a.ARW', '/photos/a.ARW', 1, 'Copy 1');",
+    )?;
+    // What 0.7.2 computes for this family and keeps in a file operation's
+    // journal: recovery compares it with the digest this release computes.
+    let journalled = "f93b9a1d76de78323eb32a1eb3bafc98ec3c685a3a55465f3012dbc9341a5f67";
+    let hex = |cat: &Catalog| -> Result<String> {
+        let digest = user_state(&cat.db, crate::catalog::PhotoId(1))?.unwrap();
+        Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+    };
+    assert_eq!(hex(&cat)?, journalled, "without UUIDs yet");
+    cat.db_for_tests().execute_batch(
+        "INSERT INTO photo_uuids(photo, uuid) VALUES
+             (1, '3f2504e0-4f89-41d3-9a0c-0305e82c3301'),
+             (2, '3f2504e0-4f89-41d3-9a0c-0305e82c3302');",
+    )?;
+    assert_eq!(hex(&cat)?, journalled, "once an open gave them theirs");
+    Ok(())
 }

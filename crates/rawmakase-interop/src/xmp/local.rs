@@ -10,7 +10,8 @@
 //! are assumed to use the same frame and units; their shape details are not verified.
 use crate::model::image_frame::ImageFrame;
 use crate::model::masks::{
-    BrushStroke, LocalAdjust, MAX_GROUPS, MaskComponent, MaskGroup, MaskOp, MaskShape,
+    BrushStroke, LocalAdjust, MAX_GROUPS, MaskComponent, MaskGroup, MaskOp, MaskShape, add_mask,
+    fit_name,
 };
 use crate::model::red_eye::{EyeKind, RedEyeOp};
 use crate::model::retouch::{RetouchMode, RetouchOp, RetouchShape};
@@ -127,122 +128,7 @@ impl Node {
     }
     /// A Lua table literal as Lightroom serialises develop settings; data only.
     pub fn from_lua(text: &str) -> Result<Node> {
-        let mut p = Lua {
-            s: text.as_bytes(),
-            i: 0,
-            depth: 0,
-        };
-        let node = p.value()?;
-        p.space();
-        ensure!(p.i == p.s.len(), "Trailing text after Lightroom table");
-        Ok(node)
-    }
-}
-struct Lua<'a> {
-    s: &'a [u8],
-    i: usize,
-    depth: usize,
-}
-impl Lua<'_> {
-    fn space(&mut self) {
-        while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
-            self.i += 1;
-        }
-    }
-    fn peek(&mut self) -> Option<u8> {
-        self.space();
-        self.s.get(self.i).copied()
-    }
-    fn value(&mut self) -> Result<Node> {
-        match self.peek().context("Unexpected end of Lightroom table")? {
-            b'{' => self.table(),
-            b'"' | b'\'' => self.string().map(Node::Text),
-            _ => {
-                let start = self.i;
-                while self.i < self.s.len()
-                    && !matches!(self.s[self.i], b',' | b'}' | b'=')
-                    && !self.s[self.i].is_ascii_whitespace()
-                {
-                    self.i += 1;
-                }
-                let token = std::str::from_utf8(&self.s[start..self.i])?;
-                ensure!(
-                    token == "true" || token == "false" || token.parse::<f64>().is_ok(),
-                    "Unsupported Lightroom value {token}"
-                );
-                Ok(Node::Text(token.to_string()))
-            }
-        }
-    }
-    fn string(&mut self) -> Result<String> {
-        let quote = self.s[self.i];
-        self.i += 1;
-        let mut out = Vec::new();
-        while let Some(&c) = self.s.get(self.i) {
-            self.i += 1;
-            match c {
-                b'\\' => {
-                    let e = *self.s.get(self.i).context("Unterminated escape")?;
-                    self.i += 1;
-                    out.push(match e {
-                        b'n' => b'\n',
-                        b't' => b'\t',
-                        other => other,
-                    });
-                }
-                c if c == quote => return Ok(String::from_utf8(out)?),
-                c => out.push(c),
-            }
-        }
-        bail!("Unterminated Lightroom string")
-    }
-    fn table(&mut self) -> Result<Node> {
-        self.depth += 1;
-        ensure!(self.depth < 64, "Lightroom table nesting too deep");
-        self.i += 1;
-        let (mut list, mut record) = (Vec::new(), BTreeMap::new());
-        loop {
-            match self.peek().context("Unterminated Lightroom table")? {
-                b'}' => {
-                    self.i += 1;
-                    break;
-                }
-                b',' | b';' => self.i += 1,
-                _ => {
-                    // `key = value`, or a positional value.
-                    let save = self.i;
-                    let mut key = None;
-                    if self.s[self.i].is_ascii_alphabetic() || self.s[self.i] == b'_' {
-                        let start = self.i;
-                        while self.i < self.s.len()
-                            && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'_')
-                        {
-                            self.i += 1;
-                        }
-                        let name = std::str::from_utf8(&self.s[start..self.i])?.to_string();
-                        if self.peek() == Some(b'=') {
-                            self.i += 1;
-                            key = Some(name);
-                        } else {
-                            self.i = save;
-                        }
-                    }
-                    let v = self.value()?;
-                    match key {
-                        Some(k) => {
-                            record.insert(k, v);
-                        }
-                        None => list.push(v),
-                    }
-                }
-            }
-        }
-        self.depth -= 1;
-        Ok(if record.is_empty() {
-            Node::List(list)
-        } else {
-            Node::Record(record)
-        })
+        crate::lua::table(text)
     }
 }
 
@@ -296,10 +182,14 @@ pub fn convert(local: &BTreeMap<String, Node>, image: ImageFrame) -> ConvertedLo
             any = true;
             for c in list.items() {
                 match correction(c, &frame) {
-                    Ok(Some(g)) if groups.len() < MAX_GROUPS => groups.push(g),
-                    Ok(Some(g)) => edits
-                        .skipped
-                        .push(format!("{}: more than {} masks", g.name, MAX_GROUPS)),
+                    Ok(Some(g)) => {
+                        let name = g.name.clone();
+                        if add_mask(&mut groups, g).is_err() {
+                            edits
+                                .skipped
+                                .push(format!("{name}: more than {MAX_GROUPS} masks"));
+                        }
+                    }
                     Ok(None) => {}
                     Err(e) => {
                         let name = c.text("CorrectionName").unwrap_or("A mask");
@@ -383,6 +273,7 @@ fn retouch_area(area: &Node, frame: &Frame) -> Result<RetouchOp> {
         .clamp(0., 1.),
         opacity: area.num("Opacity").unwrap_or(1.).clamp(0., 1.),
         offset: [s[0] - a[0], s[1] - a[1]],
+        patch: None,
     };
     op.validate()?;
     Ok(op)
@@ -414,6 +305,7 @@ fn retouch_info(info: &Node, frame: &Frame, skipped: &mut Vec<String>) -> Vec<Re
                 feather: 0.,
                 opacity: spot.num("opacity").unwrap_or(1.).clamp(0., 1.),
                 offset: [s[0] - c[0], s[1] - c[1]],
+                patch: None,
             };
             op.validate()?;
             Ok(op)
@@ -585,12 +477,7 @@ fn dabs(mask: &Node) -> Result<(Vec<Vec<[f32; 2]>>, f32)> {
 /// One of Lightroom's local corrections as a mask, or `None` when it has no effect.
 fn correction(c: &Node, frame: &Frame) -> Result<Option<MaskGroup>> {
     let mut group = MaskGroup {
-        name: c
-            .text("CorrectionName")
-            .unwrap_or("")
-            .chars()
-            .take(64)
-            .collect(),
+        name: fit_name(c.text("CorrectionName").unwrap_or("")).into(),
         amount: c.num("CorrectionAmount").unwrap_or(1.).clamp(0., 2.),
         hidden: c.flag("CorrectionActive") == Some(false),
         adjust: adjustments(c)?,

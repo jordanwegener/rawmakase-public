@@ -9,10 +9,8 @@ use crate::{
     raw::Raw,
 };
 use anyhow::Result;
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use rawmakase_cancel::Cancel;
+use std::path::Path;
 
 /// What a full-size decode does beyond decoding.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +39,21 @@ impl FullSize {
     pub fn with_cache(path: &Path, demosaic: Demosaic, cache: DecodeCache) -> Self {
         Self {
             demosaic,
-            key: DecodeCache::key(path, demosaic).ok(),
+            key: cache.key(path, demosaic).ok(),
+            cache,
+        }
+    }
+    /// The photo whose file is the version `file` names, read by the caller
+    /// before opening it, with `demosaic`, cached in `cache`. The caller checks
+    /// that what it decodes is still that version; nothing is cached without one.
+    pub fn of_version(
+        file: Option<&crate::storage::Identity>,
+        demosaic: Demosaic,
+        cache: DecodeCache,
+    ) -> Self {
+        Self {
+            demosaic,
+            key: file.map(|file| cache.key_of(file, demosaic)),
             cache,
         }
     }
@@ -60,28 +72,48 @@ impl FullSize {
     }
     /// Decodes `raw` (this photo, opened). Highlights are recovered, so the first
     /// render does not wait for them and the cache holds them, unless `policy` is
-    /// [`Export`](DecodePolicy::Export), which renders once.
+    /// [`Export`](DecodePolicy::Export), whose caller recovers them when it
+    /// renders. They are recovered in the decode's own buffer, which the image and
+    /// its recovered image then hold between them (`develop::quality::with_recovered`),
+    /// as the cache's copy does.
     pub fn decode(
         &self,
         raw: Raw,
         policy: DecodePolicy,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<CameraImage> {
         let image = raw.develop(Decode::Full(self.demosaic), cancel)?;
-        if policy != DecodePolicy::Export {
-            crate::develop::quality::recovered(&image, cancel)?;
+        match policy {
+            DecodePolicy::Export => Ok(image),
+            DecodePolicy::Show | DecodePolicy::Prefetch => {
+                crate::develop::quality::with_recovered(image, cancel)
+            }
         }
-        Ok(image)
     }
     /// Keeps `image`, decoded by [`decode`](Self::decode), for next time. Develop
     /// stores after showing the image, so writing it never delays the photo; a
     /// cancelled decode, or a cache that cannot be written, stores nothing.
-    pub fn store(&self, image: &CameraImage, cancel: &AtomicBool) {
-        if !cancel.load(Ordering::Relaxed)
+    pub fn store(&self, image: &CameraImage, cancel: Cancel<'_>) {
+        if !cancel.is_cancelled()
             && let Some(key) = &self.key
         {
             let _ = self.cache.store(key, image);
         }
+    }
+    /// The image as a render takes it, with its highlights recovered: the
+    /// cache's copy, else `raw` (this photo, opened) decoded and recovered,
+    /// and kept for next time when `store`. An export doesn't store, so a
+    /// batch never fills the cache; Develop, its library and an editable
+    /// preview's source decode through here alike.
+    pub fn recovered(&self, raw: Raw, store: bool, cancel: Cancel<'_>) -> Result<CameraImage> {
+        if let Some(image) = self.cached(&raw.metadata) {
+            return Ok(image);
+        }
+        let image = self.decode(raw, DecodePolicy::Show, cancel)?;
+        if store {
+            self.store(&image, cancel);
+        }
+        Ok(image)
     }
     /// The image as `policy` gets it in one step: the cache's copy, else opened
     /// with `open`, decoded and, unless exporting, stored. `None` for a prefetch the
@@ -90,7 +122,7 @@ impl FullSize {
         &self,
         open: impl FnOnce() -> Result<Raw>,
         policy: DecodePolicy,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Option<CameraImage>> {
         if policy == DecodePolicy::Prefetch && self.is_cached() {
             return Ok(None);
@@ -112,6 +144,7 @@ impl FullSize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn chart() -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/corpus/charts/synthetic-d65.dng")
@@ -120,26 +153,90 @@ mod tests {
     #[test]
     fn showing_stores_exporting_reads_and_prefetching_skips_what_is_there() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let cache = DecodeCache::new(dir.path().to_path_buf(), u64::MAX);
+        let cache = DecodeCache::new(dir.path().to_path_buf(), u64::MAX, "test");
         let full = FullSize::with_cache(&chart(), Demosaic::default(), cache);
-        let open = || crate::photo::open(&chart());
+        let open = || crate::photo::open(&chart(), &crate::photo::LensProfiles::none());
         let go = AtomicBool::new(false);
         // An export decodes but leaves the cache as it was.
-        assert!(full.get(open, DecodePolicy::Export, &go)?.is_some());
+        assert!(
+            full.get(open, DecodePolicy::Export, Cancel::new(&go))?
+                .is_some()
+        );
         assert!(!full.is_cached());
         // A cancelled decode stores nothing.
-        let decoded = full.decode(open()?, DecodePolicy::Show, &go)?;
-        full.store(&decoded, &AtomicBool::new(true));
+        let decoded = full.decode(open()?, DecodePolicy::Show, Cancel::new(&go))?;
+        full.store(&decoded, Cancel::new(&AtomicBool::new(true)));
         assert!(!full.is_cached());
         // Showing a photo keeps it, recovered, for next time.
-        let shown = full.get(open, DecodePolicy::Show, &go)?.unwrap();
+        let shown = full
+            .get(open, DecodePolicy::Show, Cancel::new(&go))?
+            .unwrap();
         assert!(full.is_cached());
         let again = full.cached(&open()?.metadata).unwrap();
         assert_eq!(again.pixels, shown.pixels);
         // Then a prefetch has nothing to do, and an export uses the cache's copy.
-        assert!(full.get(open, DecodePolicy::Prefetch, &go)?.is_none());
-        let exported = full.get(open, DecodePolicy::Export, &go)?.unwrap();
+        assert!(
+            full.get(open, DecodePolicy::Prefetch, Cancel::new(&go))?
+                .is_none()
+        );
+        let exported = full
+            .get(open, DecodePolicy::Export, Cancel::new(&go))?
+            .unwrap();
         assert_eq!(exported.pixels, shown.pixels);
+        Ok(())
+    }
+
+    /// A photo shown, and the cache's copy of it, hold one buffer for the decode and
+    /// its recovered image, each the pixels a decode recovered into a second buffer
+    /// has; a decode for export is left for its caller to recover.
+    #[test]
+    fn a_shown_photo_and_its_recovered_image_hold_one_buffer() -> Result<()> {
+        use crate::develop::quality::{recover_highlights, recovered};
+        let dir = tempfile::tempdir()?;
+        let cache = DecodeCache::new(dir.path().to_path_buf(), u64::MAX, "test");
+        let full = FullSize::with_cache(&chart(), Demosaic::default(), cache);
+        let open = || crate::photo::open(&chart(), &crate::photo::LensProfiles::none());
+        let decoded = open()?.develop(Decode::Full(Demosaic::default()), Cancel::NEVER)?;
+        let apart = recover_highlights(&decoded, Cancel::NEVER)?;
+        assert_ne!(apart.pixels, decoded.pixels, "the chart has highlights");
+        let bits = |image: &CameraImage| -> Vec<[u32; 3]> {
+            let pixels = image.pixels.range(0..image.pixels.len());
+            pixels.iter().map(|p| p.map(f32::to_bits)).collect()
+        };
+        let shown = full.get(open, DecodePolicy::Show, Cancel::NEVER)?.unwrap();
+        let cached = full.cached(&open()?.metadata).unwrap();
+        for image in [&shown, &cached] {
+            let made = image.recovered.get().expect("recovered when decoded");
+            assert!(image.pixels.shares_buffer(&made.pixels));
+            assert_eq!(bits(image), bits(&decoded));
+            assert_eq!(bits(made), bits(&apart));
+            assert!(std::sync::Arc::ptr_eq(
+                &recovered(image, Cancel::NEVER)?,
+                made
+            ));
+        }
+        let export = full.decode(open()?, DecodePolicy::Export, Cancel::NEVER)?;
+        assert!(export.recovered.get().is_none());
+        assert_eq!(bits(&export), bits(&decoded));
+        Ok(())
+    }
+
+    /// A render's full-size image is recovered whether it is kept or not, and
+    /// is the same image either way; only one that is kept is stored.
+    #[test]
+    fn a_recovered_image_is_stored_only_when_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let cache = DecodeCache::new(dir.path().to_path_buf(), u64::MAX, "test");
+        let full = FullSize::with_cache(&chart(), Demosaic::default(), cache);
+        let open = || crate::photo::open(&chart(), &crate::photo::LensProfiles::none());
+        let exported = full.recovered(open()?, false, Cancel::NEVER)?;
+        assert!(exported.recovered.get().is_some());
+        assert!(!full.is_cached());
+        let shown = full.recovered(open()?, true, Cancel::NEVER)?;
+        assert!(full.is_cached());
+        assert_eq!(shown.pixels, exported.pixels);
+        let cached = full.recovered(open()?, false, Cancel::NEVER)?;
+        assert_eq!(cached.pixels, shown.pixels);
         Ok(())
     }
 }

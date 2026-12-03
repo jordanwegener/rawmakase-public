@@ -18,21 +18,26 @@ if [ -x "$rustup_bin" ]; then
 fi
 profile=${1:-release}
 case "$profile" in
-    release) cargo build --release --locked ;;
-    debug) cargo build --locked ;;
+    release) cargo build --release --locked -p rawmakase -p rawmakase-mcp -p rawmakase-midi -p rawmakase-ai-masks ;;
+    debug) cargo build --locked -p rawmakase -p rawmakase-mcp -p rawmakase-midi -p rawmakase-ai-masks ;;
     *) echo 'Usage: packaging/macos/app.sh [release|debug]' >&2; exit 2 ;;
 esac
 bundle="target/$profile/RAWmakase.app"
 mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources/licenses"
 # Replace, never overwrite: macOS kills a signed binary rewritten in place.
-rm -f "$bundle/Contents/MacOS/rawmakase"
+rm -f "$bundle/Contents/MacOS/rawmakase" "$bundle/Contents/MacOS/rawmakase-mcp" "$bundle/Contents/MacOS/rawmakase-midi" "$bundle/Contents/MacOS/rawmakase-ai-masks"
 cp "target/$profile/rawmakase" "$bundle/Contents/MacOS/rawmakase"
+# The bundled extensions' programs: MCP's, which `rawmakase mcp` runs, and
+# MIDI's and AI masks', which the app starts.
+cp "target/$profile/rawmakase-mcp" "$bundle/Contents/MacOS/rawmakase-mcp"
+cp "target/$profile/rawmakase-midi" "$bundle/Contents/MacOS/rawmakase-midi"
+cp "target/$profile/rawmakase-ai-masks" "$bundle/Contents/MacOS/rawmakase-ai-masks"
 cp packaging/macos/Info.plist "$bundle/Contents/Info.plist"
 cp LICENSE "$bundle/Contents/Resources/licenses/RAWmakase.txt"
 cp THIRD_PARTY_NOTICES.txt "$bundle/Contents/Resources/licenses/THIRD_PARTY_NOTICES.txt"
 cp licenses/Adobe-DNG-SDK.txt "$bundle/Contents/Resources/licenses/Adobe-DNG-SDK.txt"
+cp licenses/Compact-ICC-Profiles-CC0.txt "$bundle/Contents/Resources/licenses/Compact-ICC-Profiles-CC0.txt"
 cp licenses/Hack-MIT-BitstreamVera.txt "$bundle/Contents/Resources/licenses/Hack-MIT-BitstreamVera.txt"
-cp licenses/Inter-OFL.txt "$bundle/Contents/Resources/licenses/Inter-OFL.txt"
 cp licenses/Lensfun-database-CC-BY-SA-3.0.txt "$bundle/Contents/Resources/licenses/Lensfun-database-CC-BY-SA-3.0.txt"
 cp licenses/Lucide-ISC.txt "$bundle/Contents/Resources/licenses/Lucide-ISC.txt"
 cp licenses/NotoEmoji-OFL.txt "$bundle/Contents/Resources/licenses/NotoEmoji-OFL.txt"

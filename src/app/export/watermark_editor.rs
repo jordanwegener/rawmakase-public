@@ -2,10 +2,10 @@
 //! photo with the mark on it, and the mark's style, text or image options,
 //! shadow and effects. Watermarks are kept as presets, a graphic one with
 //! its own copy of the image.
-use super::super::widgets::{modal_frame, primary_button};
 use super::Editor;
-use crate::app::design::{Tone, button, radius, size, space, text};
-use crate::app::theme;
+use crate::app::ui::design::{Tone, button, radius, size, space, text};
+use crate::app::ui::theme;
+use crate::app::ui::widgets::{modal_frame, primary_button};
 use crate::rendered::unit_to_u8;
 use crate::watermark::{self, Align, Anchor, Size, Style, Watermark};
 use eframe::egui::{self, Color32, Sense, Vec2};
@@ -31,6 +31,8 @@ pub(super) struct WatermarkEditor {
     /// settings change, and what it was loaded for.
     loaded: Option<(String, watermark::Ready)>,
     notice: Notice,
+    /// The saved watermarks: where a kept image is read from.
+    marks: watermark::Watermarks,
 }
 /// What the editor says beside the name field.
 #[derive(Default)]
@@ -51,12 +53,17 @@ impl Notice {
     }
 }
 impl WatermarkEditor {
-    pub(super) fn new(watermark: Watermark, ctx: &egui::Context) -> Self {
+    pub(super) fn new(
+        watermark: Watermark,
+        marks: watermark::Watermarks,
+        ctx: &egui::Context,
+    ) -> Self {
         // Installed fonts are listed off the interface thread, which is woken to
         // draw them once they are.
         let ctx = ctx.clone();
+        let fonts = marks.fonts().clone();
         std::thread::spawn(move || {
-            let _ = watermark::fonts::families();
+            let _ = fonts.families();
             ctx.request_repaint();
         });
         let original = (!watermark.name.is_empty()).then(|| watermark.name.clone());
@@ -68,6 +75,7 @@ impl WatermarkEditor {
             preview: None,
             loaded: None,
             notice: Notice::None,
+            marks,
         }
     }
 }
@@ -94,6 +102,7 @@ impl Editor {
             .backdrop_color(Color32::from_black_alpha(140))
             .frame(modal_frame(&palette))
             .show(ctx, |ui| {
+                crate::app::ui::widgets::name_dialog(ui, "Watermark Editor");
                 let (rect, _) = ui.allocate_exact_size(Vec2::new(WIDTH, HEIGHT), Sense::hover());
                 ui.painter().text(
                     rect.left_top() + Vec2::new(24., 26.),
@@ -149,10 +158,13 @@ impl Editor {
                         delete = true;
                     }
                     ui.label(egui::RichText::new("Name").color(palette.tone(Tone::SECONDARY)));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut state.watermark.name)
-                            .desired_width(200.)
-                            .hint_text("Watermark name"),
+                    crate::app::ui::widgets::named(
+                        ui.add(
+                            egui::TextEdit::singleline(&mut state.watermark.name)
+                                .desired_width(200.)
+                                .hint_text("Watermark name"),
+                        ),
+                        "Name",
                     );
                     let notice = state.notice.text();
                     if !notice.is_empty() {
@@ -176,7 +188,7 @@ impl Editor {
                     self.exports.watermark_editor = Some(state);
                     return;
                 }
-                let saved = watermark::save(
+                let saved = self.watermarks().save(
                     &state.watermark,
                     state.original.as_deref(),
                     source.as_deref(),
@@ -193,7 +205,7 @@ impl Editor {
                         }
                         self.exports.draft.watermark = true;
                         self.exports.draft.watermark_name = saved.name;
-                        self.exports.watermarks = watermark::presets();
+                        self.exports.watermarks = self.watermarks().presets();
                     }
                     Err(e) => {
                         state.notice = Notice::Error(format!("{e:#}"));
@@ -210,7 +222,7 @@ impl Editor {
                     .find(|w| w.name == original)
                     .cloned();
                 if let Some(w) = saved
-                    && let Err(e) = watermark::delete(&w)
+                    && let Err(e) = self.watermarks().delete(&w)
                 {
                     // Nothing else changes; the editor stays open to say so.
                     state.notice = Notice::Error(format!("Not deleted: {e:#}"));
@@ -227,7 +239,7 @@ impl Editor {
                     previous.watermark = false;
                     previous.watermark_name = watermark::SIMPLE_COPYRIGHT.into();
                 });
-                self.exports.watermarks = watermark::presets();
+                self.exports.watermarks = self.watermarks().presets();
             }
             Some(false) => {}
             None => self.exports.watermark_editor = Some(state),
@@ -240,11 +252,12 @@ impl Editor {
         name: &str,
         change: impl FnOnce(&mut crate::export_settings::ExportSettings),
     ) {
-        if let Some(mut previous) = crate::export_settings::ExportSettings::load()
+        let file = super::settings_file();
+        if let Some(mut previous) = crate::export_settings::ExportSettings::load_from(&file)
             && previous.watermark_name == name
         {
             change(&mut previous);
-            if let Err(e) = previous.save() {
+            if let Err(e) = previous.save_to(&file) {
                 self.messages
                     .fail(format!("Export settings not saved: {e:#}"));
             }
@@ -321,10 +334,7 @@ fn mark_texture(
         Some((key, ready)) if *key == assets => ready.with(&w),
         // An installed font is found once the fonts are listed, off this
         // thread; drawn after that.
-        _ if w.style == Style::Text
-            && w.family != watermark::fonts::INTER
-            && watermark::fonts::families_if_listed().is_none() =>
-        {
+        _ if w.style == Style::Text && state.marks.fonts().families_if_listed().is_none() => {
             state.notice = Notice::LoadingFonts;
             return None;
         }
@@ -334,9 +344,9 @@ fn mark_texture(
                 (Some(source), Style::Graphic) => {
                     let dir = source.parent()?.to_path_buf();
                     w.image = source.file_name().map(|n| n.to_string_lossy().into_owned());
-                    w.ready_in(&dir)
+                    w.ready_in(&dir, state.marks.fonts())
                 }
-                _ => w.ready(),
+                _ => w.ready(&state.marks),
             };
             match loaded {
                 Ok(r) => {
@@ -439,13 +449,19 @@ fn slider(
 ) {
     row(ui, label, |ui| {
         ui.spacing_mut().slider_width = (ui.available_width() - VALUE - GAP).max(40.);
-        ui.add(egui::Slider::new(value, range.clone()).show_value(false));
-        ui.add_sized(
-            Vec2::new(VALUE, 20.),
-            egui::DragValue::new(value)
-                .range(range)
-                .fixed_decimals(0)
-                .suffix(suffix),
+        crate::app::ui::widgets::named(
+            ui.add(egui::Slider::new(value, range.clone()).show_value(false)),
+            label,
+        );
+        crate::app::ui::widgets::named(
+            ui.add_sized(
+                Vec2::new(VALUE, 20.),
+                egui::DragValue::new(value)
+                    .range(range)
+                    .fixed_decimals(0)
+                    .suffix(suffix),
+            ),
+            label,
         );
     });
 }
@@ -524,28 +540,34 @@ fn controls(ui: &mut egui::Ui, state: &mut WatermarkEditor, ctx: &egui::Context)
         Style::Text => {
             heading(ui, "Text Options");
             row_of(ui, "Text", 52., |ui| {
-                ui.add_sized(
-                    Vec2::new(ui.available_width(), 48.),
-                    egui::TextEdit::multiline(&mut w.text).desired_rows(2),
+                crate::app::ui::widgets::named(
+                    ui.add_sized(
+                        Vec2::new(ui.available_width(), 48.),
+                        egui::TextEdit::multiline(&mut w.text).desired_rows(2),
+                    ),
+                    "Text",
                 );
             });
-            // Installed fonts are still being listed at first: Inter until then.
-            let listed = watermark::fonts::families_if_listed();
-            let inter = [watermark::fonts::inter()];
-            let families: &[watermark::fonts::Family] = listed.unwrap_or(&inter);
+            // Installed fonts are still being listed at first: the system default until then.
+            let listed = state.marks.fonts().families_if_listed();
+            let system = [watermark::fonts::system()];
+            let families: &[watermark::fonts::Family] = listed.unwrap_or(&system);
             row(ui, "Font", |ui| {
-                egui::ComboBox::from_id_salt("watermark-font")
-                    .width(ui.available_width())
-                    .selected_text(&w.family)
-                    .show_ui(ui, |ui| {
-                        for f in families {
-                            if ui.selectable_label(w.family == f.name, &f.name).clicked() {
-                                w.family = f.name.clone();
-                                w.face =
-                                    f.faces.first().map(|x| x.name.clone()).unwrap_or_default();
+                crate::app::ui::widgets::named_menu(
+                    crate::app::ui::widgets::dropdown_of_height(ui, "watermark-font", ROW)
+                        .width(ui.available_width())
+                        .selected_text(&w.family)
+                        .show_ui(ui, |ui| {
+                            for f in families {
+                                if ui.selectable_label(w.family == f.name, &f.name).clicked() {
+                                    w.family = f.name.clone();
+                                    w.face =
+                                        f.faces.first().map(|x| x.name.clone()).unwrap_or_default();
+                                }
                             }
-                        }
-                    });
+                        }),
+                    "Font",
+                );
             });
             row(ui, "Style", |ui| {
                 let faces = families
@@ -553,14 +575,17 @@ fn controls(ui: &mut egui::Ui, state: &mut WatermarkEditor, ctx: &egui::Context)
                     .find(|f| f.name == w.family)
                     .map(|f| f.faces.clone())
                     .unwrap_or_default();
-                egui::ComboBox::from_id_salt("watermark-face")
-                    .width(ui.available_width())
-                    .selected_text(&w.face)
-                    .show_ui(ui, |ui| {
-                        for face in &faces {
-                            ui.selectable_value(&mut w.face, face.name.clone(), &face.name);
-                        }
-                    });
+                crate::app::ui::widgets::named_menu(
+                    crate::app::ui::widgets::dropdown_of_height(ui, "watermark-face", ROW)
+                        .width(ui.available_width())
+                        .selected_text(&w.face)
+                        .show_ui(ui, |ui| {
+                            for face in &faces {
+                                ui.selectable_value(&mut w.face, face.name.clone(), &face.name);
+                            }
+                        }),
+                    "Style",
+                );
             });
             row(ui, "Align", |ui| {
                 choices(
@@ -577,7 +602,9 @@ fn controls(ui: &mut egui::Ui, state: &mut WatermarkEditor, ctx: &egui::Context)
                 // The picker in sRGB, as the color is stored and laid over
                 // the photo.
                 let mut srgb = w.color.map(unit_to_u8);
-                if ui.color_edit_button_srgb(&mut srgb).changed() {
+                if crate::app::ui::widgets::named(ui.color_edit_button_srgb(&mut srgb), "Color")
+                    .changed()
+                {
                     w.color = srgb.map(|c| c as f32 / 255.);
                 }
             });
@@ -625,24 +652,39 @@ fn controls(ui: &mut egui::Ui, state: &mut WatermarkEditor, ctx: &egui::Context)
             for v in 0..3 {
                 ui.horizontal(|ui| {
                     for h in 0..3 {
-                        ui.radio_value(&mut w.anchor, Anchor(h, v), "");
+                        let place = match (v, h) {
+                            (1, 1) => "Center".to_string(),
+                            _ => format!(
+                                "{} {}",
+                                ["Top", "Middle", "Bottom"][v as usize],
+                                ["Left", "Center", "Right"][h as usize]
+                            ),
+                        };
+                        crate::app::ui::widgets::named(
+                            ui.radio_value(&mut w.anchor, Anchor(h, v), ""),
+                            &format!("Anchor {place}"),
+                        );
                     }
                 });
             }
         });
     });
     row(ui, "Rotate", |ui| {
-        if ui
-            .add(egui::Button::new("⟲").frame(false))
-            .on_hover_text("Rotate left")
-            .clicked()
+        if crate::app::ui::widgets::named(
+            ui.add(egui::Button::new("⟲").frame(false)),
+            "Rotate left",
+        )
+        .on_hover_text("Rotate left")
+        .clicked()
         {
             w.rotation = (w.rotation + 1) % 4;
         }
-        if ui
-            .add(egui::Button::new("⟳").frame(false))
-            .on_hover_text("Rotate right")
-            .clicked()
+        if crate::app::ui::widgets::named(
+            ui.add(egui::Button::new("⟳").frame(false)),
+            "Rotate right",
+        )
+        .on_hover_text("Rotate right")
+        .clicked()
         {
             w.rotation = (w.rotation + 3) % 4;
         }

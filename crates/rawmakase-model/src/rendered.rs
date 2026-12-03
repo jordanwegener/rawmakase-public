@@ -66,7 +66,7 @@ impl ClipOverlay {
     pub fn any(self) -> bool {
         self.shadows || self.highlights
     }
-    /// The warning colour shown instead of this rendered pixel, if any.
+    /// The warning color shown instead of this rendered pixel, if any.
     pub fn color(self, pixel: [f32; 3]) -> Option<[u8; 3]> {
         if self.highlights && pixel.iter().any(|v| *v >= HIGHLIGHT_CLIP) {
             Some(Self::HIGHLIGHT_COLOR)
@@ -121,6 +121,240 @@ impl Rendered {
                 h.bins[c][(v.clamp(0., 1.) * 255.) as usize] += 1;
                 h.clipped.highlights[c] += (v >= HIGHLIGHT_CLIP) as u32;
                 h.clipped.shadows[c] += (v <= SHADOW_CLIP) as u32;
+            }
+        }
+        h
+    }
+}
+
+/// How many cells a [`Vectorscope`] has across each axis.
+pub const VECTORSCOPE_CELLS: usize = 256;
+
+/// How many hue sectors a [`Vectorscope`] counts clipped colors in, each
+/// 360° / this wide, the first starting at +Cb and going counterclockwise.
+pub const CLIP_SECTORS: usize = 72;
+/// A clipped pixel counts as a clipped color when it is at least this far from
+/// neutral, in Cb and Cr: nearer, it is a clipped white or black, the
+/// histogram's to warn of, not a color's.
+pub const CLIP_CHROMA: f32 = 0.04;
+
+/// Rec. 709 luma weights of encoded R′G′B′, as a video vectorscope reads them.
+const REC709_LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
+
+/// The chroma of an encoded sRGB color (0–1 per channel; beyond is clamped, NaN is
+/// 0), as a Rec. 709 vectorscope plots it: `[Cb, Cr]`, each from -0.5 to 0.5.
+/// sRGB has Rec. 709's primaries and white, and video scopes read the encoded
+/// signal, so a color sits where a broadcast scope puts it: pure red at
+/// 103°, yellow at 175°, blue at 355°, and every neutral at the centre.
+pub fn chroma(rgb: [f32; 3]) -> [f32; 2] {
+    let [r, _, b] = scope_signal(rgb);
+    let y = luma(rgb);
+    // The divisors scale B′−Y′ and R′−Y′ to ±0.5: 2(1 − Kb) and 2(1 − Kr).
+    [
+        (b - y) / (2. * (1. - REC709_LUMA[2])),
+        (r - y) / (2. * (1. - REC709_LUMA[0])),
+    ]
+}
+
+/// The luma Y′ of an encoded sRGB color (0–1 per channel; beyond is clamped,
+/// NaN is 0), as a Rec. 709 vectorscope weighs it beside [`chroma`]: 0 for
+/// black, 1 for white.
+pub fn luma(rgb: [f32; 3]) -> f32 {
+    let [r, g, b] = scope_signal(rgb);
+    REC709_LUMA[0] * r + REC709_LUMA[1] * g + REC709_LUMA[2] * b
+}
+
+/// The encoded signal a scope reads: each channel clamped to 0–1, NaN as 0.
+fn scope_signal(rgb: [f32; 3]) -> [f32; 3] {
+    rgb.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) })
+}
+
+/// The rendered output's colors by chroma alone, as a Rec. 709 vectorscope shows
+/// them: a [`VECTORSCOPE_CELLS`]-square grid over Cb (left to right, -0.5 to 0.5)
+/// and Cr (top to bottom, 0.5 to -0.5), each pixel's [`chroma`] shared between
+/// the four cells around it by how near it is to each, so the counts don't jump
+/// with the grid. Each pixel counts by its weight: 1 for the whole photo
+/// ([`Vectorscope::of`]), or how much a mask selects it
+/// ([`Vectorscope::weighted`]). The sum of the cells is the sum of the weights.
+///
+/// It also counts, by hue, the colors that clip: a channel at or beyond the
+/// clipping thresholds ([`HIGHLIGHT_CLIP`], [`SHADOW_CLIP`], so out of sRGB's
+/// gamut too) while the color is no near-neutral ([`CLIP_CHROMA`]). Their
+/// variation is lost in the output: a red petal's texture, a blue sky's
+/// gradient.
+#[derive(Clone, PartialEq)]
+pub struct Vectorscope {
+    cells: Box<[f32]>,
+    weight: f32,
+    clipped: [f32; CLIP_SECTORS],
+}
+impl std::fmt::Debug for Vectorscope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Vectorscope")
+            .field("weight", &self.weight)
+            .finish_non_exhaustive()
+    }
+}
+impl Vectorscope {
+    /// The vectorscope of `pixels`, encoded sRGB.
+    pub fn of(pixels: &[[f32; 3]]) -> Self {
+        Self::weighted(pixels, std::iter::repeat(1.))
+    }
+    /// The vectorscope of `pixels`, encoded sRGB, each counted by its weight in
+    /// `weights`, in the same order: 0 leaves it out, 1 counts it whole. A weight
+    /// beyond 0–1 is clamped and NaN is 0; a pixel without a weight is left out.
+    pub fn weighted(pixels: &[[f32; 3]], weights: impl IntoIterator<Item = f32>) -> Self {
+        let n = VECTORSCOPE_CELLS;
+        let mut cells = vec![0f32; n * n].into_boxed_slice();
+        let last = (n - 1) as f32;
+        let mut clipped = [0.; CLIP_SECTORS];
+        let mut weight = 0.;
+        for (p, w) in pixels.iter().zip(weights) {
+            let w = if w.is_nan() { 0. } else { w.clamp(0., 1.) };
+            if w == 0. {
+                continue;
+            }
+            weight += w;
+            let c = chroma(*p);
+            if c[0].hypot(c[1]) >= CLIP_CHROMA
+                && p.iter().any(|v| *v >= HIGHLIGHT_CLIP || *v <= SHADOW_CLIP)
+            {
+                let turn =
+                    c[1].atan2(c[0]).rem_euclid(std::f32::consts::TAU) / std::f32::consts::TAU;
+                clipped[((turn * CLIP_SECTORS as f32) as usize).min(CLIP_SECTORS - 1)] += w;
+            }
+            let (col, row) = Self::position(c);
+            // The four cells around it, by their centres; at the edge, its share
+            // beyond stays in the edge's cell.
+            let (x, y) = ((col - 0.5).clamp(0., last), (row - 0.5).clamp(0., last));
+            let (x0, y0) = (x.floor(), y.floor());
+            let (fx, fy) = (x - x0, y - y0);
+            let (x0, y0) = (x0 as usize, y0 as usize);
+            let (x1, y1) = ((x0 + 1).min(n - 1), (y0 + 1).min(n - 1));
+            cells[y0 * n + x0] += w * (1. - fx) * (1. - fy);
+            cells[y0 * n + x1] += w * fx * (1. - fy);
+            cells[y1 * n + x0] += w * (1. - fx) * fy;
+            cells[y1 * n + x1] += w * fx * fy;
+        }
+        Self {
+            cells,
+            weight,
+            clipped,
+        }
+    }
+    /// The weight of the clipped colors each hue sector holds
+    /// ([`CLIP_SECTORS`]): for the whole photo, how many pixels.
+    pub fn clipped(&self) -> &[f32; CLIP_SECTORS] {
+        &self.clipped
+    }
+    /// Where `[Cb, Cr]` falls on the grid, in cells from its top left corner.
+    pub fn position([cb, cr]: [f32; 2]) -> (f32, f32) {
+        let n = VECTORSCOPE_CELLS as f32;
+        ((cb + 0.5) * n, (0.5 - cr) * n)
+    }
+    /// The cells, row by row from the top, each its share of the weight.
+    pub fn cells(&self) -> &[f32] {
+        &self.cells
+    }
+    /// The weight counted: for the whole photo, the number of pixels.
+    pub fn weight(&self) -> f32 {
+        self.weight
+    }
+}
+impl Rendered {
+    /// The vectorscope of these pixels ([`Vectorscope::of`]).
+    pub fn vectorscope(&self) -> Vectorscope {
+        Vectorscope::of(&self.pixels)
+    }
+}
+
+/// An HDR master: linear ProPhoto RGB (D50), 1 = graphics white, nothing clipped
+/// above white and no channel above [`HdrImage::peak`]. Conversion to absolute
+/// luminance (nits) and to a transfer function belongs to the output that writes it.
+#[derive(Clone, Debug)]
+pub struct HdrImage {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<[f32; 3]>,
+    /// 2^HDR limit: the brightest any channel may be.
+    pub peak: f32,
+}
+
+/// Bins per stop in an [`HdrHistogram`]'s section above graphics white.
+pub const HDR_BINS_PER_STOP: usize = 32;
+/// How many stops above graphics white an [`HdrHistogram`] holds: the largest HDR
+/// limit ([`crate::model::hdr::LIMIT_RANGE`]).
+pub const HDR_HISTOGRAM_STOPS: usize = 8;
+const HDR_BINS: usize = HDR_BINS_PER_STOP * HDR_HISTOGRAM_STOPS;
+/// The most a channel of graphics white reaches through a primaries conversion's
+/// rounding: values up to it count as white, not as light above it.
+const WHITE_ROUNDING: f32 = 1.001;
+
+/// An HDR master's histogram, as Lightroom divides it: channels at or below graphics
+/// white by their sRGB-encoded value, as [`Histogram`] bins the SDR rendition, and
+/// channels above it by stops above white. Channels are the master's in linear sRGB
+/// primaries, as the HDR preview shows them; negative values count as 0. Nothing in
+/// it depends on a display: headroom is applied by whoever draws it
+/// ([`HdrHistogram::above`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HdrHistogram {
+    /// 256 bins per channel from 0 to graphics white, by sRGB-encoded value.
+    pub sdr: [[u32; 256]; 3],
+    /// [`HDR_BINS_PER_STOP`] bins per stop above graphics white, up to
+    /// [`HDR_HISTOGRAM_STOPS`]: bin `i` holds values from 2^(i/32) up to 2^((i+1)/32).
+    pub hdr: [[u32; HDR_BINS]; 3],
+    /// Per channel, the pixels whose encoded value is at or below [`SHADOW_CLIP`], as
+    /// [`Clipped::shadows`].
+    pub shadows: [u32; 3],
+    /// Per ProPhoto channel, the pixels at the HDR limit: at or above
+    /// [`HIGHLIGHT_CLIP`] of [`HdrImage::peak`], where its roll-off flattens them.
+    pub at_limit: [u32; 3],
+    /// The master's HDR limit, in stops above graphics white.
+    pub limit: f32,
+}
+impl HdrHistogram {
+    /// The number of pixels counted.
+    pub fn total(&self) -> u32 {
+        self.sdr[1].iter().sum::<u32>() + self.hdr[1].iter().sum::<u32>()
+    }
+    /// Per channel, the pixels above `stops` over graphics white, to a bin: what a
+    /// display with 2^`stops` of headroom can't show. At 0 stops or less, every pixel
+    /// above white.
+    pub fn above(&self, stops: f32) -> [u32; 3] {
+        let from = (stops.max(0.) * HDR_BINS_PER_STOP as f32).ceil() as usize;
+        self.hdr
+            .map(|bins| bins.get(from..).map_or(0, |b| b.iter().sum()))
+    }
+}
+
+impl HdrImage {
+    /// The master's histogram ([`HdrHistogram`]).
+    pub fn histogram(&self) -> HdrHistogram {
+        let to_srgb = crate::color::hdr_output::HdrGamut::Rec709.prophoto_to_rgb();
+        let mut h = HdrHistogram {
+            sdr: [[0; 256]; 3],
+            hdr: [[0; HDR_BINS]; 3],
+            shadows: [0; 3],
+            at_limit: [0; 3],
+            limit: self.peak.log2(),
+        };
+        let top = HIGHLIGHT_CLIP * self.peak;
+        for p in &self.pixels {
+            for (c, &v) in p.iter().enumerate() {
+                h.at_limit[c] += (v >= top) as u32;
+            }
+            for (c, v) in crate::color::mul(to_srgb, *p).into_iter().enumerate() {
+                let v = if v.is_finite() { v.max(0.) } else { 0. };
+                // Graphics white converts to sRGB primaries a rounding above 1; it
+                // stays white.
+                if v <= WHITE_ROUNDING {
+                    let encoded = crate::color::srgb_encode(v.min(1.));
+                    h.sdr[c][(encoded * 255.) as usize] += 1;
+                    h.shadows[c] += (encoded <= SHADOW_CLIP) as u32;
+                } else {
+                    let bin = (v.log2() * HDR_BINS_PER_STOP as f32) as usize;
+                    h.hdr[c][bin.min(HDR_BINS - 1)] += 1;
+                }
             }
         }
         h
@@ -188,6 +422,151 @@ mod tests {
             }
             .shader_flags(),
             3
+        );
+    }
+
+    /// Below white the master is binned as the SDR histogram bins its rendition; above
+    /// it by stops, so a display's headroom picks out what it can't show.
+    #[test]
+    fn an_hdr_histogram_bins_light_above_white_in_stops() {
+        let master = HdrImage {
+            width: 5,
+            height: 1,
+            // White, 1 and 2.5 stops above it, the limit's top, and black.
+            pixels: vec![[1.; 3], [2.; 3], [2f32.powf(2.5); 3], [15.99; 3], [0.; 3]],
+            peak: 16.,
+        };
+        let h = master.histogram();
+        assert_eq!(h.total(), 5);
+        assert!((h.limit - 4.).abs() < 1e-6);
+        // Neutrals stay neutral in sRGB primaries, to rounding.
+        for c in 0..3 {
+            assert_eq!(h.sdr[c][255] + h.sdr[c][254], 1, "white, channel {c}");
+            assert_eq!(h.sdr[c][0], 1);
+            assert_eq!(h.shadows[c], 1);
+            assert_eq!(h.hdr[c].iter().sum::<u32>(), 3);
+        }
+        assert_eq!(h.at_limit, [1; 3]);
+        // A display with 2 stops of headroom can't show the two brightest; with 3
+        // stops only the one at the limit; with none, all three above white.
+        assert_eq!(h.above(2.), [2; 3]);
+        assert_eq!(h.above(3.), [1; 3]);
+        assert_eq!(h.above(0.), [3; 3]);
+        assert_eq!(h.above(-1.), [3; 3]);
+        assert_eq!(h.above(8.), [0; 3]);
+        // Light beyond the bins' 8 stops lands in the last; a pixel that isn't a
+        // number counts as black.
+        let bright = HdrImage {
+            width: 2,
+            height: 1,
+            pixels: vec![[1e6; 3], [f32::NAN, 0., -2.]],
+            peak: 256.,
+        }
+        .histogram();
+        assert_eq!(bright.total(), 2);
+        assert_eq!(bright.above(7.9), [1; 3]);
+        assert_eq!(bright.sdr.map(|c| c[0]), [1; 3]);
+    }
+
+    /// Neutrals sit at the centre, the primaries and secondaries where a Rec. 709
+    /// vectorscope puts them, each pixel's weight spread over the cells around it.
+    #[test]
+    fn a_vectorscope_plots_rec709_chroma() {
+        let angle = |rgb: [f32; 3]| {
+            let [cb, cr] = chroma(rgb);
+            cr.atan2(cb).to_degrees().rem_euclid(360.)
+        };
+        for gray in [0., 0.18, 0.5, 1.] {
+            let [cb, cr] = chroma([gray; 3]);
+            assert!(cb.abs() < 1e-6 && cr.abs() < 1e-6, "{gray}");
+        }
+        for (rgb, degrees) in [
+            ([1., 0., 0.], 102.9),
+            ([1., 1., 0.], 174.8),
+            ([0., 1., 0.], 229.7),
+            ([0., 1., 1.], 282.9),
+            ([0., 0., 1.], 354.8),
+            ([1., 0., 1.], 49.7),
+        ] {
+            assert!(
+                (angle(rgb) - degrees).abs() < 0.1,
+                "{rgb:?}: {}",
+                angle(rgb)
+            );
+        }
+        // Full blue and red reach the edges of the scale.
+        assert!((chroma([0., 0., 1.])[0] - 0.5).abs() < 1e-6);
+        assert!((chroma([1., 0., 0.])[1] - 0.5).abs() < 1e-6);
+        // Beyond the range clamps; NaN reads as black.
+        assert_eq!(chroma([1.4, -0.2, 0.]), chroma([1., 0., 0.]));
+        assert_eq!(chroma([f32::NAN, 0., 0.]), [0., 0.]);
+
+        let scope = rendered(&[[0.5; 3], [0.5; 3], [1., 0., 0.], [0., 0., 1.]]).vectorscope();
+        assert_eq!(scope.weight(), 4.);
+        let sum: f32 = scope.cells().iter().sum();
+        assert!((sum - 4.).abs() < 1e-4, "{sum}");
+        // The neutrals' weight sits on the four cells around the centre.
+        let n = VECTORSCOPE_CELLS;
+        let centre: f32 = [
+            (n / 2 - 1, n / 2 - 1),
+            (n / 2 - 1, n / 2),
+            (n / 2, n / 2 - 1),
+            (n / 2, n / 2),
+        ]
+        .iter()
+        .map(|(r, c)| scope.cells()[r * n + c])
+        .sum();
+        assert!((centre - 2.).abs() < 1e-4, "{centre}");
+        // Blue lands at the right edge, a little below the middle.
+        let (col, row) = Vectorscope::position(chroma([0., 0., 1.]));
+        assert!(col >= n as f32 - 1e-3 && row > n as f32 / 2.);
+        let right: f32 = (0..n).map(|r| scope.cells()[r * n + n - 1]).sum();
+        assert!((right - 1.).abs() < 1e-4, "{right}");
+    }
+
+    /// Clipped colors are counted by hue; clipped whites and blacks, colors short
+    /// of the thresholds, and NaN are not.
+    #[test]
+    fn a_vectorscope_counts_clipped_colors_by_hue() {
+        let scope = rendered(&[
+            // Full red, and a red beyond sRGB's gamut: both in red's sector, 103°.
+            [1., 0., 0.],
+            [1.2, -0.1, 0.05],
+            // A saturated blue short of the thresholds.
+            [0.1, 0.2, 0.9],
+            // Clipped white and black, and a near-white clipping in one channel.
+            [1.; 3],
+            [0.; 3],
+            [1., 0.99, 0.99],
+            [f32::NAN, 0.5, 0.5],
+        ])
+        .vectorscope();
+        let red = (102.9 / 360. * CLIP_SECTORS as f32) as usize;
+        assert_eq!(scope.clipped()[red], 2.);
+        assert_eq!(scope.clipped().iter().sum::<f32>(), 2.);
+    }
+
+    /// A weighted scope, a mask's, counts each pixel by its weight: in its cells,
+    /// its total and its clipped colors. A pixel the mask leaves out counts for
+    /// nothing, a weight beyond 0–1 is clamped and NaN is 0; with every weight 1
+    /// it is the whole photo's.
+    #[test]
+    fn a_weighted_vectorscope_counts_each_pixel_by_its_weight() {
+        let pixels = [[1., 0., 0.], [0., 0., 1.], [0.5; 3], [0.2, 0.6, 0.2]];
+        let scope = Vectorscope::weighted(&pixels, [1., 0., 0.25, f32::NAN]);
+        assert!((scope.weight() - 1.25).abs() < 1e-6, "{}", scope.weight());
+        let sum: f32 = scope.cells().iter().sum();
+        assert!((sum - 1.25).abs() < 1e-4, "{sum}");
+        // Blue, at the right edge, is left out; red clips, blue would have.
+        let n = VECTORSCOPE_CELLS;
+        let right: f32 = (0..n).map(|r| scope.cells()[r * n + n - 1]).sum();
+        assert_eq!(right, 0.);
+        assert_eq!(scope.clipped().iter().sum::<f32>(), 1.);
+        let clamped = Vectorscope::weighted(&pixels, [2., -1., 0.25, 0.]);
+        assert_eq!(clamped, scope);
+        assert_eq!(
+            Vectorscope::weighted(&pixels, [1.; 4]),
+            Vectorscope::of(&pixels)
         );
     }
 }

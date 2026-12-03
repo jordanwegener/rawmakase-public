@@ -58,6 +58,25 @@ impl<'a> LensMap<'a> {
         r.lens_correction(&im.metadata)
             .map_or_else(|| crate::lens::auto_ca::centre(&im.metadata), |l| l.centre)
     }
+    /// The camera's built-in lens distortion at 100%, when the file ships one on by
+    /// default. Used by `measurement_source` to clamp optical black corners that the
+    /// built-in correction crops away.
+    pub(crate) fn builtin_default(im: &'a CameraImage) -> Option<Self> {
+        let lens = im
+            .metadata
+            .lens
+            .as_ref()
+            .filter(|l| l.default_on && l.distortion.is_some())?;
+        let (w, h) = (im.width as f32, im.height as f32);
+        Some(Self {
+            chromatic: None,
+            center: [lens.centre[0] * w, lens.centre[1] * h],
+            half: (w * w + h * h).sqrt() * 0.5,
+            fill: Self::fill(im, lens, 1.),
+            lens: std::borrow::Cow::Borrowed(lens),
+            amount: 1.,
+        })
+    }
     /// The scale that keeps green's samples for the photo's edge inside the decoded
     /// image: the camera's default crop. Sony's built-in correction is the camera's
     /// own, whose JPEG is its aspect-ratio crop of the sensor (the ZV-1's 16:9 of 3:2),
@@ -150,7 +169,7 @@ impl<'a> ViewMapping<'a> {
     /// View-space length of an image-space long-edge fraction `r` near `p`, as
     /// fractions of the view width and height.
     pub fn view_radius(&self, p: [f32; 2], r: f32) -> [f32; 2] {
-        let (rx, ry) = crate::model::retouch::radii(r, self.frame.aspect());
+        let (rx, ry) = self.frame.long_edges().radii(r);
         let c = self.to_view(p);
         let a = self.to_view([p[0] + rx, p[1]]);
         let b = self.to_view([p[0], p[1] + ry]);
@@ -168,7 +187,7 @@ mod tests {
         CameraImage {
             width: 300,
             height: 200,
-            pixels: vec![[0.2; 3]; 300 * 200],
+            pixels: vec![[0.2; 3]; 300 * 200].into(),
             metadata: crate::camera_data::Metadata {
                 width: 300,
                 height: 200,
@@ -184,6 +203,7 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
             recovered: Default::default(),
         }
     }

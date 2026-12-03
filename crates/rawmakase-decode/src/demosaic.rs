@@ -1,23 +1,26 @@
 //! RAWmakase's own demosaicing of unpacked sensor data.
 //!
 //! Input is the visible-area CFA, black-subtracted, normalized to white and white
-//! balanced, with a 48×48 colour pattern (0 red, 1 green, 2 blue), which covers Bayer
+//! balanced, with a 48×48 color pattern (0 red, 1 green, 2 blue), which covers Bayer
 //! (2 or 16 pixel) and X-Trans (6 pixel) periods. Both Bayer and
 //! X-Trans use the same two passes:
 //!
 //! 1. Green at red/blue sites, interpolated along the direction of least gradient
-//!    (Hamilton–Adams with Laplacian correction on Bayer, where the colour two pixels
+//!    (Hamilton–Adams with Laplacian correction on Bayer, where the color two pixels
 //!    away is the same; gradient-weighted neighbours on X-Trans).
-//! 2. Red and blue everywhere from the colour difference to green (R − G, B − G) of
-//!    the nearest same-colour samples, which keeps edges aligned across channels.
+//! 2. Red and blue everywhere from the color difference to green (R − G, B − G) of
+//!    the nearest same-color samples, which keeps edges aligned across channels.
 use rayon::prelude::*;
 
 mod stripes;
 mod xtrans;
 #[cfg(test)]
 pub(crate) use xtrans::demosaic as xtrans_demosaic;
+/// How far a sample can change the X-Trans demosaic's pixels, before its
+/// stripe pass.
+pub(crate) const XTRANS_REACH: usize = xtrans::CANDIDATE_EDGE;
 
-/// Side of the colour pattern: a common multiple of the 2, 6 and 16 pixel periods.
+/// Side of the color pattern: a common multiple of the 2, 6 and 16 pixel periods.
 pub(crate) const PATTERN: usize = 48;
 
 pub(crate) struct Cfa<'a> {
@@ -25,7 +28,7 @@ pub(crate) struct Cfa<'a> {
     pub width: usize,
     pub height: usize,
     pub pattern: &'a [u8; PATTERN * PATTERN],
-    /// Per colour, the level of a sample at the sensor's white: its white balance.
+    /// Per color, the level of a sample at the sensor's white: its white balance.
     pub white: [f32; 3],
 }
 impl Cfa<'_> {
@@ -33,7 +36,7 @@ impl Cfa<'_> {
     fn color(&self, x: usize, y: usize) -> u8 {
         self.pattern[(y % PATTERN) * PATTERN + x % PATTERN]
     }
-    /// Mirrors coordinates at the borders, which keeps the Bayer colour parity.
+    /// Mirrors coordinates at the borders, which keeps the Bayer color parity.
     #[inline]
     fn reflect(v: isize, n: usize) -> usize {
         let n = n as isize;
@@ -62,15 +65,55 @@ impl Cfa<'_> {
     }
 }
 
+/// The source pixels of half-size pixel `i` on a side of `n` pixels, the layout
+/// of every half-size draft ([`half()`], and an image that is not a mosaic beyond
+/// [`crate::raw::HALF_BEYOND_PIXELS`]): ⌈n/2⌉ pixels, pixel `i` the two at `2i`, reaching
+/// one pixel back where an odd side leaves a single one; a side of one pixel is
+/// that pixel.
+pub(crate) fn half_block(i: usize, n: usize) -> std::ops::Range<usize> {
+    let start = (2 * i).min(n.saturating_sub(2));
+    start..(start + 2).min(n)
+}
+
+/// An image of `width` x `height` at half size, laid out as every half-size
+/// draft is ([`half_block`]): each pixel the mean of its block's, which `pixel`
+/// gives by position. It makes no full-size image of its own; what `pixel`
+/// reads from is the caller's.
+pub(crate) fn halve(
+    width: usize,
+    height: usize,
+    pixel: impl Fn(usize, usize) -> [f32; 3] + Sync,
+) -> (usize, usize, Vec<[f32; 3]>) {
+    let (w, h) = (width.div_ceil(2), height.div_ceil(2));
+    let pixels = (0..w * h)
+        .into_par_iter()
+        .map(|k| {
+            let (xs, ys) = (half_block(k % w, width), half_block(k / w, height));
+            let n = (xs.len() * ys.len()) as f32;
+            let mut sum = [0f32; 3];
+            for y in ys {
+                for x in xs.clone() {
+                    let p = pixel(x, y);
+                    for c in 0..3 {
+                        sum[c] += p[c];
+                    }
+                }
+            }
+            sum.map(|v| v / n)
+        })
+        .collect();
+    (w, h, pixels)
+}
+
 /// A half-size image of ⌈W/2⌉ × ⌈H/2⌉ pixels, for drafts: pixel (i, j) is
 /// the 2 × 2 block of the mosaic at (2i, 2j), reaching one pixel back where
-/// an odd side leaves a single row or column. A Bayer block gives its red,
-/// its blue and the mean of its greens; another pattern is demosaiced in full
-/// and the block's pixels averaged.
+/// an odd side leaves a single row or column ([`half_block`]). A Bayer block
+/// gives its red, its blue and the mean of its greens; another pattern is
+/// demosaiced in full and the block's pixels averaged.
 pub(crate) fn half(cfa: &Cfa) -> (usize, usize, Vec<[f32; 3]>) {
     let (w, h) = (cfa.width.div_ceil(2), cfa.height.div_ceil(2));
     // The block's corner, inside the image.
-    let start = |i: usize, n: usize| (2 * i).min(n.saturating_sub(2));
+    let start = |i: usize, n: usize| half_block(i, n).start;
     let one = |n: usize| n < 2;
     let pixels = if cfa.is_bayer() && !one(cfa.width) && !one(cfa.height) {
         (0..w * h)
@@ -88,47 +131,26 @@ pub(crate) fn half(cfa: &Cfa) -> (usize, usize, Vec<[f32; 3]>) {
             .collect()
     } else {
         let full = demosaic(cfa);
-        let span = |n: usize| if n < 2 { 1 } else { 2 };
-        let (sx, sy) = (span(cfa.width), span(cfa.height));
-        (0..w * h)
-            .into_par_iter()
-            .map(|k| {
-                let (x0, y0) = (start(k % w, cfa.width), start(k / w, cfa.height));
-                let mut sum = [0f32; 3];
-                for y in y0..y0 + sy {
-                    for x in x0..x0 + sx {
-                        let p = full[y * cfa.width + x];
-                        for c in 0..3 {
-                            sum[c] += p[c];
-                        }
-                    }
-                }
-                sum.map(|v| v / (sx * sy) as f32)
-            })
-            .collect()
+        // Signed below-black noise is clipped before averaging, so X-Trans
+        // half-size drafts, Library previews and Camera Look fits match Fit
+        // view and export shadow brightness without a magenta cast.
+        let width = cfa.width;
+        halve(width, cfa.height, |x, y| {
+            rawmakase_engine::develop::color_noise::clip_at_black(full[y * width + x])
+        })
+        .2
     };
     (w, h, pixels)
 }
 
 pub(crate) fn demosaic(cfa: &Cfa) -> Vec<[f32; 3]> {
     if cfa.is_bayer() {
-        // Samples below black stay negative through interpolation and are clipped
-        // here: an interpolated sample averages its neighbours' noise, so the
-        // mean of a dark noisy area rises less than clipping each sample would
-        // (Camera Raw's dark noisy patches sit at that lower bias).
-        let mut out = colour_difference(cfa, &green_bayer(cfa));
-        for px in &mut out {
-            for v in px {
-                *v = v.max(0.);
-            }
-        }
-        out
+        // Samples below black stay negative through interpolation and into the
+        // camera matrix, matching Camera Raw's working-space clip instead of
+        // biasing high-gain R/B noise upward in camera space.
+        colour_difference(cfa, &green_bayer(cfa))
     } else {
-        let data: Vec<f32> = cfa.data.iter().map(|v| v.max(0.)).collect();
-        xtrans::demosaic(&Cfa {
-            data: &data,
-            ..*cfa
-        })
+        xtrans::demosaic(cfa)
     }
 }
 
@@ -136,76 +158,194 @@ fn green_bayer(cfa: &Cfa) -> Vec<f32> {
     let (w, h) = (cfa.width, cfa.height);
     let mut g = vec![0f32; w * h];
     g.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let y = y as isize;
+        // Two pixels or more from every border nothing is mirrored, so the
+        // samples `green_at` reads are read directly.
+        let inner = y >= 2 && y + 2 < h;
         for (x, out) in row.iter_mut().enumerate() {
-            let xi = x as isize;
-            let c = cfa.at(xi, y);
-            if cfa.color(x, y as usize) == 1 {
-                *out = c;
-                continue;
+            if cfa.color(x, y) == 1 {
+                *out = cfa.data[y * w + x];
+            } else if inner && x >= 2 && x + 2 < w {
+                let i = y * w + x;
+                let d = &cfa.data;
+                *out = green_estimate(
+                    d[i],
+                    [d[i - 1], d[i + 1], d[i - w], d[i + w]],
+                    [d[i - 2], d[i + 2], d[i - 2 * w], d[i + 2 * w]],
+                );
+            } else {
+                *out = green_at(cfa, x, y);
             }
-            let (l, r) = (cfa.at(xi - 1, y), cfa.at(xi + 1, y));
-            let (u, d) = (cfa.at(xi, y - 1), cfa.at(xi, y + 1));
-            let lap_h = 2. * c - cfa.at(xi - 2, y) - cfa.at(xi + 2, y);
-            let lap_v = 2. * c - cfa.at(xi, y - 2) - cfa.at(xi, y + 2);
-            let gh = (l + r) * 0.5 + lap_h * 0.25;
-            let gv = (u + d) * 0.5 + lap_v * 0.25;
-            let dh = (l - r).abs() + lap_h.abs();
-            let dv = (u - d).abs() + lap_v.abs();
-            // Blend by inverse gradient instead of a hard switch, avoiding zipper edges.
-            let (wh, wv) = (1. / (dh + 1e-5), 1. / (dv + 1e-5));
-            let est = (gh * wh + gv * wv) / (wh + wv);
-            // Keep the estimate within the neighbouring greens (no overshoot halos).
-            let lo = l.min(r).min(u).min(d);
-            let hi = l.max(r).max(u).max(d);
-            *out = est.clamp(lo, hi);
         }
     });
     g
 }
 
+/// Green at the red or blue sample (`x`, `y`) of [`green_bayer`], mirrored at the
+/// borders.
+fn green_at(cfa: &Cfa, x: usize, y: usize) -> f32 {
+    let (x, y) = (x as isize, y as isize);
+    green_estimate(
+        cfa.at(x, y),
+        [
+            cfa.at(x - 1, y),
+            cfa.at(x + 1, y),
+            cfa.at(x, y - 1),
+            cfa.at(x, y + 1),
+        ],
+        [
+            cfa.at(x - 2, y),
+            cfa.at(x + 2, y),
+            cfa.at(x, y - 2),
+            cfa.at(x, y + 2),
+        ],
+    )
+}
+
+/// Green at a red or blue sample `c`, from its neighbours one pixel away (left,
+/// right, up, down) and the same color two pixels away (in the same order).
+#[inline]
+fn green_estimate(c: f32, [l, r, u, d]: [f32; 4], [l2, r2, u2, d2]: [f32; 4]) -> f32 {
+    let lap_h = 2. * c - l2 - r2;
+    let lap_v = 2. * c - u2 - d2;
+    let gh = (l + r) * 0.5 + lap_h * 0.25;
+    let gv = (u + d) * 0.5 + lap_v * 0.25;
+    let dh = (l - r).abs() + lap_h.abs();
+    let dv = (u - d).abs() + lap_v.abs();
+    // Blend by inverse gradient instead of a hard switch, avoiding zipper edges.
+    let (wh, wv) = (1. / (dh + 1e-5), 1. / (dv + 1e-5));
+    let est = (gh * wh + gv * wv) / (wh + wv);
+    // Keep the estimate within the neighbouring greens (no overshoot halos).
+    let lo = l.min(r).min(u).min(d);
+    let hi = l.max(r).max(u).max(d);
+    est.clamp(lo, hi)
+}
+
 fn colour_difference(cfa: &Cfa, green: &[f32]) -> Vec<[f32; 3]> {
     let (w, h) = (cfa.width, cfa.height);
-    let g = |x: isize, y: isize| green[Cfa::reflect(y, h) * w + Cfa::reflect(x, w)];
+    // Away from the borders the nearest same-color samples are those at radius 1
+    // (a Bayer block's 3 × 3 neighbourhood holds every site) and need no
+    // mirroring, so each of the four sites has a fixed list of them; the borders
+    // search as `colour_difference_at` does. Both visit the samples in the same
+    // order with the same weights, so the result is the same.
+    let sites: [[Source; 2]; 4] =
+        std::array::from_fn(|site| [0, 2].map(|c| Source::of(cfa, site % 2, site / 2, c)));
     let mut out = vec![[0f32; 3]; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        let yi = y as isize;
+        let inner = y > 0 && y + 1 < h;
         for (x, px) in row.iter_mut().enumerate() {
-            let xi = x as isize;
-            let gc = g(xi, yi);
-            let own = cfa.color(x, y);
+            if !(inner && x > 0 && x + 1 < w) {
+                *px = colour_difference_at(cfa, green, x, y);
+                continue;
+            }
+            let i = y * w + x;
+            let gc = green[i];
             px[1] = gc;
-            for c in [0u8, 2] {
-                if own == c {
-                    px[c as usize] = cfa.at(xi, yi);
-                    continue;
-                }
-                // Nearest same-colour samples within radius 1, else 2, weighted by
-                // inverse distance, interpolating their difference to green.
-                let mut sum = 0.;
-                let mut total = 0.;
-                for radius in 1..=2isize {
-                    for dy in -radius..=radius {
-                        for dx in -radius..=radius {
-                            if dx.abs().max(dy.abs()) != radius
-                                || cfa.color_at(xi + dx, yi + dy) != c
-                            {
-                                continue;
-                            }
-                            let wgt = 1. / ((dx * dx + dy * dy) as f32).sqrt();
-                            sum += (cfa.at(xi + dx, yi + dy) - g(xi + dx, yi + dy)) * wgt;
+            for (c, source) in [0, 2].into_iter().zip(&sites[(y % 2) * 2 + x % 2]) {
+                px[c] = match source {
+                    Source::Own => cfa.data[i],
+                    Source::Ring { len, at } => {
+                        let mut sum = 0.;
+                        let mut total = 0.;
+                        let mut all_non_neg = gc >= 0.;
+                        for &([dx, dy], wgt) in &at[..*len] {
+                            let j = (i as isize + dy * w as isize + dx) as usize;
+                            let sample = cfa.data[j];
+                            let gj = green[j];
+                            all_non_neg &= sample >= 0. && gj >= 0.;
+                            sum += (sample - gj) * wgt;
                             total += wgt;
                         }
+                        // Prevent negative chromatic undershoots beside clean
+                        // non-negative edges while leaving genuine below-black
+                        // sensor noise completely unclipped.
+                        let est = gc + if total > 0. { sum / total } else { 0. };
+                        if all_non_neg { est.max(0.) } else { est }
                     }
-                    if total > 0. {
-                        break;
-                    }
-                }
-                px[c as usize] = gc + if total > 0. { sum / total } else { 0. };
+                };
             }
         }
     });
     out
+}
+
+/// Where a Bayer site away from the borders takes red or blue from: its own
+/// sample, or its same-color neighbours at radius 1, as `[dx, dy]` and weight, in
+/// the order `colour_difference_at` visits them.
+#[derive(Clone, Copy)]
+enum Source {
+    Own,
+    Ring {
+        len: usize,
+        at: [([isize; 2], f32); 8],
+    },
+}
+impl Source {
+    /// Color `c` at the site (`x`, `y`) of the 2 × 2 Bayer block.
+    fn of(cfa: &Cfa, x: usize, y: usize, c: u8) -> Self {
+        if cfa.color(x, y) == c {
+            return Self::Own;
+        }
+        let mut at = [([0, 0], 0.); 8];
+        let mut len = 0;
+        for dy in -1..=1isize {
+            for dx in -1..=1isize {
+                // Two pixels on keeps the site's color and the index positive.
+                let (nx, ny) = (
+                    (x as isize + dx + 2) as usize,
+                    (y as isize + dy + 2) as usize,
+                );
+                if (dx, dy) == (0, 0) || cfa.color(nx, ny) != c {
+                    continue;
+                }
+                at[len] = ([dx, dy], 1. / ((dx * dx + dy * dy) as f32).sqrt());
+                len += 1;
+            }
+        }
+        Self::Ring { len, at }
+    }
+}
+
+/// Pixel (`x`, `y`) of [`colour_difference`]: red and blue from the color
+/// difference to green of the nearest same-color samples, mirrored at the borders.
+fn colour_difference_at(cfa: &Cfa, green: &[f32], x: usize, y: usize) -> [f32; 3] {
+    let (w, h) = (cfa.width, cfa.height);
+    let g = |x: isize, y: isize| green[Cfa::reflect(y, h) * w + Cfa::reflect(x, w)];
+    let (xi, yi) = (x as isize, y as isize);
+    let gc = g(xi, yi);
+    let own = cfa.color(x, y);
+    let mut px = [0., gc, 0.];
+    for c in [0u8, 2] {
+        if own == c {
+            px[c as usize] = cfa.at(xi, yi);
+            continue;
+        }
+        // Nearest same-color samples within radius 1, else 2, weighted by
+        // inverse distance, interpolating their difference to green.
+        let mut sum = 0.;
+        let mut total = 0.;
+        let mut all_non_neg = gc >= 0.;
+        for radius in 1..=2isize {
+            for dy in -radius..=radius {
+                for dx in -radius..=radius {
+                    if dx.abs().max(dy.abs()) != radius || cfa.color_at(xi + dx, yi + dy) != c {
+                        continue;
+                    }
+                    let wgt = 1. / ((dx * dx + dy * dy) as f32).sqrt();
+                    let sample = cfa.at(xi + dx, yi + dy);
+                    let gj = g(xi + dx, yi + dy);
+                    all_non_neg &= sample >= 0. && gj >= 0.;
+                    sum += (sample - gj) * wgt;
+                    total += wgt;
+                }
+            }
+            if total > 0. {
+                break;
+            }
+        }
+        let est = gc + if total > 0. { sum / total } else { 0. };
+        px[c as usize] = if all_non_neg { est.max(0.) } else { est };
+    }
+    px
 }
 
 #[cfg(test)]
@@ -240,6 +380,60 @@ mod tests {
                 f(i % w, i / w)[pattern[((i / w) % PATTERN) * PATTERN + (i % w) % PATTERN] as usize]
             })
             .collect()
+    }
+    #[test]
+    fn bayer_away_from_the_borders_is_as_at_the_borders() {
+        // Every Bayer phase, and the other blocks of two greens `is_bayer`
+        // accepts (greens side by side, no blue, two blues), on noise with
+        // samples below black, at sizes down to a single pixel.
+        let phases = [
+            [0, 1, 1, 2],
+            [1, 0, 2, 1],
+            [1, 2, 0, 1],
+            [2, 1, 1, 0],
+            [1, 1, 0, 2],
+            [1, 0, 1, 2],
+            [0, 1, 1, 0],
+            [2, 1, 1, 2],
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut noise = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 40) as f32 / (1u64 << 24) as f32 * 1.2 - 0.1
+        };
+        for block in phases {
+            let pattern: [u8; PATTERN * PATTERN] =
+                std::array::from_fn(|i| block[((i / PATTERN) % 2) * 2 + i % 2]);
+            for (w, h) in [(1, 1), (2, 3), (3, 2), (17, 12), (40, 31)] {
+                let data: Vec<f32> = (0..w * h).map(|_| noise()).collect();
+                let cfa = Cfa {
+                    data: &data,
+                    width: w,
+                    height: h,
+                    pattern: &pattern,
+                    white: [1.; 3],
+                };
+                let green = green_bayer(&cfa);
+                for (i, g) in green.iter().enumerate() {
+                    let (x, y) = (i % w, i / w);
+                    if cfa.color(x, y) != 1 {
+                        let searched = green_at(&cfa, x, y);
+                        assert_eq!(g.to_bits(), searched.to_bits(), "{block:?} {w}×{h} at {i}");
+                    }
+                }
+                let out = colour_difference(&cfa, &green);
+                for (i, p) in out.iter().enumerate() {
+                    let searched = colour_difference_at(&cfa, &green, i % w, i / w);
+                    assert_eq!(
+                        p.map(f32::to_bits),
+                        searched.map(f32::to_bits),
+                        "{block:?} {w}×{h} at {i}"
+                    );
+                }
+            }
+        }
     }
     #[test]
     fn flat_colour_is_reconstructed_exactly() {
@@ -282,7 +476,7 @@ mod tests {
             for y in 4..20 {
                 for x in 2..30 {
                     let p = out[y * 32 + x];
-                    // Away from the edge the colour is exact; at the edge no strong colour fringe.
+                    // Away from the edge the color is exact; at the edge no strong color fringe.
                     let spread = p.iter().fold(0f32, |a, b| a.max(*b))
                         - p.iter().fold(1f32, |a, b| a.min(*b));
                     assert!(spread < 0.25, "{x},{y}: {p:?}");
@@ -319,7 +513,7 @@ mod tests {
                     worst = worst.max((p[0] - p[1]).abs()).max((p[2] - p[1]).abs());
                 }
             }
-            assert!(worst < 0.08, "colour cast {worst}");
+            assert!(worst < 0.08, "color cast {worst}");
         }
     }
     /// `scene` sampled over each pixel's area, as a lens would.
@@ -338,7 +532,7 @@ mod tests {
             sum
         }
     }
-    /// The mean false colour of 6 × 6 blocks, where moiré shows as bands: how far
+    /// The mean false color of 6 × 6 blocks, where moiré shows as bands: how far
     /// each block's R − G and B − G are from the scene's.
     fn colour_bands(
         out: &[[f32; 3]],
@@ -364,10 +558,10 @@ mod tests {
     #[test]
     fn coloured_stripes_finer_than_red_and_blue_stay_free_of_bands_on_xtrans() {
         // Warm slats and bluish gaps about three pixels apart, nearly upright, like
-        // the mesh on X100F DSCF8231's tower. Their colour alternates faster than the
+        // the mesh on X100F DSCF8231's tower. Their color alternates faster than the
         // red and blue samples, so only the candidate along the slats gets it right;
         // the others leave green and magenta bands that are smooth across a 3 × 3
-        // window, which the colour variation alone could not tell from real colour.
+        // window, which the color variation alone could not tell from real color.
         let pattern = xtrans_pattern();
         let (w, h) = (192, 192);
         let truth = area_sampled(|x, y| {
@@ -386,9 +580,9 @@ mod tests {
             white: [1.; 3],
         };
         let bands = colour_bands(&demosaic(&cfa), (w, h), &truth);
-        // Measured band error 0.000242; a four-pixel colour reach leaves bands
+        // Measured band error 0.000242; a four-pixel color reach leaves bands
         // above the limit because it falls back across the slats.
-        assert!(bands < 0.0005, "colour bands: mean {bands}");
+        assert!(bands < 0.0005, "color bands: mean {bands}");
     }
     #[test]
     fn faint_coloured_stripes_in_noise_stay_free_of_bands_on_xtrans() {
@@ -428,14 +622,14 @@ mod tests {
         };
         let bands = colour_bands(&demosaic(&cfa), (w, h), &truth);
         // Measured band error 0.001015. Measuring unaveraged lines lets sensor
-        // noise hide the stripes instead of suppressing their false colour.
-        assert!(bands < 0.0015, "colour bands: mean {bands}");
+        // noise hide the stripes instead of suppressing their false color.
+        assert!(bands < 0.0015, "color bands: mean {bands}");
     }
     #[test]
     fn coarser_coloured_detail_keeps_its_colour_on_xtrans() {
         // Red and blue stripes eight pixels apart, which the samples resolve, and a
-        // dark edge with a two-pixel green fringe, like a lens's colour fringe:
-        // neither is taken for stripes too fine for their colour.
+        // dark edge with a two-pixel green fringe, like a lens's color fringe:
+        // neither is taken for stripes too fine for their color.
         let pattern = xtrans_pattern();
         let (w, h) = (192, 192);
         let truth = area_sampled(|x, y| {
@@ -477,13 +671,13 @@ mod tests {
             }
             kept[k] = got / want;
         }
-        assert!(kept.iter().all(|&k| k > 0.8), "colour kept: {kept:?}");
+        assert!(kept.iter().all(|&k| k > 0.8), "color kept: {kept:?}");
     }
     #[test]
     fn colour_changing_along_fine_stripes_is_kept_on_xtrans() {
-        // Neutral stripes about three pixels apart, the period whose colour the
-        // samples cannot tell, on a surface whose colour changes along them every
-        // 24 pixels, which the directional demosaic resolves: only colour across
+        // Neutral stripes about three pixels apart, the period whose color the
+        // samples cannot tell, on a surface whose color changes along them every
+        // 24 pixels, which the directional demosaic resolves: only color across
         // the stripes is replaced by its mean.
         let pattern = xtrans_pattern();
         let (w, h) = (192, 288);
@@ -515,8 +709,8 @@ mod tests {
             t[0] - t[2]
         });
         // Measured retained amplitude 0.746. An unconditional area mean erases
-        // this resolved colour variation along the slats.
-        assert!(got / want > 0.65, "colour kept: {}", got / want);
+        // this resolved color variation along the slats.
+        assert!(got / want > 0.65, "color kept: {}", got / want);
     }
     #[test]
     fn stripes_colour_stays_within_the_colours_it_averages() {
@@ -566,9 +760,9 @@ mod tests {
     }
     #[test]
     fn fine_stripes_keep_constant_chromaticity() {
-        // One uniformly coloured material under alternating light and shade.
+        // One uniformly colored material under alternating light and shade.
         // Constant channel differences give the dark slats a stronger tint than
-        // the bright ones, even when the input has no false colour at all.
+        // the bright ones, even when the input has no false color at all.
         let (w, h) = (192, 192);
         let image: Vec<[f32; 3]> = (0..w * h)
             .map(|i| {
@@ -576,7 +770,7 @@ mod tests {
                 [1.08 * l, l, 0.92 * l]
             })
             .collect();
-        let mut out = image.clone();
+        let mut out = image;
         stripes::suppress(&mut out, w, h);
         let mut error = 0f32;
         for y in 40..h - 40 {
@@ -590,7 +784,7 @@ mod tests {
     }
     #[test]
     fn saturated_fine_stripes_keep_their_brightness_on_xtrans() {
-        // Saturated red stripes about three pixels apart: their colour's mean,
+        // Saturated red stripes about three pixels apart: their color's mean,
         // put on a dark stripe, would need a negative channel, and clipping it
         // added light (5% on average).
         let pattern = xtrans_pattern();
@@ -622,7 +816,7 @@ mod tests {
     fn a_fine_mesh_stays_neutral_on_xtrans() {
         // Slats about 3 pixels apart crossed by rods about 4 pixels apart, like the
         // mesh on X100F DSCF8231's tower, area-sampled as a lens would. With an
-        // isotropic candidate its smooth but wrong colour won the blend: green and
+        // isotropic candidate its smooth but wrong color won the blend: green and
         // magenta bands six pixels or more across.
         let pattern = xtrans_pattern();
         let (w, h) = (192, 192);
@@ -645,8 +839,8 @@ mod tests {
         };
         let mean = colour_bands(&demosaic(&cfa), (w, h), &scene);
         // Measured band error 0.002175. An isotropic candidate can win on
-        // smooth false colour instead of keeping the neutral mesh neutral.
-        assert!(mean < 0.0023, "colour bands: mean {mean}");
+        // smooth false color instead of keeping the neutral mesh neutral.
+        assert!(mean < 0.0023, "color bands: mean {mean}");
     }
     #[test]
     fn extreme_samples_do_not_make_non_finite_pixels() {
@@ -668,31 +862,6 @@ mod tests {
             white: [1.; 3],
         };
         assert!(demosaic(&cfa).iter().flatten().all(|v| v.is_finite()));
-    }
-    #[test]
-    fn recognises_bayer_and_xtrans() {
-        let b = bayer_pattern();
-        let x = xtrans_pattern();
-        assert!(
-            Cfa {
-                data: &[],
-                width: 0,
-                height: 0,
-                pattern: &b,
-                white: [1.; 3],
-            }
-            .is_bayer()
-        );
-        assert!(
-            !Cfa {
-                data: &[],
-                width: 0,
-                height: 0,
-                pattern: &x,
-                white: [1.; 3],
-            }
-            .is_bayer()
-        );
     }
     #[test]
     fn half_size_keeps_colour_and_rounds_odd_sides_up() {
@@ -723,6 +892,84 @@ mod tests {
             }
         }
     }
+    /// Both Bayer and X-Trans demosaics keep zero-mean negative sensor noise
+    /// unbiased across white-balanced channels (no R/B upward bias before the
+    /// camera matrix).
+    #[test]
+    fn noisy_dark_patch_stays_unbiased() {
+        for (name, pattern) in [("bayer", bayer_pattern()), ("xtrans", xtrans_pattern())] {
+            let (w, h) = (128, 128);
+            let mut seed = 0x2545_f491_4f6c_dd1du64;
+            let mut uniform = move || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                ((seed >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+            };
+            let gain = [1.6, 1., 3.0];
+            let data: Vec<f32> = (0..w * h)
+                .map(|i| {
+                    let c = pattern[((i / w) % PATTERN) * PATTERN + (i % w) % PATTERN] as usize;
+                    let n =
+                        (-2. * uniform().ln()).sqrt() * (std::f32::consts::TAU * uniform()).cos();
+                    0.002 + n * 0.008 * gain[c]
+                })
+                .collect();
+            let cfa = Cfa {
+                data: &data,
+                width: w,
+                height: h,
+                pattern: &pattern,
+                white: gain,
+            };
+            let out = demosaic(&cfa);
+            let mut sum = [0f64; 3];
+            let mut n = 0usize;
+            let mut raw_sum = [0f64; 3];
+            let mut raw_n = [0usize; 3];
+            for y in 16..h - 16 {
+                for x in 16..w - 16 {
+                    let i = y * w + x;
+                    let c = pattern[(y % PATTERN) * PATTERN + x % PATTERN] as usize;
+                    raw_sum[c] += f64::from(data[i]);
+                    raw_n[c] += 1;
+                    let p = out[i];
+                    for ch in 0..3 {
+                        sum[ch] += f64::from(p[ch]);
+                    }
+                    n += 1;
+                }
+            }
+            let mean = sum.map(|v| v / n as f64);
+            let raw_mean = std::array::from_fn::<_, 3, _>(|c| raw_sum[c] / raw_n[c] as f64);
+            // Clipped per-channel noise raises R/B well above the input CFA mean
+            // (by +0.002 to +0.006 here); unclipped stays within 0.0005 of it.
+            for c in 0..3 {
+                assert!(
+                    (mean[c] - raw_mean[c]).abs() < 5e-4,
+                    "{name}: channel {c} mean={mean:?} vs raw_mean={raw_mean:?}"
+                );
+            }
+
+            // A sharp non-negative saturated edge beside black never undershoots below 0.
+            let edge = mosaic(&pattern, 48, 48, |x, _| {
+                if x < 24 { [0., 0.8, 0.] } else { [0.; 3] }
+            });
+            let cfa_edge = Cfa {
+                data: &edge,
+                width: 48,
+                height: 48,
+                pattern: &pattern,
+                white: [1.; 3],
+            };
+            for p in demosaic(&cfa_edge) {
+                assert!(
+                    p.iter().all(|&v| v >= 0.),
+                    "{name}: negative edge undershoot: {p:?}"
+                );
+            }
+        }
+    }
     #[test]
     fn half_size_bayer_is_the_block_it_covers() {
         // A ramp: each block's red is its top-left sample, its blue the
@@ -740,5 +987,47 @@ mod tests {
         let (_, _, pixels) = half(&cfa);
         assert_eq!(pixels[0], [0., (1. + 6.) / 2., 7.]);
         assert_eq!(pixels[4], [14., (15. + 20.) / 2., 21.]);
+    }
+    #[test]
+    fn half_size_xtrans_clips_signed_noise_before_averaging() {
+        let pattern = xtrans_pattern();
+        let (w, h) = (36, 36);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let data: Vec<f32> = (0..w * h)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let u = ((seed >> 40) as f32 + 0.5) / (1u64 << 24) as f32;
+                0.002 + (u - 0.5) * 0.04
+            })
+            .collect();
+        let cfa = Cfa {
+            data: &data,
+            width: w,
+            height: h,
+            pattern: &pattern,
+            white: [1.; 3],
+        };
+        let full = demosaic(&cfa);
+        assert!(full.iter().flatten().any(|&v| v < 0.));
+        let (hw, hh, reduced) = half(&cfa);
+        assert_eq!((hw, hh), (w / 2, h / 2));
+        for y in 0..hh {
+            for x in 0..hw {
+                let mut expected = [0f32; 3];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let p = rawmakase_engine::develop::color_noise::clip_at_black(
+                            full[(2 * y + dy) * w + (2 * x + dx)],
+                        );
+                        for c in 0..3 {
+                            expected[c] += p[c] * 0.25;
+                        }
+                    }
+                }
+                assert_eq!(reduced[y * hw + x], expected, "block ({x}, {y})");
+            }
+        }
     }
 }

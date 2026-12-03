@@ -6,7 +6,7 @@
 //! correction model are in `optics::lcp`; matching them to a photo is here.
 use crate::camera_data::Metadata;
 use crate::optics::lcp::{
-    Candidate, Chromatic, Entry, ImportedProfile, PhotoProfiles, RadialModel, parse,
+    Candidate, Chromatic, Entry, Identity, ImportedProfile, PhotoProfiles, RadialModel, parse,
 };
 use crate::optics::{LensCorrection, Radial};
 use anyhow::{Context, Result, ensure};
@@ -14,16 +14,16 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
-impl Entry {
+impl Identity {
     /// Whether the entry describes any correction this reader applies for `m`,
     /// counting distortion it leaves to the camera's own data when the photo has it.
     fn has_model(&self, m: &Metadata) -> bool {
-        self.distortion.is_some()
-            || self.vignette.is_some()
-            || (self.red.is_some() && self.blue.is_some())
+        self.distortion
+            || self.vignette
+            || self.chromatic
             || (self.prefer_metadata_distortion && camera_distortion(m).is_some())
     }
 }
@@ -48,16 +48,20 @@ fn key(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-/// Canon RAWs can spell the mount "EF 24-105mm" where an LCP says
-/// "EF24-105mm". Only join EF to a following focal length: keep the rest
-/// of the name, including mount and lens-version suffixes, distinct.
+/// Canon RAWs can spell the mount "EF 24-105mm" or "EF-S 18-55mm" where an LCP
+/// says "EF24-105mm" or "EF-S18-55mm": the Canon decoder puts a space after the
+/// mount of a maker-note lens name. Only join the mount to a following focal
+/// length: keep the rest of the name, including lens-version suffixes, distinct.
 fn lens_key(s: &str) -> String {
     let mut name = key(s);
-    if name
-        .strip_prefix("ef ")
-        .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
-    {
-        name.remove(2);
+    for mount in ["ef ", "ef-s ", "ef-m "] {
+        if name
+            .strip_prefix(mount)
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            name.remove(mount.len() - 1);
+            break;
+        }
     }
     name
 }
@@ -66,7 +70,7 @@ fn lens_key(s: &str) -> String {
 /// bodies that write no lens model (the D600 among them) leave `stCamera:LensID`
 /// and the maker note's `LensIDNumber` as the only identity, and they are the same
 /// number.
-fn lens_matches(e: &Entry, m: &Metadata) -> bool {
+fn lens_matches(e: &Identity, m: &Metadata) -> bool {
     let lens = lens_key(&m.lens_model);
     if !lens.is_empty() {
         return e.lens.iter().any(|l| lens_key(l) == lens);
@@ -76,11 +80,48 @@ fn lens_matches(e: &Entry, m: &Metadata) -> bool {
 /// Whether an entry matches the photo's lens by the maker's lens ID alone, for a
 /// file that records no lens name. Adobe's files hold the maker's own numbering
 /// there, so another maker's profile never stands in for this camera's ID.
-fn lens_id_matches(e: &Entry, m: &Metadata) -> bool {
+fn lens_id_matches(e: &Identity, m: &Metadata) -> bool {
     m.lens_model.is_empty()
         && m.lens_id != 0
         && e.lens_id == Some(m.lens_id)
         && maker(&e.make) == maker(&m.make)
+        && lens_info_agrees(e, m)
+}
+/// Whether the entry's lens has the photo's focal range and maximum apertures, where
+/// both say them: Nikon's lens IDs are not unique, and the lenses sharing one (an
+/// 18-55mm f/3.5-5.6, a 17-35mm F4, a 50mm f/1.8) differ there. Adobe writes them to
+/// a tenth, as the maker note gives them.
+fn lens_info_agrees(e: &Identity, m: &Metadata) -> bool {
+    match (e.lens_info, m.lens_info) {
+        (Some(a), Some(b)) => a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.05),
+        _ => true,
+    }
+}
+/// A lens one profile file describes under one lens ID: its lens names (`lens_key`
+/// of `stCamera:Lens` and AlternateLensNames, as one) and the display names its
+/// entries give it (`Entry::name`, spacing and case aside; empty ones left out).
+#[derive(Clone)]
+struct FileLens {
+    lens: String,
+    display: HashSet<String>,
+}
+/// How many lenses these are: one file's lenses are as many as their lens names,
+/// and two files' lenses of one lens name are one lens when they share a display
+/// name.
+fn lens_count(lenses: &[FileLens]) -> usize {
+    let mut merged: Vec<FileLens> = Vec::new();
+    for lens in lenses {
+        let (same, other): (Vec<_>, Vec<_>) = merged
+            .into_iter()
+            .partition(|l| l.lens == lens.lens && !l.display.is_disjoint(&lens.display));
+        let lens = same.into_iter().fold(lens.clone(), |mut a, b| {
+            a.display.extend(b.display);
+            a
+        });
+        merged = other;
+        merged.push(lens);
+    }
+    merged.len()
 }
 /// The maker's first word, so Adobe's "NIKON CORPORATION" is the "Nikon" a camera
 /// records: lens IDs only compare within one maker. Ricoh makes Pentax cameras and
@@ -100,7 +141,7 @@ fn crop_factor(m: &Metadata) -> Option<f32> {
 /// smaller sensor and does not cover the photo. Adobe profiles
 /// third-party lenses on one body per mount (a Sigma L-mount lens on a Sigma fp),
 /// and Lightroom applies them to other makes too.
-fn make_rank(e: &Entry, m: &Metadata) -> Option<u8> {
+fn make_rank(e: &Identity, m: &Metadata) -> Option<u8> {
     const MOUNTS: [&[&str]; 2] = [
         &["sigma", "panasonic", "leica"],
         &["olympus", "om digital", "panasonic"],
@@ -125,11 +166,13 @@ fn make_rank(e: &Entry, m: &Metadata) -> Option<u8> {
     )
 }
 
-/// Parameters interpolated in focal length (and APEX aperture for vignetting).
+/// Parameters interpolated in focal length, focus `distance` in metres (0 when
+/// unknown) and, for vignetting, APEX aperture.
 fn interpolate<T: Copy>(
     entries: &[&Entry],
     focal: f32,
     aperture: Option<f32>,
+    distance: f32,
     get: impl Fn(&Entry) -> Option<T>,
     mix: impl Fn(T, T, f32) -> T,
 ) -> Option<(T, f32)> {
@@ -143,36 +186,56 @@ fn interpolate<T: Copy>(
         .find(|f| **f <= focal)
         .or(focals.first())?;
     let hi = focals.iter().find(|f| **f >= focal).or(focals.last())?;
+    let inv = |d: Option<f32>| {
+        d.filter(|d| d.is_finite() && *d > 0.)
+            .map_or(0., |d| 1. / d)
+    };
     let at_focal = |f: f32| -> Option<(T, f32)> {
-        let mut here: Vec<&&&Entry> = with.iter().filter(|e| e.focal == f).collect();
-        // Prefer the farthest focus distance, as Lightroom does without distance data.
-        let far = here
-            .iter()
-            .map(|e| e.distance.unwrap_or(f32::INFINITY))
-            .fold(0f32, f32::max);
-        here.retain(|e| e.distance.unwrap_or(f32::INFINITY) == far);
-        match aperture {
-            Some(av) if here.iter().any(|e| e.aperture.is_some()) => {
-                here.sort_by(|a, b| {
-                    a.aperture
-                        .unwrap_or(0.)
-                        .total_cmp(&b.aperture.unwrap_or(0.))
-                });
-                let below = here
-                    .iter()
-                    .rev()
-                    .find(|e| e.aperture.unwrap_or(0.) <= av)
-                    .or(here.first())?;
-                let above = here
-                    .iter()
-                    .find(|e| e.aperture.unwrap_or(0.) >= av)
-                    .or(here.last())?;
-                let (a0, a1) = (below.aperture.unwrap_or(av), above.aperture.unwrap_or(av));
-                let t = if a1 > a0 { (av - a0) / (a1 - a0) } else { 0. };
-                Some((mix(get(below)?, get(above)?, t), below.focal))
+        let here: Vec<&&&Entry> = with.iter().filter(|e| e.focal == f).collect();
+        // Blend the two entries around the photo's focus distance in 1/distance, which
+        // is 0 at infinity. Past either end the nearest entry applies, so a photo
+        // without a distance takes the farthest, as Lightroom does without distance data.
+        let mut keys: Vec<f32> = here.iter().map(|e| inv(e.distance)).collect();
+        keys.sort_by(f32::total_cmp);
+        keys.dedup();
+        let want = inv(Some(distance));
+        let (k0, k1) = (
+            *keys.iter().rev().find(|k| **k <= want).or(keys.first())?,
+            *keys.iter().find(|k| **k >= want).or(keys.last())?,
+        );
+        let at_distance = |k: f32| {
+            let mut here: Vec<&&&Entry> = here
+                .iter()
+                .filter(|e| inv(e.distance) == k)
+                .copied()
+                .collect();
+            match aperture {
+                Some(av) if here.iter().any(|e| e.aperture.is_some()) => {
+                    here.sort_by(|a, b| {
+                        a.aperture
+                            .unwrap_or(0.)
+                            .total_cmp(&b.aperture.unwrap_or(0.))
+                    });
+                    let below = here
+                        .iter()
+                        .rev()
+                        .find(|e| e.aperture.unwrap_or(0.) <= av)
+                        .or(here.first())?;
+                    let above = here
+                        .iter()
+                        .find(|e| e.aperture.unwrap_or(0.) >= av)
+                        .or(here.last())?;
+                    let (a0, a1) = (below.aperture.unwrap_or(av), above.aperture.unwrap_or(av));
+                    let t = if a1 > a0 { (av - a0) / (a1 - a0) } else { 0. };
+                    Some((mix(get(below)?, get(above)?, t), below.focal))
+                }
+                _ => here.first().and_then(|e| get(e).map(|v| (v, e.focal))),
             }
-            _ => here.first().and_then(|e| get(e).map(|v| (v, e.focal))),
-        }
+        };
+        let t = if k1 > k0 { (want - k0) / (k1 - k0) } else { 0. };
+        let (a, _) = at_distance(k0)?;
+        let (b, _) = at_distance(k1)?;
+        Some((mix(a, b, t), f))
     };
     let (a, _) = at_focal(*lo)?;
     let (b, _) = at_focal(*hi)?;
@@ -203,12 +266,17 @@ pub fn correction(entries: &[Entry], m: &Metadata) -> Option<LensCorrection> {
     correction_from(entries, m, LensEntries::ThisLens)
 }
 fn correction_from(entries: &[Entry], m: &Metadata, which: LensEntries) -> Option<LensCorrection> {
+    // Matched by their identities, as the profile was listed for the photo.
+    let rank = |e: &Entry| make_rank(&e.identity(), m);
     let mut found: Vec<&Entry> = entries
         .iter()
-        .filter(|e| e.has_model(m) && (which == LensEntries::Any || lens_matches(e, m)))
+        .filter(|e| {
+            let identity = e.identity();
+            identity.has_model(m) && (which == LensEntries::Any || lens_matches(&identity, m))
+        })
         .collect();
-    match (found.iter().filter_map(|e| make_rank(e, m)).min(), which) {
-        (Some(best), _) => found.retain(|e| make_rank(e, m) == Some(best)),
+    match (found.iter().filter_map(|e| rank(e)).min(), which) {
+        (Some(best), _) => found.retain(|e| rank(e) == Some(best)),
         (None, LensEntries::ThisLens) => return None,
         (None, LensEntries::Any) => {}
     }
@@ -238,6 +306,7 @@ fn correction_from(entries: &[Entry], m: &Metadata, which: LensEntries) -> Optio
             &found,
             focal,
             None,
+            m.focus_distance,
             |e| e.centre,
             |a, b, t| std::array::from_fn(|i| a[i] + (b[i] - a[i]) * t),
         )
@@ -269,14 +338,34 @@ fn correction_from(entries: &[Entry], m: &Metadata, which: LensEntries) -> Optio
         ]
     };
     let reach = crate::optics::reach(centre, size);
-    let knots: Vec<f32> = (0..=32).map(|i| i as f32 / 32. * reach).collect();
+    let knot = |i: usize| i as f32 / 32. * reach;
     let poly = |k: [f32; 3], r: f32| {
         let r2 = r * r;
         1. + k[0] * r2 + k[1] * r2 * r2 + k[2] * r2 * r2 * r2
     };
+    // Out to the farthest corner, the radius vignetting is read at.
     let curve = |f: &dyn Fn(f32) -> f32| Radial {
-        knots: knots.clone(),
-        values: knots.iter().map(|r| f(*r)).collect(),
+        knots: (0..=32).map(knot).collect(),
+        values: (0..=32).map(|i| f(knot(i))).collect(),
+    };
+    // Distortion and lateral CA are read at the output radius times the fill, which
+    // zooms an imported profile out up to [`LensCorrection::ADOBE_MAX_FILL`]: past the
+    // corner they follow the polynomial, as far as it stays a valid table value, and
+    // hold their last value beyond. A polynomial that leaves that range there has
+    // usually folded back before it, where the fill stops
+    // ([`LensCorrection::fill_scale`]).
+    let past = (32. * LensCorrection::ADOBE_MAX_FILL).ceil() as usize;
+    let extended = |f: &dyn Fn(f32) -> f32| {
+        let mut c = curve(f);
+        for r in (33..=past).map(knot) {
+            let v = f(r);
+            if !Radial::VALUES.contains(&v) {
+                break;
+            }
+            c.knots.push(r);
+            c.values.push(v);
+        }
+        c
     };
     let distortion = match builtin {
         Some(builtin) => Some(builtin.clone()),
@@ -284,15 +373,17 @@ fn correction_from(entries: &[Entry], m: &Metadata, which: LensEntries) -> Optio
             &found,
             focal,
             None,
+            m.focus_distance,
             |e| e.distortion.map(|p| normalized(e, p)),
             mix3,
         )
-        .map(|(k, _)| curve(&|r| poly(k, r))),
+        .map(|(k, _)| extended(&|r| poly(k, r))),
     };
     let vignetting = interpolate(
         &found,
         focal,
         av,
+        m.focus_distance,
         |e| e.vignette.map(|p| normalized(e, p)),
         mix3,
     )
@@ -302,18 +393,20 @@ fn correction_from(entries: &[Entry], m: &Metadata, which: LensEntries) -> Optio
             &found,
             focal,
             None,
+            m.focus_distance,
             |e| get(e).map(|(s, p)| (s, normalized(e, p))),
             |a, b, t| (a.0 + (b.0 - a.0) * t, mix3(a.1, b.1, t)),
         )
-        .map(|((s, k), _)| curve(&|r| s * poly(k, r)))
+        .map(|((s, k), _)| extended(&|r| s * poly(k, r)))
     };
     let chromatic = chroma(|e| e.red)
         .zip(chroma(|e| e.blue))
         .map(|(r, b)| [r, b]);
     let c = LensCorrection {
-        source: format!("Adobe profile: {}", first.name),
+        source: format!("{}: {}", LensCorrection::ADOBE_PROFILE, first.name),
         default_on: false,
         vignetting,
+        vignetting_measured: false,
         distortion,
         chromatic,
         chromatic_at_source: false,
@@ -323,11 +416,80 @@ fn correction_from(entries: &[Entry], m: &Metadata, which: LensEntries) -> Optio
     (!c.is_empty() && c.validate()).then_some(c)
 }
 
-pub fn library_dirs() -> Vec<PathBuf> {
-    crate::storage::asset_dirs()
-        .into_iter()
-        .map(|p| p.join("lens-profiles"))
-        .collect()
+/// The imported lens profiles kept in a set of folders, read once and again
+/// when a profile file changes: what opening a photo looks its lens up in. A
+/// clone shares the folders and what was read from them, so the profiles are
+/// read once for every thread that opens photos.
+#[derive(Clone, Debug)]
+pub struct Profiles(Arc<ProfilesIn>);
+#[derive(Debug)]
+struct ProfilesIn {
+    dirs: Vec<PathBuf>,
+    index: Option<index::IndexAt>,
+    cache: LibraryCache,
+}
+impl Profiles {
+    /// The profiles in `dirs`, searched in order.
+    pub fn in_dirs(dirs: Vec<PathBuf>) -> Self {
+        Self(Arc::new(ProfilesIn {
+            dirs,
+            index: None,
+            cache: LibraryCache::new(),
+        }))
+    }
+    /// These profiles, their identities kept between runs in the index file
+    /// at `path` (in a cache folder), which `build` alone reads: what this
+    /// build's parser makes of the files. Without one, every profile file is
+    /// parsed each time the library is first read.
+    pub fn indexed_at(self, path: PathBuf, build: &str) -> Self {
+        Self(Arc::new(ProfilesIn {
+            dirs: self.0.dirs.clone(),
+            index: Some(index::IndexAt {
+                path,
+                build: build.to_string(),
+            }),
+            cache: LibraryCache::new(),
+        }))
+    }
+    /// The profiles in the `lens-profiles` folder of each data folder, where
+    /// RAWmakase imports them.
+    pub fn in_data_dirs(data_dirs: &[PathBuf]) -> Self {
+        Self::in_dirs(data_dirs.iter().map(|d| d.join("lens-profiles")).collect())
+    }
+    /// No imported profiles at all.
+    pub fn none() -> Self {
+        Self::in_dirs(Vec::new())
+    }
+    /// The folders searched, in order.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.0.dirs
+    }
+    /// The index file the profiles' identities are kept in, if any.
+    pub fn index(&self) -> Option<&Path> {
+        self.0.index.as_ref().map(|i| i.path.as_path())
+    }
+    /// The folder imports write to: the first, if there is one.
+    pub fn destination(&self) -> Option<&Path> {
+        self.0.dirs.first().map(PathBuf::as_path)
+    }
+    /// The profiles as the files are now. A profile added, removed or renamed
+    /// into place, as imports write them, is seen at once. A file rewritten
+    /// in place, or the file a link names, changes no folder's modification
+    /// time and is seen within a second.
+    pub fn current(&self) -> Arc<Library> {
+        self.0.cache.current(&self.0.dirs, self.0.index.as_ref())
+    }
+    /// Forces the next [`Self::current`] call to scan every profile file rather
+    /// than trusting cached folder modification times.
+    pub fn invalidate(&self) {
+        self.0.cache.invalidate();
+    }
+}
+impl Default for Profiles {
+    /// [`Profiles::none`].
+    fn default() -> Self {
+        Self::none()
+    }
 }
 
 /// Every imported lens profile, read once and again when the folders change.
@@ -355,50 +517,76 @@ impl Library {
         }
         Self { profiles }
     }
-    fn load(dirs: &[PathBuf]) -> Self {
-        let mut files: Vec<(String, String)> = Vec::new();
-        for dir in dirs {
-            let Ok(entries) = std::fs::read_dir(dir) else {
+    /// The profiles in the files `stamp` lists, by their identities (from
+    /// the index at `at` where it has them), with their entries read when a
+    /// photo uses one.
+    fn load(stamp: &Stamp, at: Option<&index::IndexAt>) -> Self {
+        let mut profiles: Vec<Arc<ImportedProfile>> = Vec::new();
+        let dirs: Vec<PathBuf> = stamp.dirs.iter().map(|(d, _)| d.clone()).collect();
+        let found = index::identities_of(&dirs, &stamp.files, at);
+        for (file, identities) in stamp.files.iter().zip(found) {
+            let (Some(name), Some(identities)) = (file.path.file_name(), identities) else {
                 continue;
             };
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|f| f.path()).collect();
-            paths.sort();
-            for p in paths {
-                if !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lcp")) {
-                    continue;
-                }
-                let (Some(name), Ok(text)) = (p.file_name(), std::fs::read_to_string(&p)) else {
-                    continue;
-                };
-                files.push((name.to_string_lossy().into_owned(), text));
+            let name = name.to_string_lossy();
+            if profiles
+                .iter()
+                .any(|p| p.filename.eq_ignore_ascii_case(&name))
+            {
+                continue;
             }
+            profiles.push(Arc::new(ImportedProfile::indexed(
+                name.into_owned(),
+                identities,
+                file.path.clone(),
+            )));
         }
-        Self::from_texts(files.iter().map(|(n, t)| (n.as_str(), t.as_str())))
+        Self { profiles }
     }
     /// The lens IDs that cannot say which lens a photo used, because the profiles
     /// carrying them describe more than one lens. Adobe's files hold the maker's own
     /// numbering, and it is not unique: Nikon's 165 is the 105mm f/1.4E, the 35mm
     /// f/1.8G and the 28-300mm f/3.5-5.6 alike, and a photo leaves no way to tell
-    /// them apart. RAW and non-RAW files of one lens name the same lens, so they
-    /// stay usable.
+    /// them apart. Lenses are told apart by their names, as Adobe's files give them
+    /// (`stCamera:Lens`); RAW and non-RAW files of one lens name the same lens, so
+    /// they stay usable. Those names can be generic ("18.0-200.0 mm f/3.5-5.6") and
+    /// two generations' alike (Nikon's 139, the 18-200mm VR and VR II), so two files'
+    /// lenses of one name are one lens only when they also share a display name;
+    /// within one file they are one lens whatever its entries' display names, which
+    /// Adobe spells two ways ("58mm" and "58.0mm"). Lenses whose focal range and
+    /// apertures differ from the photo's (`lens_info_agrees`) don't count: they
+    /// aren't the photo's lens.
     fn shared_lens_ids(&self, m: &Metadata) -> HashSet<u32> {
-        let mut lenses: HashMap<u32, HashSet<String>> = HashMap::new();
-        for e in self.profiles.iter().flat_map(|p| p.entries.iter()) {
-            let Some(id) = e.lens_id else { continue };
-            if maker(&e.make) != maker(&m.make) {
-                continue;
+        let mut lenses: HashMap<u32, Vec<FileLens>> = HashMap::new();
+        for p in &self.profiles {
+            let mut file: HashMap<(u32, String), HashSet<String>> = HashMap::new();
+            for e in &p.identities {
+                let Some(id) = e.lens_id else { continue };
+                if maker(&e.make) != maker(&m.make) || !lens_info_agrees(e, m) {
+                    continue;
+                }
+                let lens = e
+                    .lens
+                    .iter()
+                    .map(|l| lens_key(l))
+                    .collect::<Vec<_>>()
+                    .join("|");
+                let display = file.entry((id, lens)).or_default();
+                let name = e.name.split_whitespace().collect::<String>().to_lowercase();
+                if !name.is_empty() {
+                    display.insert(name);
+                }
             }
-            let lens = e
-                .lens
-                .iter()
-                .map(|l| lens_key(l))
-                .collect::<Vec<_>>()
-                .join("|");
-            lenses.entry(id).or_default().insert(lens);
+            for ((id, lens), display) in file {
+                lenses
+                    .entry(id)
+                    .or_default()
+                    .push(FileLens { lens, display });
+            }
         }
         lenses
             .into_iter()
-            .filter(|(_, lenses)| lenses.len() > 1)
+            .filter(|(_, lenses)| lens_count(lenses) > 1)
             .map(|(id, _)| id)
             .collect()
     }
@@ -409,7 +597,7 @@ impl Library {
         // An entry that matches only by the maker's lens ID identifies the lens when
         // that ID picks out one lens among the profiles this maker's files describe.
         let shared = self.shared_lens_ids(m);
-        let identifies = |e: &Entry| {
+        let identifies = |e: &Identity| {
             lens_matches(e, m) && !(shared.contains(&m.lens_id) && lens_id_matches(e, m))
         };
         let fits: Vec<&Arc<ImportedProfile>> = self
@@ -425,12 +613,12 @@ impl Library {
         let raw_lenses: HashSet<String> = fits
             .iter()
             .filter(|q| q.has_raw())
-            .flat_map(|q| q.entries.iter().flat_map(|e| &e.lens))
+            .flat_map(|q| q.identities.iter().flat_map(|e| &e.lens))
             .map(|l| lens_key(l))
             .collect();
         let shadowed = |p: &ImportedProfile| {
             !p.has_raw()
-                && p.entries
+                && p.identities
                     .iter()
                     .flat_map(|e| &e.lens)
                     .any(|k| raw_lenses.contains(&lens_key(k)))
@@ -471,20 +659,34 @@ impl Library {
 
 /// What the library was read from: each folder and every LCP file in it, with
 /// modification times and sizes, so a file replaced in place is read again.
-type Stamp = Vec<(PathBuf, Option<SystemTime>, u64)>;
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Stamp {
+    dirs: Vec<(PathBuf, Option<SystemTime>)>,
+    /// The folders' LCP files, folder by folder, each folder's by path.
+    files: Vec<FileStamp>,
+}
+/// One LCP file as found: the file a link names, which is what is read.
+#[derive(Clone, Debug, PartialEq)]
+struct FileStamp {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    len: u64,
+}
+/// When `dir` was last changed: a file created, removed or renamed in it,
+/// not one written in place.
+fn folder_modified(dir: &Path) -> Option<SystemTime> {
+    std::fs::metadata(dir).ok().and_then(|m| m.modified().ok())
+}
 fn stamp(dirs: &[PathBuf]) -> Stamp {
-    let mut out = Stamp::new();
+    let mut out = Stamp::default();
     for dir in dirs {
-        let modified = |m: &std::fs::Metadata| m.modified().ok();
-        out.push((
-            dir.clone(),
-            std::fs::metadata(dir).ok().as_ref().and_then(modified),
-            0,
-        ));
+        // Taken before the listing, so a file that lands while it is read
+        // changes the folder's time after this and is seen on the next call.
+        out.dirs.push((dir.clone(), folder_modified(dir)));
         let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
-        let mut files: Stamp = entries
+        let mut files: Vec<FileStamp> = entries
             .flatten()
             .filter(|f| {
                 f.path()
@@ -492,43 +694,167 @@ fn stamp(dirs: &[PathBuf]) -> Stamp {
                     .is_some_and(|e| e.eq_ignore_ascii_case("lcp"))
             })
             .filter_map(|f| {
-                let m = f.metadata().ok()?;
-                Some((f.path(), modified(&m), m.len()))
+                // The listing's own facts, which Windows gives without opening
+                // each file; a link's are its target's, which is what is read.
+                let m = match f.file_type().ok()?.is_symlink() {
+                    true => std::fs::metadata(f.path()).ok()?,
+                    false => f.metadata().ok()?,
+                };
+                Some(FileStamp {
+                    path: f.path(),
+                    modified: m.modified().ok(),
+                    len: m.len(),
+                })
             })
             .collect();
-        files.sort();
-        out.extend(files);
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        out.files.extend(files);
     }
     out
 }
 
 /// The imported profiles, read again only when a profile file changes.
-#[derive(Default)]
-pub struct LibraryCache {
-    cached: Mutex<Option<(Stamp, Arc<Library>)>>,
+///
+/// Every photo opened asks for them, and stamping every file takes a stat of
+/// each and a sort: about 10 ms for 1,610 profiles, over half of reading a
+/// photo's header for photo info. So each call checks only the folders'
+/// modification times, which change when a file is created, removed or
+/// renamed in them, and stamps every file again at most once per
+/// [`Self::RECHECK`], for the changes that leave a folder's time as it was.
+///
+/// A folder's clock is coarse (Windows' ticks every ~15.6 ms, FAT's every two
+/// seconds), so a file added in the tick of the folder's last change leaves
+/// its time as it was. As git does with its index, a folder's time is trusted
+/// only once it was [`Self::SETTLED`] older than the last full stamp; until
+/// then every call stamps every file.
+#[derive(Debug, Default)]
+struct LibraryCache {
+    cached: Mutex<CacheState>,
+}
+#[derive(Debug, Default)]
+struct CacheState {
+    entry: Option<Cached>,
+    generation: u64,
+}
+#[derive(Debug)]
+struct Cached {
+    stamp: Stamp,
+    library: Arc<Library>,
+    /// When every file was last stamped and found as `stamp` has them.
+    stamped: Instant,
+    /// Whether every folder's time was [`LibraryCache::SETTLED`] older than
+    /// the wall clock then, so a change since must have moved it.
+    settled: bool,
+    generation: u64,
+}
+/// Whether every folder `stamp` lists was last changed at least
+/// [`LibraryCache::SETTLED`] before `wall`. A folder that is missing has no
+/// time to trust, and its creation changes what is read; one dated after
+/// `wall` (a clock set back) is not settled.
+fn settled(stamp: &Stamp, wall: SystemTime) -> bool {
+    stamp.dirs.iter().all(|(_, modified)| {
+        modified.is_none_or(|m| {
+            wall.duration_since(m)
+                .is_ok_and(|age| age >= LibraryCache::SETTLED)
+        })
+    })
 }
 impl LibraryCache {
-    pub const fn new() -> Self {
+    /// How long a change that leaves the folders' times as they were may go
+    /// unseen.
+    const RECHECK: Duration = Duration::from_secs(1);
+    /// How much older than a full stamp a folder's time must be to be
+    /// trusted: longer than the coarsest folder clock's tick (FAT's).
+    const SETTLED: Duration = Duration::from_secs(3);
+    const fn new() -> Self {
         Self {
-            cached: Mutex::new(None),
+            cached: Mutex::new(CacheState {
+                entry: None,
+                generation: 0,
+            }),
         }
     }
-    /// The profiles as the files are now.
-    pub fn current(&self) -> Arc<Library> {
-        let dirs = library_dirs();
-        let stamp = stamp(&dirs);
-        if let Some((s, library)) = self.lock().as_ref()
-            && *s == stamp
+    /// Forces the next [`Self::current`] call to re-stamp every file, and
+    /// prevents an in-flight load started earlier from marking the cache
+    /// settled.
+    fn invalidate(&self) {
+        let mut state = self.lock();
+        state.generation = state.generation.wrapping_add(1);
+        if let Some(c) = state.entry.as_mut() {
+            c.settled = false;
+        }
+    }
+    /// The profiles in `dirs` as the files are now.
+    fn current(&self, dirs: &[PathBuf], at: Option<&index::IndexAt>) -> Arc<Library> {
+        self.current_at(dirs, at, Instant::now(), SystemTime::now())
+    }
+    /// [`Self::current`] at monotonic time `now` and wall-clock time `wall`.
+    fn current_at(
+        &self,
+        dirs: &[PathBuf],
+        at: Option<&index::IndexAt>,
+        now: Instant,
+        wall: SystemTime,
+    ) -> Arc<Library> {
+        // Stat'ed outside the lock, as a folder on a network share can be slow.
+        let folders: Vec<Option<SystemTime>> = dirs.iter().map(|d| folder_modified(d)).collect();
+        let generation = {
+            let state = self.lock();
+            if let Some(c) = state.entry.as_ref()
+                && c.settled
+                && now.saturating_duration_since(c.stamped) < Self::RECHECK
+                && c.stamp
+                    .dirs
+                    .iter()
+                    .map(|(_, modified)| *modified)
+                    .eq(folders)
+            {
+                return Arc::clone(&c.library);
+            }
+            state.generation
+        };
+        let stamp = stamp(dirs);
+        let settled = settled(&stamp, wall);
         {
-            return Arc::clone(library);
+            let mut state = self.lock();
+            let current_generation = state.generation;
+            if let Some(c) = state.entry.as_mut()
+                && c.stamp == stamp
+            {
+                if current_generation == generation {
+                    (c.stamped, c.settled, c.generation) = (now, settled, generation);
+                }
+                return Arc::clone(&c.library);
+            }
         }
         // Read without the lock: a low-priority preview thread reading every profile
         // must not hold up Develop's open of a photo, which reads them itself instead.
-        let library = Arc::new(Library::load(&dirs));
-        *self.lock() = Some((stamp, Arc::clone(&library)));
+        let library = Arc::new(Library::load(&stamp, at));
+        let mut state = self.lock();
+        if state.generation == generation {
+            state.entry = Some(Cached {
+                stamp,
+                library: Arc::clone(&library),
+                stamped: now,
+                settled,
+                generation,
+            });
+        } else if state
+            .entry
+            .as_ref()
+            .is_none_or(|c| c.generation < generation)
+        {
+            state.entry = Some(Cached {
+                stamp,
+                library: Arc::clone(&library),
+                stamped: now,
+                settled: false,
+                generation,
+            });
+        }
         library
     }
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<(Stamp, Arc<Library>)>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, CacheState> {
         self.cached.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -543,7 +869,7 @@ impl Candidate {
                 } else {
                     LensEntries::Any
                 };
-                correction_from(&self.profile.entries, m, which)
+                correction_from(self.profile.entries()?, m, which)
             })
             .as_ref()
     }
@@ -585,6 +911,22 @@ impl PhotoProfiles {
             .map(String::as_str)
     }
 }
+/// The name Camera Raw gives a lens that a file describes only by its focal range
+/// and maximum apertures (`Metadata::lens_info`), as Adobe's profiles of such lenses
+/// hold it in `stCamera:Lens`: "18.0-55.0 mm f/3.5-5.6", "35.0 mm f/1.8".
+pub fn lens_info_name(info: [f32; 4]) -> String {
+    let [short, long, wide, tele] = info;
+    let focal = if short == long {
+        format!("{short:.1} mm")
+    } else {
+        format!("{short:.1}-{long:.1} mm")
+    };
+    if wide == tele {
+        format!("{focal} f/{wide:.1}")
+    } else {
+        format!("{focal} f/{wide:.1}-{tele:.1}")
+    }
+}
 /// Lens profiles imported one by one, so a file that can't be used doesn't
 /// stop the rest.
 #[derive(Debug, Default)]
@@ -593,12 +935,9 @@ pub struct EachImported {
     /// Files left out, with why.
     pub refused: Vec<(PathBuf, String)>,
 }
-/// Validates and copies each lens profile into the data directory, going on
-/// past the ones that can't be imported.
-pub fn import_each(paths: &[PathBuf]) -> EachImported {
-    import_each_into(paths, &crate::storage::data_dir().join("lens-profiles"))
-}
-fn import_each_into(paths: &[PathBuf], destination: &Path) -> EachImported {
+/// [`import_into`] each lens profile on its own, going on past the ones that
+/// can't be imported.
+pub fn import_each(paths: &[PathBuf], destination: &Path) -> EachImported {
     let mut out = EachImported::default();
     for path in paths {
         match import_into(std::slice::from_ref(path), destination) {
@@ -608,11 +947,11 @@ fn import_each_into(paths: &[PathBuf], destination: &Path) -> EachImported {
     }
     out
 }
-/// Validates and copies lens profiles into the data directory.
-pub fn import_files(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
-    import_into(paths, &crate::storage::data_dir().join("lens-profiles"))
-}
-fn import_into(paths: &[PathBuf], destination: &Path) -> Result<Vec<PathBuf>> {
+/// Copies the lens profiles `paths` into the lens profile library
+/// `destination`, once every one of them has been read and validated. A file
+/// already there with the same bytes counts as imported; a different one
+/// under its name refuses the batch.
+pub fn import_into(paths: &[PathBuf], destination: &Path) -> Result<Vec<PathBuf>> {
     use std::io::Write;
     ensure!(
         !paths.is_empty() && paths.len() <= 4096,
@@ -686,6 +1025,25 @@ pub fn test_profile_with_lens_id(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lens_key_joins_canon_mounts_to_the_focal_length() {
+        assert_eq!(
+            lens_key("EF-S 18-55mm f/3.5-5.6 IS"),
+            lens_key("EF-S18-55mm f/3.5-5.6 IS")
+        );
+        assert_eq!(
+            lens_key("EF-M 15-45mm f/3.5-6.3 IS STM"),
+            lens_key("EF-M15-45mm f/3.5-6.3 IS STM")
+        );
+        assert_eq!(
+            lens_key("EF 24-105mm f/4L IS USM"),
+            "ef24-105mm f/4l is usm"
+        );
+        assert_ne!(
+            lens_key("EF-S 55-250mm f/4-5.6 IS"),
+            lens_key("EF-S55-250mm f/4-5.6 IS II")
+        );
+    }
     const SAMPLE: &str = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
 <rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" xmlns:stCamera="http://ns.adobe.com/photoshop/1.0/camera-profile">
 <photoshop:CameraProfiles><rdf:Seq>
@@ -703,6 +1061,25 @@ mod tests {
   <stCamera:VignetteModel stCamera:VignetteModelParam1="-2.871602" stCamera:VignetteModelParam2="-4.473586" stCamera:VignetteModelParam3="33.881413"/>
  </rdf:Description></stCamera:PerspectiveModel></rdf:Description></rdf:li>
 </rdf:Seq></photoshop:CameraProfiles></rdf:Description></rdf:RDF></x:xmpmeta>"#;
+    /// Two libraries on two sets of folders each read their own, and one sees
+    /// a profile imported into its folders while it is in use.
+    #[test]
+    fn each_library_reads_its_own_folders_and_sees_a_profile_added() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for dir in [a.path(), b.path()] {
+            std::fs::create_dir(dir.join("lens-profiles")).unwrap();
+        }
+        std::fs::write(a.path().join("lens-profiles/sony.lcp"), SAMPLE).unwrap();
+        let first = Profiles::in_data_dirs(&[a.path().to_path_buf()]);
+        let second = Profiles::in_data_dirs(&[b.path().to_path_buf()]);
+        let shared = second.clone();
+        assert_eq!(first.current().profiles.len(), 1);
+        assert!(second.current().profiles.is_empty());
+        std::fs::write(b.path().join("lens-profiles/sony.lcp"), SAMPLE).unwrap();
+        // A clone is the same library, and sees the profile too.
+        assert_eq!(shared.current().profiles.len(), 1);
+        assert!(Profiles::none().current().profiles.is_empty());
+    }
     #[test]
     fn one_unusable_file_does_not_stop_the_others() {
         let temp = tempfile::tempdir().unwrap();
@@ -717,9 +1094,9 @@ mod tests {
         .unwrap();
         let destination = temp.path().join("library");
         let paths = vec![empty.clone(), good];
-        // All or nothing, as before.
+        // Importing them together is all or nothing.
         assert!(import_into(&paths, &destination).is_err());
-        let done = import_each_into(&paths, &destination);
+        let done = import_each(&paths, &destination);
         assert_eq!(done.imported, [destination.join("good.lcp")]);
         assert_eq!(done.refused.len(), 1);
         assert_eq!(done.refused[0].0, empty);
@@ -741,6 +1118,91 @@ mod tests {
             ..Default::default()
         }
     }
+    /// A profile is tabulated past the farthest corner, as far as a fill that zooms out
+    /// reads it, so the corners follow the polynomial there, not its value at the corner.
+    #[test]
+    fn a_zoomed_out_profile_follows_its_polynomial_past_the_corner() {
+        let text = test_profile("Testcam", "35mm F2", "Adobe (Testcam 35mm F2)", -0.1, 0.);
+        let entries = parse(&text).unwrap();
+        let m = Metadata {
+            make: "Testcam".into(),
+            model: "X".into(),
+            lens_model: "35mm F2".into(),
+            focal: 35.,
+            aperture: 2.,
+            width: 6000,
+            height: 4000,
+            ..Default::default()
+        };
+        let c = correction(&entries, &m).unwrap();
+        let size = [6000., 4000.];
+        let fill = c.fill_scale(1., size, [0., 0., size[0], size[1]]);
+        assert!(fill > 1.01, "{fill}");
+        // The model's unit is FocalLengthX (here 35 / 36, from the focal length) times
+        // the long edge; ours is the half diagonal.
+        let k = -0.1 * (size[0].hypot(size[1]) * 0.5 / (35. / 36. * size[0])).powi(2);
+        let d = c.distortion.as_ref().unwrap();
+        let reach = c.reach(size);
+        for r in [reach, reach * fill] {
+            let model = 1. + k * r * r;
+            assert!(
+                (d.eval(r) - model).abs() < 1e-4,
+                "{r}: {} {model}",
+                d.eval(r)
+            );
+        }
+    }
+    /// A polynomial that leaves the table's valid range past the corner keeps its
+    /// correction: the table stops short of it, and the fill at the polynomial's fold.
+    #[test]
+    fn a_profile_invalid_past_the_corner_still_corrects() {
+        // 1 − 0.1 r² − 0.07 r⁶ in half diagonals: about 0.83 at the corner, below 0.2
+        // well before 1.5 times its radius, and folding back at about 1.05.
+        let text = test_profile("Testcam", "35mm F2", "Adobe (Testcam 35mm F2)", -0.1, 0.)
+            .replace(
+                r#"stCamera:RadialDistortParam1="-0.1""#,
+                r#"stCamera:FocalLengthX="0.6009252126" stCamera:RadialDistortParam1="-0.1" stCamera:RadialDistortParam3="-0.07""#,
+            );
+        let entries = parse(&text).unwrap();
+        let m = Metadata {
+            make: "Testcam".into(),
+            model: "X".into(),
+            lens_model: "35mm F2".into(),
+            focal: 35.,
+            aperture: 2.,
+            width: 6000,
+            height: 4000,
+            ..Default::default()
+        };
+        let c = correction(&entries, &m).expect("a correction");
+        let size = [6000., 4000.];
+        let d = c.distortion.as_ref().unwrap();
+        let end = *d.knots.last().unwrap();
+        assert!(end > c.reach(size) && end < c.reach(size) * LensCorrection::ADOBE_MAX_FILL);
+        let fill = c.fill_scale(1., size, [0., 0., size[0], size[1]]);
+        assert!(fill > 1. && fill < 1.06, "{fill}");
+    }
+    #[test]
+    fn the_focus_distance_picks_the_entries_around_it() {
+        let text = SAMPLE.replace(
+            r#"FocusDistance="3" stCamera:ApertureValue="2""#,
+            r#"FocusDistance="1" stCamera:ApertureValue="2""#,
+        );
+        let entries = parse(&text).unwrap();
+        let at = |d: f32| {
+            let mut m = a7ii(2.);
+            m.focus_distance = d;
+            let c = correction(&entries, &m).unwrap();
+            c.vignetting_gain(1.)
+        };
+        let (far, near) = (at(0.), at(1.));
+        assert!(far != near);
+        // Past either end the nearest entry applies; between them the gain blends.
+        assert_eq!(at(f32::INFINITY), far);
+        assert_eq!(at(0.5), near);
+        assert!((at(1.5) - far).abs() < (near - far).abs());
+    }
+
     #[test]
     fn parses_and_evaluates_sony_profile() {
         let entries = parse(SAMPLE).unwrap();
@@ -774,22 +1236,22 @@ mod tests {
         };
         let mut lumix = a7ii(1.8);
         lumix.make = "Panasonic".into();
-        assert_eq!(make_rank(&entry("Panasonic"), &lumix), Some(0));
-        assert_eq!(make_rank(&entry("SIGMA"), &lumix), Some(1));
-        assert_eq!(make_rank(&entry("SONY"), &lumix), Some(2));
-        assert_eq!(make_rank(&entry("SONY"), &a7ii(1.8)), Some(0));
+        assert_eq!(make_rank(&entry("Panasonic").identity(), &lumix), Some(0));
+        assert_eq!(make_rank(&entry("SIGMA").identity(), &lumix), Some(1));
+        assert_eq!(make_rank(&entry("SONY").identity(), &lumix), Some(2));
+        assert_eq!(make_rank(&entry("SONY").identity(), &a7ii(1.8)), Some(0));
         // A Micro Four Thirds profile does not cover a full-frame Lumix S.
         lumix.focal_35mm = 55.;
         let mft = Entry {
             sensor_factor: 2.,
             ..entry("OLYMPUS")
         };
-        assert_eq!(make_rank(&mft, &lumix), None);
+        assert_eq!(make_rank(&mft.identity(), &lumix), None);
         let panasonic_mft = Entry {
             sensor_factor: 2.,
             ..entry("Panasonic")
         };
-        assert_eq!(make_rank(&panasonic_mft, &lumix), None);
+        assert_eq!(make_rank(&panasonic_mft.identity(), &lumix), None);
         // A full-frame profile on an APS-C body is scaled to the smaller sensor:
         // the APS-C corner sits at 2/3 of the full-frame radius.
         let mut aps_c = a7ii(1.8);
@@ -943,9 +1405,234 @@ mod tests {
         );
     }
     #[test]
+    fn a_shared_nikon_lens_id_is_told_apart_by_the_lens_focal_range_and_apertures() {
+        // Discussion #731: a D3100 with the AF-S DX VR 18-55mm writes no lens model,
+        // only LensIDNumber 154, which Adobe's profiles also give a Tokina 17-35mm F4
+        // and a Yongnuo 50mm f/1.8. The maker note's Lens tag (18-55mm f/3.5-5.6) is
+        // the profiles' stCamera:LensInfo, and tells them apart.
+        let nikon = |file: &str, lens: &str, id: u32, info: &str| {
+            let text = test_profile_with_lens_id(
+                "NIKON CORPORATION",
+                lens,
+                &format!("Adobe ({file})"),
+                Some(&id.to_string()),
+                -0.1,
+                -0.5,
+            )
+            .replace(
+                " stCamera:LensPrettyName",
+                &format!(" stCamera:LensInfo=\"{info}\" stCamera:LensPrettyName"),
+            );
+            (format!("{file}.lcp"), text)
+        };
+        let files = [
+            nikon(
+                "vr",
+                "18.0-55.0 mm f/3.5-5.6",
+                154,
+                "180/10 550/10 35/10 56/10",
+            ),
+            nikon(
+                "tokina",
+                "Tokina atx-i 17-35mm F4 FF",
+                154,
+                "170/10 350/10 40/10 40/10",
+            ),
+            nikon("yongnuo", "50.0 mm f/1.8", 154, "500/10 500/10 18/10 18/10"),
+            // Another 18-55mm, by another ID.
+            nikon(
+                "ed-ii",
+                "18.0-55.0 mm f/3.5-5.6",
+                148,
+                "180/10 550/10 35/10 56/10",
+            ),
+        ];
+        assert_eq!(
+            parse(&files[0].1).unwrap()[0].lens_info,
+            Some([18., 55., 3.5, 5.6])
+        );
+        let library = Library::from_texts(files.iter().map(|(n, t)| (n.as_str(), t.as_str())));
+        let d3100 = |lens_info: Option<[f32; 4]>| {
+            let mut m = Metadata {
+                make: "Nikon".into(),
+                model: "D3100".into(),
+                lens_id: 154,
+                lens_info,
+                focal: 35.,
+                aperture: 2.,
+                width: 4608,
+                height: 3072,
+                ..Default::default()
+            };
+            m.lens_profiles = library.for_photo(&m);
+            m
+        };
+        let auto = |m: &Metadata| m.lens_profiles.auto(m).map(|c| c.profile.filename.clone());
+        let kit = d3100(Some([18., 55., 3.5, 5.6]));
+        assert_eq!(auto(&kit).as_deref(), Some("vr.lcp"));
+        assert_eq!(
+            kit.lens_profiles.lens_by_id(&kit),
+            Some("18.0-55.0 mm f/3.5-5.6")
+        );
+        assert_eq!(
+            auto(&d3100(Some([50., 50., 1.8, 1.8]))).as_deref(),
+            Some("yongnuo.lcp")
+        );
+        // A lens none of them is, or a file that doesn't say: the ID can't tell.
+        assert_eq!(auto(&d3100(Some([24., 70., 2.8, 2.8]))), None);
+        assert_eq!(auto(&d3100(None)), None);
+    }
+    #[test]
+    fn lenses_sharing_an_id_and_focal_range_stay_a_manual_choice() {
+        // Adobe's two 18-200mm generations are both Nikon's 139, 18-200mm f/3.5-5.6,
+        // and "18.0-200.0 mm f/3.5-5.6": only their display names tell them apart.
+        // Raw and non-raw files of one lens (its name's case aside) are one lens.
+        let nikon = |pretty: &str, raw: bool| {
+            test_profile_with_lens_id(
+                "NIKON CORPORATION",
+                "18.0-200.0 mm f/3.5-5.6",
+                &format!("Adobe ({pretty})"),
+                Some("139"),
+                -0.1,
+                -0.5,
+            )
+            .replace(
+                r#"stCamera:LensPrettyName="NIKON CORPORATION 18.0-200.0 mm f/3.5-5.6""#,
+                &format!(
+                    r#"stCamera:LensInfo="180/10 2000/10 35/10 56/10" stCamera:LensPrettyName="{pretty}""#
+                ),
+            )
+            .replace(
+                r#"CameraRawProfile="True""#,
+                &format!(r#"CameraRawProfile="{}""#, if raw { "True" } else { "False" }),
+            )
+        };
+        let vr = nikon(
+            "Nikon AF-S DX VR Zoom-Nikkor 18-200mm f/3.5-5.6G IF-ED",
+            true,
+        );
+        let vr_jpeg = nikon(
+            "Nikon AF-S DX VR Zoom-NIKKOR 18-200mm f/3.5-5.6G IF-ED",
+            false,
+        );
+        let vr_ii = nikon("Nikon AF-S DX NIKKOR 18-200mm f/3.5-5.6G ED VR II", true);
+        assert_eq!(
+            parse(&vr).unwrap()[0].name,
+            "Nikon AF-S DX VR Zoom-Nikkor 18-200mm f/3.5-5.6G IF-ED"
+        );
+        let photo = |library: &Library| {
+            let mut m = Metadata {
+                make: "Nikon".into(),
+                model: "D90".into(),
+                lens_id: 139,
+                lens_info: Some([18., 200., 3.5, 5.6]),
+                focal: 35.,
+                aperture: 2.,
+                width: 4288,
+                height: 2848,
+                ..Default::default()
+            };
+            m.lens_profiles = library.for_photo(&m);
+            m
+        };
+        let auto = |m: &Metadata| m.lens_profiles.auto(m).map(|c| c.profile.filename.clone());
+        let both = Library::from_texts([("vr.lcp", vr.as_str()), ("vr-ii.lcp", vr_ii.as_str())]);
+        assert_eq!(auto(&photo(&both)), None);
+        // One file's entries may spell the name two ways ("58mm", "58.0mm" in Adobe's
+        // 58mm f/1.4G): still one lens.
+        let entry = |text: &str| {
+            let start = text.find("<rdf:li>").unwrap();
+            let end = text.find("</rdf:li>").unwrap() + "</rdf:li>".len();
+            text[start..end].to_string()
+        };
+        let other = nikon(
+            "Nikon AF-S DX DX VR Zoom-Nikkor 18-200mm f/3.5-5.6G IF-ED",
+            true,
+        )
+        .replace(r#"FocalLength="35""#, r#"FocalLength="50""#);
+        let two = vr.replace(&entry(&vr), &(entry(&vr) + &entry(&other)));
+        assert_eq!(parse(&two).unwrap().len(), 2);
+        let one_file = Library::from_texts([("vr.lcp", two.as_str())]);
+        assert_eq!(auto(&photo(&one_file)).as_deref(), Some("vr.lcp"));
+        let one = Library::from_texts([("vr.lcp", vr.as_str()), ("vr-jpeg.lcp", vr_jpeg.as_str())]);
+        assert_eq!(auto(&photo(&one)).as_deref(), Some("vr.lcp"));
+    }
+    #[test]
+    fn profiles_without_a_lens_display_name_stay_apart() {
+        // Profiles made with Adobe's Lens Profile Creator may name no lens, or give
+        // each the same profile name: lenses their names differ in stay two lenses.
+        let profile = |lens: &str, pretty: Option<&str>, name: &str| {
+            let text =
+                test_profile_with_lens_id("NIKON CORPORATION", lens, name, Some("165"), -0.1, -0.5);
+            let generated = format!(r#" stCamera:LensPrettyName="NIKON CORPORATION {lens}""#);
+            match pretty {
+                Some(p) => text.replace(&generated, &format!(r#" stCamera:LensPrettyName="{p}""#)),
+                None => text.replace(&generated, ""),
+            }
+        };
+        let photo = |library: &Library| {
+            let mut m = Metadata {
+                make: "Nikon".into(),
+                model: "D600".into(),
+                lens_id: 165,
+                focal: 35.,
+                aperture: 2.,
+                width: 6034,
+                height: 4028,
+                ..Default::default()
+            };
+            m.lens_profiles = library.for_photo(&m);
+            m
+        };
+        for (a, b) in [
+            (
+                profile("35.0 mm f/1.8", None, ""),
+                profile("105.0 mm f/1.4", None, ""),
+            ),
+            (
+                profile("35.0 mm f/1.8", Some(""), "A"),
+                profile("105.0 mm f/1.4", Some(""), "B"),
+            ),
+            (
+                profile("35.0 mm f/1.8", None, "Custom"),
+                profile("105.0 mm f/1.4", None, "Custom"),
+            ),
+        ] {
+            let library = Library::from_texts([("a.lcp", a.as_str()), ("b.lcp", b.as_str())]);
+            let m = photo(&library);
+            assert!(m.lens_profiles.auto(&m).is_none());
+            assert_eq!(m.lens_profiles.lens_by_id(&m), None);
+        }
+        // Two lenses in one file, in either order, are two lenses too.
+        let entry = |text: &str| {
+            let start = text.find("<rdf:li>").unwrap();
+            let end = text.find("</rdf:li>").unwrap() + "</rdf:li>".len();
+            text[start..end].to_string()
+        };
+        let f18 = profile("35.0 mm f/1.8", None, "Custom");
+        let f14 = profile("105.0 mm f/1.4", None, "Custom").replace("-0.1", "-0.2");
+        for (a, b) in [(&f18, &f14), (&f14, &f18)] {
+            let combined = a.replace(&entry(a), &(entry(a) + &entry(b)));
+            assert_eq!(parse(&combined).unwrap().len(), 2);
+            let library = Library::from_texts([("combined.lcp", combined.as_str())]);
+            let m = photo(&library);
+            assert!(m.lens_profiles.auto(&m).is_none());
+            assert_eq!(m.lens_profiles.lens_by_id(&m), None);
+        }
+    }
+    #[test]
+    fn a_lens_described_by_its_focal_range_is_named_as_camera_raw_names_it() {
+        assert_eq!(
+            lens_info_name([18., 55., 3.5, 5.6]),
+            "18.0-55.0 mm f/3.5-5.6"
+        );
+        assert_eq!(lens_info_name([35., 35., 1.8, 1.8]), "35.0 mm f/1.8");
+        assert_eq!(lens_info_name([24., 120., 4., 4.]), "24.0-120.0 mm f/4.0");
+    }
+    #[test]
     fn a_pentax_lens_type_identifies_and_names_the_lens() {
         // Pentax bodies write no lens model (a K-x DNG among them, issue #501), only
-        // the maker note's two-byte LensType, which LibRaw reads as one number and
+        // the maker note's two-byte LensType, which the decoder reads as one number and
         // Adobe's Pentax profiles write as stCamera:LensID "4 252". Profiles of newer
         // lenses are made by Ricoh, which makes Pentax cameras.
         let pentax = |make: &str, lens: &str, id: &str| {
@@ -1063,6 +1750,184 @@ mod tests {
         std::fs::write(&bad, "not xml").unwrap();
         assert!(import_into(&[bad], &dst).is_err());
     }
+    /// The lens models of the profiles `profiles` holds at `now`, by file.
+    fn lenses_at(profiles: &Profiles, now: std::time::Instant) -> Vec<(String, String)> {
+        lenses_at_wall(profiles, now, SystemTime::now())
+    }
+    /// The lens models of the profiles `profiles` holds at `(now, wall)`, by file.
+    fn lenses_at_wall(
+        profiles: &Profiles,
+        now: std::time::Instant,
+        wall: SystemTime,
+    ) -> Vec<(String, String)> {
+        let library = profiles
+            .0
+            .cache
+            .current_at(&profiles.0.dirs, None, now, wall);
+        let mut out: Vec<(String, String)> = library
+            .profiles
+            .iter()
+            .map(|p| (p.filename.clone(), p.lens_model.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+    fn lens_file(model: &str) -> String {
+        test_profile("SONY", model, &format!("Adobe ({model})"), 0.01, -0.1)
+    }
+    /// A profile added, renamed over another or removed, as imports and
+    /// editors' saves land, is seen by the next photo opened, however soon.
+    #[test]
+    fn a_profile_added_renamed_over_or_removed_is_seen_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("lens-profiles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.lcp"), lens_file("A")).unwrap();
+        let profiles = Profiles::in_data_dirs(&[d.path().to_path_buf()]);
+        let now = std::time::Instant::now();
+        let one = |f: &str, m: &str| (f.to_string(), format!("SONY {m}"));
+        assert_eq!(lenses_at(&profiles, now), [one("a.lcp", "A")]);
+
+        let imported = import_each(&[write_source(&d, "b.lcp", "B")], &dir);
+        assert_eq!(imported.imported.len(), 1, "{:?}", imported.refused);
+        assert_eq!(
+            lenses_at(&profiles, now),
+            [one("a.lcp", "A"), one("b.lcp", "B")]
+        );
+
+        // Saved as a new file renamed over the old one.
+        std::fs::write(dir.join("a.lcp.tmp"), lens_file("A2")).unwrap();
+        std::fs::rename(dir.join("a.lcp.tmp"), dir.join("a.lcp")).unwrap();
+        assert_eq!(
+            lenses_at(&profiles, now),
+            [one("a.lcp", "A2"), one("b.lcp", "B")]
+        );
+
+        std::fs::remove_file(dir.join("b.lcp")).unwrap();
+        assert_eq!(lenses_at(&profiles, now), [one("a.lcp", "A2")]);
+    }
+    /// Sets the modification time of the folder `dir`.
+    #[cfg(unix)]
+    fn set_folder_modified(dir: &Path, time: SystemTime) {
+        std::fs::File::open(dir)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    }
+    /// A profile added within the tick of the folder's clock its last change
+    /// fell in leaves the folder's time as it was: Windows' clock ticks every
+    /// ~15.6 ms, FAT's every two seconds. It is still seen at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_profile_added_within_the_folder_clocks_tick_is_seen_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("lens-profiles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.lcp"), lens_file("A")).unwrap();
+        let profiles = Profiles::in_data_dirs(&[d.path().to_path_buf()]);
+        let now = std::time::Instant::now();
+        assert_eq!(lenses_at(&profiles, now).len(), 1);
+        let tick = std::fs::metadata(&dir).unwrap().modified().unwrap();
+        std::fs::write(dir.join("b.lcp"), lens_file("B")).unwrap();
+        set_folder_modified(&dir, tick);
+        assert_eq!(lenses_at(&profiles, now).len(), 2);
+    }
+    /// In a folder whose time has settled (so the fast path is active), a
+    /// profile added, renamed over another or removed moves the folder's time
+    /// and leaves the fast path at once.
+    #[cfg(unix)]
+    #[test]
+    fn a_settled_folder_sees_a_profile_added_renamed_over_or_removed_at_once() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("lens-profiles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.lcp"), lens_file("A")).unwrap();
+        let profiles = Profiles::in_data_dirs(&[d.path().to_path_buf()]);
+        let now = std::time::Instant::now();
+        let one = |f: &str, m: &str| (f.to_string(), format!("SONY {m}"));
+        let settle = || {
+            set_folder_modified(&dir, SystemTime::now() - Duration::from_secs(10));
+        };
+
+        settle();
+        assert_eq!(lenses_at(&profiles, now), [one("a.lcp", "A")]);
+        assert!(profiles.0.cache.lock().entry.as_ref().unwrap().settled);
+
+        let imported = import_each(&[write_source(&d, "b.lcp", "B")], &dir);
+        assert_eq!(imported.imported.len(), 1, "{:?}", imported.refused);
+        assert_eq!(
+            lenses_at(&profiles, now),
+            [one("a.lcp", "A"), one("b.lcp", "B")]
+        );
+
+        settle();
+        assert_eq!(
+            lenses_at(&profiles, now),
+            [one("a.lcp", "A"), one("b.lcp", "B")]
+        );
+        assert!(profiles.0.cache.lock().entry.as_ref().unwrap().settled);
+        std::fs::write(dir.join("a.lcp.tmp"), lens_file("A2")).unwrap();
+        std::fs::rename(dir.join("a.lcp.tmp"), dir.join("a.lcp")).unwrap();
+        assert_eq!(
+            lenses_at(&profiles, now),
+            [one("a.lcp", "A2"), one("b.lcp", "B")]
+        );
+
+        settle();
+        assert_eq!(
+            lenses_at(&profiles, now),
+            [one("a.lcp", "A2"), one("b.lcp", "B")]
+        );
+        assert!(profiles.0.cache.lock().entry.as_ref().unwrap().settled);
+        std::fs::remove_file(dir.join("b.lcp")).unwrap();
+        assert_eq!(lenses_at(&profiles, now), [one("a.lcp", "A2")]);
+    }
+    /// Once a folder's modification time has settled, an unchanged folder time
+    /// hits the fast path until [`LibraryCache::RECHECK`], when a profile
+    /// rewritten in place is seen.
+    #[test]
+    fn a_profile_rewritten_in_place_is_seen_after_the_recheck() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("lens-profiles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.lcp"), lens_file("A")).unwrap();
+        let profiles = Profiles::in_data_dirs(&[d.path().to_path_buf()]);
+        let now = std::time::Instant::now();
+        let settled_wall = SystemTime::now() + LibraryCache::SETTLED + Duration::from_secs(1);
+        assert_eq!(lenses_at_wall(&profiles, now, settled_wall)[0].1, "SONY A");
+        std::fs::write(dir.join("a.lcp"), lens_file("A, rewritten")).unwrap();
+        // Still inside the recheck window with an unchanged folder time: fast path.
+        assert_eq!(lenses_at_wall(&profiles, now, settled_wall)[0].1, "SONY A");
+        assert_eq!(
+            lenses_at_wall(&profiles, now + LibraryCache::RECHECK, settled_wall)[0].1,
+            "SONY A, rewritten"
+        );
+    }
+    /// [`Profiles::invalidate`] forces the next read past a settled folder-time
+    /// fast path without waiting for [`LibraryCache::RECHECK`].
+    #[test]
+    fn invalidate_forces_a_rescan_past_a_settled_cache() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path().join("lens-profiles");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a.lcp"), lens_file("A")).unwrap();
+        let profiles = Profiles::in_data_dirs(&[d.path().to_path_buf()]);
+        let now = std::time::Instant::now();
+        let settled_wall = SystemTime::now() + LibraryCache::SETTLED + Duration::from_secs(1);
+        assert_eq!(lenses_at_wall(&profiles, now, settled_wall)[0].1, "SONY A");
+        std::fs::write(dir.join("a.lcp"), lens_file("A, invalidated")).unwrap();
+        assert_eq!(lenses_at_wall(&profiles, now, settled_wall)[0].1, "SONY A");
+        profiles.invalidate();
+        assert_eq!(
+            lenses_at_wall(&profiles, now, settled_wall)[0].1,
+            "SONY A, invalidated"
+        );
+    }
+    fn write_source(d: &tempfile::TempDir, name: &str, model: &str) -> PathBuf {
+        let path = d.path().join(name);
+        std::fs::write(&path, lens_file(model)).unwrap();
+        path
+    }
     #[test]
     fn library_stamp_follows_files_replaced_in_place() {
         let d = tempfile::tempdir().unwrap();
@@ -1074,6 +1939,13 @@ mod tests {
         assert_ne!(stamp(&dirs), before);
     }
 }
+
+#[path = "lcp_index.rs"]
+mod index;
+
+#[cfg(test)]
+#[path = "lcp_index_tests.rs"]
+mod index_tests;
 
 #[cfg(test)]
 #[path = "lcp_normalization_tests.rs"]

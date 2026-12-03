@@ -1,11 +1,10 @@
 //! The rows of the Library's Metadata panel, as Lightroom's: a caption
 //! column, then a value or a text field, at a fixed height so the panel never
 //! widens or reflows.
-use crate::app::design::{self, Tone, size, space, text};
-use crate::app::theme;
+use crate::app::ui::design::{self, Tone, size, space, text};
+use crate::app::ui::theme;
 use eframe::egui::{self, Color32};
 
-/// The height of a row.
 pub(super) const ROW: f32 = size::ROW;
 /// The caption's right edge, from the row's left.
 const CAPTION_RIGHT: f32 = 84.;
@@ -53,14 +52,34 @@ pub(super) fn field_rect(rect: egui::Rect) -> egui::Rect {
         egui::pos2(rect.right(), rect.bottom() - 1.),
     )
 }
-/// A text field styled as the panel's values.
+/// A text field styled as the panel's values, filled as a text field while
+/// the pointer is over it (`hovered`) so it shows it can be typed in.
 pub(super) fn panel_edit<'t>(
     palette: &theme::Palette,
     edit: egui::TextEdit<'t>,
+    hovered: bool,
 ) -> egui::TextEdit<'t> {
-    edit.font(font())
+    let edit = edit
+        .font(font())
         .text_color(palette.tone(VALUE_GRAY))
-        .margin(design::margin(space::XS, space::HAIR))
+        .margin(design::margin(space::XS, space::HAIR));
+    if hovered {
+        edit.background_color(palette.tone(Tone::FIELD))
+    } else {
+        edit
+    }
+}
+/// A field standing on its own in a panel, as the Keywording panel's entry
+/// and the Keyword List's filter: filled and inset, [`size::FIELD`] tall.
+pub(super) fn filled_edit<'t>(
+    palette: &theme::Palette,
+    edit: egui::TextEdit<'t>,
+) -> egui::TextEdit<'t> {
+    edit.font(egui::FontId::proportional(text::LABEL))
+        .text_color(palette.tone(Tone::TEXT))
+        .background_color(palette.tone(Tone::FIELD))
+        .margin(design::margin(space::M, space::XS))
+        .vertical_align(egui::Align::Center)
 }
 /// One line of `text` from `left_center`, cut short to `width`.
 pub(super) fn paint_truncated(

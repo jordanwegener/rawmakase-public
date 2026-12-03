@@ -6,7 +6,7 @@
 //! ([`placement`]) and what the user made of it ([`user_state`]).
 use super::super::PhotoId;
 use super::super::db::{Reads, Row, Sql, sql};
-use super::super::value::{FromRow, FromValue, ValueError, ValueRef};
+use super::super::value::{FromRow, ValueRef};
 use anyhow::Result;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
@@ -15,7 +15,7 @@ use std::collections::HashMap;
 /// photo's rows and every row keyed by its photo, written out whole so the
 /// portable-SQL check reads them.
 /// `family_tables_cover_the_schema` checks it against `schema.sql`.
-pub(super) const PHOTO_TABLES: [(&str, Sql, Sql); 16] = [
+pub(super) const PHOTO_TABLES: [(&str, Sql, Sql); 20] = [
     (
         "photo_keywords",
         sql!("SELECT * FROM photo_keywords WHERE photo=?"),
@@ -57,9 +57,19 @@ pub(super) const PHOTO_TABLES: [(&str, Sql, Sql); 16] = [
         sql!("SELECT photo, * FROM photo_checksums"),
     ),
     (
+        "editable_previews",
+        sql!("SELECT * FROM editable_previews WHERE photo=?"),
+        sql!("SELECT photo, * FROM editable_previews"),
+    ),
+    (
         "photo_sequences",
         sql!("SELECT * FROM photo_sequences WHERE photo=?"),
         sql!("SELECT photo, * FROM photo_sequences"),
+    ),
+    (
+        "photo_import_facts",
+        sql!("SELECT * FROM photo_import_facts WHERE photo=?"),
+        sql!("SELECT photo, * FROM photo_import_facts"),
     ),
     (
         "photo_fields",
@@ -96,34 +106,58 @@ pub(super) const PHOTO_TABLES: [(&str, Sql, Sql); 16] = [
         sql!("SELECT * FROM stack_photos WHERE photo=?"),
         sql!("SELECT photo, * FROM stack_photos"),
     ),
+    (
+        "photo_uuids",
+        sql!("SELECT * FROM photo_uuids WHERE photo=?"),
+        sql!("SELECT photo, * FROM photo_uuids"),
+    ),
+    (
+        "photo_notes",
+        sql!("SELECT * FROM photo_notes WHERE photo=?"),
+        sql!("SELECT photo, * FROM photo_notes"),
+    ),
 ];
 
 /// SHA-256 of a family's photos and their rows.
 pub type FamilyDigest = [u8; 32];
 
-/// One column's value, tagged by class and length-prefixed.
-struct Stored(Vec<u8>);
-impl FromValue for Stored {
-    fn from_value(value: ValueRef<'_>) -> Result<Self, ValueError> {
-        let (tag, bytes): (u8, Vec<u8>) = match value {
-            ValueRef::Null => (0, Vec::new()),
-            ValueRef::Integer(i) => (1, i.to_le_bytes().to_vec()),
-            ValueRef::Real(f) => (2, f.to_bits().to_le_bytes().to_vec()),
-            ValueRef::Text(t) => (3, t.to_vec()),
-            ValueRef::Blob(b) => (4, b.to_vec()),
-        };
-        let mut out = vec![tag];
-        out.extend((bytes.len() as u64).to_le_bytes());
-        out.extend(bytes);
-        Ok(Self(out))
+/// Encodes one column's value, tagged by class and length-prefixed, into `out`.
+fn push_value(out: &mut Vec<u8>, value: ValueRef<'_>) {
+    match value {
+        ValueRef::Null => {
+            out.push(0);
+            out.extend(0u64.to_le_bytes());
+        }
+        ValueRef::Integer(i) => {
+            out.push(1);
+            out.extend(8u64.to_le_bytes());
+            out.extend(i.to_le_bytes());
+        }
+        ValueRef::Real(f) => {
+            out.push(2);
+            out.extend(8u64.to_le_bytes());
+            out.extend(f.to_bits().to_le_bytes());
+        }
+        ValueRef::Text(t) => {
+            out.push(3);
+            out.extend((t.len() as u64).to_le_bytes());
+            out.extend_from_slice(t);
+        }
+        ValueRef::Blob(b) => {
+            out.push(4);
+            out.extend((b.len() as u64).to_le_bytes());
+            out.extend_from_slice(b);
+        }
     }
 }
 /// Columns `from..` of `row`, as bytes.
 fn encode(row: &Row<'_>, from: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(row.len().saturating_sub(from) * 16);
     for i in from..row.len() {
-        let value: Stored = row.get(i)?;
-        out.extend(value.0);
+        row.visit(i, |value| {
+            push_value(&mut out, value);
+            Ok(())
+        })?;
     }
     Ok(out)
 }
@@ -162,6 +196,11 @@ impl PhotoRows {
         sha.update(&self.photo);
         self.tables.resize(PHOTO_TABLES.len(), Vec::new());
         for ((name, ..), mut rows) in PHOTO_TABLES.iter().zip(self.tables) {
+            // Not even its name when it has no rows, as [`user_state`] gives
+            // it: the digest stays the one releases before it journalled.
+            if (*name == FILLED_IN_ON_OPEN || *name == ADDED_SINCE) && rows.is_empty() {
+                continue;
+            }
             rows.sort();
             sha.update(name.as_bytes());
             sha.update((rows.len() as u64).to_le_bytes());
@@ -184,11 +223,54 @@ fn combine(mut members: Vec<(PhotoId, [u8; 32])>) -> FamilyDigest {
     sha.finalize().into()
 }
 
-/// The tables only background reads write (checksums, photo info,
-/// sequences), which [`user_state`] leaves out so a queued read can't change
-/// it.
-pub(in crate::catalog) const BACKGROUND_TABLES: [&str; 3] =
-    ["photo_checksums", "photo_info", "photo_sequences"];
+/// The tables background reads write (checksums, photo info, sequences, the
+/// EXIF capture time of import facts) and the editable previews background
+/// builds record, which [`user_state`] leaves out so a queued read or build
+/// can't change it.
+pub(in crate::catalog) const BACKGROUND_TABLES: [&str; 5] = [
+    "editable_previews",
+    "photo_checksums",
+    "photo_info",
+    "photo_sequences",
+    "photo_import_facts",
+];
+
+/// A photo's UUID, which [`user_state`] leaves out too: the first open in a
+/// release that has them fills it in for every photo, and must not make an
+/// operation an earlier release journalled look changed in the catalog. Its
+/// digest leaves out the table's name too, so it is the one those releases
+/// computed. A photo replaced by another under its id is told by its
+/// `photos` row.
+pub(in crate::catalog) const FILLED_IN_ON_OPEN: &str = "photo_uuids";
+
+/// A table added since releases journalled digests: a photo without rows in
+/// it leaves out its name too, so its digest is the one they computed.
+const ADDED_SINCE: &str = "photo_notes";
+
+/// Transient per-photo tables that hold outbound work queues rather than photo
+/// state and are excluded completely from both [`family`] and [`user_state`]
+/// digests.
+#[cfg(test)]
+pub(in crate::catalog) const UNHASHED_PHOTO_TABLES: [&str; 1] = ["sidecar_pending"];
+
+/// Whether photo `id` has rows in a table [`user_state`] covers, but the
+/// tables named in `except`: what was made of it beyond its `photos` row.
+pub(in crate::catalog) fn has_user_rows(
+    db: &impl Reads,
+    id: PhotoId,
+    except: &[&str],
+) -> Result<bool> {
+    for (name, one, _) in &PHOTO_TABLES {
+        if BACKGROUND_TABLES.contains(name) || *name == FILLED_IN_ON_OPEN || except.contains(name) {
+            continue;
+        }
+        let found: Vec<Encoded> = db.read(*one, &[&id])?;
+        if !found.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// The `photos` columns [`user_state`] covers: all but where the photo is
 /// (`folder`, `filename`, which [`placement`] covers) and `captured`, the
@@ -248,8 +330,9 @@ pub(in crate::catalog) fn placement(
 }
 
 /// What the user made of the family of `master`: [`family`]'s rows without
-/// where the photos are and without what only background reads write
-/// ([`BACKGROUND_TABLES`], `photos.captured`), so edits, History, metadata,
+/// where the photos are, without what only background reads write
+/// ([`BACKGROUND_TABLES`], `photos.captured`) and without their UUIDs
+/// ([`FILLED_IN_ON_OPEN`]), so edits, History, metadata,
 /// keywords and collections changed by another connection or release are
 /// seen while a queued background result changes nothing. `None` when
 /// `master` is no photo.
@@ -275,7 +358,7 @@ pub(in crate::catalog) fn user_state(
             tables: Vec::new(),
         };
         for (name, one, _) in &PHOTO_TABLES {
-            if BACKGROUND_TABLES.contains(name) {
+            if BACKGROUND_TABLES.contains(name) || *name == FILLED_IN_ON_OPEN {
                 rows.tables.push(Vec::new());
                 continue;
             }
@@ -290,7 +373,7 @@ pub(in crate::catalog) fn user_state(
 /// The digest of the family of `master` as `db` has it now: its photos (the
 /// master and every row whose master it is), by id, and for each every row
 /// of every table that holds its rows. `None` when `master` is no photo.
-pub(super) fn family(db: &impl Reads, master: PhotoId) -> Result<Option<FamilyDigest>> {
+pub(in crate::catalog) fn family(db: &impl Reads, master: PhotoId) -> Result<Option<FamilyDigest>> {
     let members: Vec<PhotoId> = db.read(
         sql!("SELECT id FROM photos WHERE id=? OR master_id=?"),
         &[&master, &master],

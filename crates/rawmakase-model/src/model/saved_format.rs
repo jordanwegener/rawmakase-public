@@ -22,12 +22,38 @@ pub const BEFORE_ONE_ENGINE: u32 = 10;
 /// it, keeping it "preserved without changes" rather than rendering or saving it
 /// without its lens. Every other recipe stays [`SCHEMA`], so they still read it.
 pub const LENSFUN_SCHEMA: u32 = 12;
+/// The version a recipe with AI Denoise on, or its Amount moved from the default, is
+/// written as: releases before it read up to [`LENSFUN_SCHEMA`] and refuse it rather
+/// than render it without AI Denoise (or drop the setting when saving). Every other
+/// recipe keeps its version.
+pub const AI_DENOISE_SCHEMA: u32 = 13;
+/// The version a recipe with HDR editing on is written as: releases before it read up
+/// to [`AI_DENOISE_SCHEMA`] and refuse it rather than render it as SDR (or drop the
+/// setting when saving). HDR values kept while HDR is off don't need it: those
+/// releases keep them as unknown settings and render the edit as it should.
+pub const HDR_SCHEMA: u32 = 14;
+/// The version a recipe holding an AI Remove spot (a generated patch) is written
+/// as: releases before it read up to [`HDR_SCHEMA`] and refuse it rather than
+/// drop the spot, whose pixels they can't render, when saving.
+pub const GENERATED_SPOTS_SCHEMA: u32 = 15;
+/// The version a recipe with a Color Range area sample (a dragged box) is written
+/// as: releases before it read up to [`GENERATED_SPOTS_SCHEMA`] and refuse it
+/// rather than fail to read the mask or save it without the area.
+pub const AREA_SAMPLES_SCHEMA: u32 = 16;
 /// The newest version this release reads.
-pub const NEWEST: u32 = LENSFUN_SCHEMA;
+pub const NEWEST: u32 = AREA_SAMPLES_SCHEMA;
 
-/// The version to save `recipe` as.
+/// The version to save `recipe` as: the newest any of its settings needs.
 pub fn schema_for(recipe: &super::recipe::Recipe) -> u32 {
-    if recipe.uses_lensfun() {
+    if recipe.uses_area_samples() {
+        AREA_SAMPLES_SCHEMA
+    } else if recipe.uses_generated() {
+        GENERATED_SPOTS_SCHEMA
+    } else if recipe.uses_hdr() {
+        HDR_SCHEMA
+    } else if !recipe.ai_denoise.is_default() {
+        AI_DENOISE_SCHEMA
+    } else if recipe.uses_lensfun() {
         LENSFUN_SCHEMA
     } else {
         SCHEMA
@@ -35,10 +61,12 @@ pub fn schema_for(recipe: &super::recipe::Recipe) -> u32 {
 }
 
 /// Recipe settings of earlier releases that chose a rendering engine or an
-/// operator for a control: the process version, five opt-in flags and the
-/// eighteen per-control operator choices. They mean nothing to the one engine and
-/// are dropped; every other setting, known or not, is kept.
+/// operator for a control (the process version, five opt-in flags and the
+/// eighteen per-control operator choices), and `preset_settings`, the copy of an
+/// applied XMP preset's settings recipes kept and nothing read. They mean nothing to
+/// the one engine and are dropped; every other setting, known or not, is kept.
 pub const OBSOLETE_SETTINGS: &[&str] = &[
+    "preset_settings",
     "engine",
     "profile_tone",
     "wide_gamut_curves",
@@ -64,6 +92,61 @@ pub const OBSOLETE_SETTINGS: &[&str] = &[
     "gamut_model",
     "noise_model",
 ];
+
+/// Writes `recipe` inside a saved envelope (a native preset, a legacy sidecar):
+/// inline, with an empty `preset_settings`, which every release before its removal
+/// requires of a recipe it reads. A catalog's stored form leaves it out
+/// ([`crate::model::stored_recipe`]): no release that reads a catalog's recipes
+/// opens a catalog of that format.
+pub fn serialize_envelope_recipe<S: serde::Serializer>(
+    recipe: &super::recipe::Recipe,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    /// The recipe as it serializes, written exactly as before, then the empty map.
+    #[derive(serde::Serialize)]
+    struct Envelope<'a> {
+        #[serde(flatten)]
+        recipe: &'a super::recipe::Recipe,
+        preset_settings: Empty,
+    }
+    #[derive(serde::Serialize)]
+    struct Empty {}
+    serde::Serialize::serialize(
+        &Envelope {
+            recipe,
+            preset_settings: Empty {},
+        },
+        s,
+    )
+}
+
+/// `recipe` whole in its saved envelope, inline, at the version its settings
+/// need ([`schema_for`]): what a legacy sidecar holds, and what
+/// [`from_text`] reads back.
+pub fn to_text(recipe: &super::recipe::Recipe) -> String {
+    #[derive(serde::Serialize)]
+    struct Saved<'a> {
+        schema: u32,
+        pipeline: u32,
+        #[serde(serialize_with = "serialize_envelope_recipe")]
+        recipe: &'a super::recipe::Recipe,
+    }
+    let schema = schema_for(recipe);
+    serde_json::to_string(&Saved {
+        schema,
+        pipeline: schema,
+        recipe,
+    })
+    .expect("a recipe serializes")
+}
+
+/// A recipe in its saved envelope ([`to_text`]), of this release or an
+/// earlier one, brought up to date ([`migrate_recipe`]).
+pub fn from_text(text: &str) -> Result<super::recipe::Recipe> {
+    let mut value: serde_json::Value = serde_json::from_str(text)?;
+    migrate_recipe(&mut value)?;
+    Ok(serde_json::from_value(value["recipe"].take())?)
+}
 
 /// Whether `key` is one of the [`OBSOLETE_SETTINGS`].
 pub fn is_obsolete(key: &str) -> bool {
@@ -94,7 +177,9 @@ pub(crate) fn unknown_settings<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<String, serde_json::Value>, D::Error> {
     let mut unknown = BTreeMap::<String, serde_json::Value>::deserialize(d)?;
-    unknown.retain(|key, _| !is_obsolete(key));
+    // A stored recipe's reference to its look's settings, which reading resolves and
+    // the next save writes again from the profile (`stored_recipe`).
+    unknown.retain(|key, _| !is_obsolete(key) && key != super::stored_recipe::LOOK_SOURCE);
     Ok(unknown)
 }
 
@@ -144,9 +229,11 @@ mod tests {
             assert!(v["recipe"].get("engine").is_none(), "{version}");
             assert_eq!(v["recipe"]["exposure"], 0.5);
         }
-        let mut v = serde_json::json!({"schema": 12, "pipeline": 12, "recipe": {}});
-        assert!(super::migrate_recipe(&mut v).is_ok());
-        let mut v = serde_json::json!({"schema": 13, "pipeline": 13, "recipe": {}});
+        for version in [12, 13, 14, 15, 16] {
+            let mut v = serde_json::json!({"schema": version, "pipeline": version, "recipe": {}});
+            assert!(super::migrate_recipe(&mut v).is_ok());
+        }
+        let mut v = serde_json::json!({"schema": 17, "pipeline": 17, "recipe": {}});
         assert!(super::migrate_recipe(&mut v).is_err());
         let mut v = serde_json::json!({"schema": 5, "pipeline": 6, "recipe": {}});
         assert!(super::migrate_recipe(&mut v).is_err());
@@ -177,12 +264,13 @@ mod tests {
         recipe
     }
     #[test]
-    fn the_obsolete_settings_are_the_eighteen_operators_and_six_selectors() {
+    fn the_obsolete_settings_are_the_eighteen_operators_six_selectors_and_the_preset_copy() {
         let models = super::OBSOLETE_SETTINGS
             .iter()
             .filter(|key| key.ends_with("_model"))
             .count();
-        assert_eq!((models, super::OBSOLETE_SETTINGS.len()), (18, 24));
+        assert_eq!((models, super::OBSOLETE_SETTINGS.len()), (18, 25));
+        assert!(super::is_obsolete("preset_settings"));
         // None of them is a setting this build reads.
         let known = serde_json::to_value(crate::model::recipe::Recipe::default()).unwrap();
         for key in super::OBSOLETE_SETTINGS {
@@ -335,18 +423,38 @@ mod tests {
             feather: 0.5,
             opacity: 1.,
             offset: [0.05, 0.],
+            patch: None,
         });
         let (saved, local) = r.split_local();
-        let json = serde_json::to_value(&saved).unwrap();
-        let written: Vec<&str> = json
+        // The envelope (a preset, a legacy sidecar) writes them all, `preset_settings`
+        // included, which releases before its removal require.
+        let mut envelope = Vec::new();
+        super::serialize_envelope_recipe(&saved, &mut serde_json::Serializer::new(&mut envelope))
+            .unwrap();
+        let enveloped: serde_json::Value = serde_json::from_slice(&envelope).unwrap();
+        let mut written: Vec<&str> = enveloped
             .as_object()
             .unwrap()
             .keys()
             .map(String::as_str)
             .collect();
+        written.sort();
         assert_eq!(
             written, SAVED_FIELDS,
             "a saved recipe's fields changed; see SAVED_FIELDS before updating it"
+        );
+        assert_eq!(enveloped["preset_settings"], serde_json::json!({}));
+        // The recipe itself no longer holds the copy.
+        let json = serde_json::to_value(&saved).unwrap();
+        let mut without: Vec<&str> = SAVED_FIELDS.to_vec();
+        without.retain(|f| *f != "preset_settings");
+        assert_eq!(
+            json.as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            without
         );
         let mut v =
             serde_json::json!({"schema": super::SCHEMA, "pipeline": super::SCHEMA, "recipe": json});
@@ -360,10 +468,169 @@ mod tests {
         assert_eq!(newer.exposure, 0.5);
         let again = serde_json::to_value(&newer).unwrap();
         assert_eq!(again["future_slider"], serde_json::json!([1, 2]));
-        // A development build's schema 7, with spots in the recipe, still loads them.
-        let mut v = serde_json::json!({"schema": 7, "pipeline": 7, "recipe": serde_json::to_value(&r).unwrap()});
-        super::migrate_recipe(&mut v).unwrap();
-        let old: Recipe = serde_json::from_value(v["recipe"].clone()).unwrap();
-        assert_eq!(old.retouch, r.retouch);
+    }
+
+    /// AI Denoise needs schema 13 whenever it is not the default, switched off with a
+    /// moved Amount too; a recipe without it keeps the version it had.
+    #[test]
+    fn ai_denoise_is_saved_as_its_own_schema_only_when_set() {
+        use super::super::{ai_denoise::AiDenoise, recipe::Recipe};
+        let mut r = Recipe::default();
+        assert_eq!(super::schema_for(&r), super::SCHEMA);
+        assert!(
+            serde_json::to_value(&r)
+                .unwrap()
+                .get("ai_denoise")
+                .is_none()
+        );
+        for setting in [
+            AiDenoise {
+                enabled: true,
+                amount: 0.5,
+            },
+            AiDenoise {
+                enabled: false,
+                amount: 0.7,
+            },
+        ] {
+            r.ai_denoise = setting;
+            assert_eq!(super::schema_for(&r), super::AI_DENOISE_SCHEMA);
+            let saved = serde_json::to_value(&r).unwrap();
+            let read: Recipe = serde_json::from_value(saved).unwrap();
+            assert_eq!(read.ai_denoise, setting);
+            assert!(read.unknown.is_empty());
+        }
+        // A release that knows nothing of it reads up to 12 only.
+        const { assert!(super::AI_DENOISE_SCHEMA > super::LENSFUN_SCHEMA) };
+    }
+
+    /// HDR on needs schema 14, over AI Denoise's 13, and a release that reads up to 13
+    /// refuses it. Values kept while HDR is off keep the version the recipe had: such a
+    /// release keeps them as unknown settings, and they come back unchanged.
+    #[test]
+    fn active_hdr_is_saved_as_its_own_schema_and_kept_values_are_not() {
+        use super::super::{hdr::HdrSettings, recipe::Recipe};
+        let mut r = Recipe::default();
+        assert!(serde_json::to_value(&r).unwrap().get("hdr").is_none());
+        r.hdr = HdrSettings {
+            limit: 3.,
+            ..Default::default()
+        };
+        r.hdr.sdr.brightness = 0.3;
+        assert_eq!(super::schema_for(&r), super::SCHEMA);
+        r.ai_denoise.enabled = true;
+        assert_eq!(super::schema_for(&r), super::AI_DENOISE_SCHEMA);
+        let envelope = |r: &Recipe| {
+            serde_json::json!({
+                "schema": super::schema_for(r),
+                "pipeline": super::schema_for(r),
+                "recipe": serde_json::to_value(r).unwrap(),
+            })
+        };
+        // An earlier release reads it, keeping `hdr` as an unknown setting.
+        let kept = envelope(&r);
+        assert!(super::reads(&kept, super::AI_DENOISE_SCHEMA));
+        assert!(kept["recipe"]["hdr"].is_object());
+        let read: Recipe = serde_json::from_value(kept["recipe"].clone()).unwrap();
+        assert_eq!(read.hdr, r.hdr);
+        assert!(read.validate().is_ok());
+
+        r.hdr.enabled = true;
+        assert_eq!(super::schema_for(&r), super::HDR_SCHEMA);
+        let active = envelope(&r);
+        assert!(!super::reads(&active, super::AI_DENOISE_SCHEMA));
+        assert!(super::reads(&active, super::NEWEST));
+        let read: Recipe = serde_json::from_value(active["recipe"].clone()).unwrap();
+        assert_eq!(read.hdr, r.hdr);
+        assert!(read.unknown.is_empty());
+        // This release reads and renders it.
+        assert!(read.validate().is_ok());
+        const { assert!(super::HDR_SCHEMA > super::AI_DENOISE_SCHEMA) };
+    }
+
+    /// An AI Remove spot needs schema 15, over HDR's 14, and a release that reads
+    /// up to 14 refuses it rather than drop the spot when it saves.
+    #[test]
+    fn a_generated_spot_is_saved_as_its_own_schema() {
+        use super::super::recipe::Recipe;
+        use super::super::retouch::{RetouchMode, RetouchOp, RetouchPatch, RetouchShape};
+        let mut r = Recipe::default();
+        r.hdr.enabled = true;
+        r.retouch.push(RetouchOp {
+            mode: RetouchMode::Heal,
+            shape: RetouchShape::Spot {
+                center: [0.5, 0.5],
+                radius: 0.01,
+            },
+            feather: 0.5,
+            opacity: 1.,
+            offset: [0.05, 0.],
+            patch: None,
+        });
+        assert_eq!(super::schema_for(&r), super::HDR_SCHEMA);
+        r.retouch.push(RetouchOp {
+            mode: RetouchMode::Generate,
+            offset: [0.; 2],
+            patch: Some(RetouchPatch {
+                id: format!("sha256:{}", "b".repeat(64)),
+                width: 8,
+                height: 8,
+                rect: [0.4, 0.4, 0.6, 0.6],
+                generator: "dev.pch.ai-remove/remove".into(),
+                model: "m".into(),
+                ai_denoise: false,
+                summary: None,
+            }),
+            ..r.retouch[0].clone()
+        });
+        assert_eq!(super::schema_for(&r), super::GENERATED_SPOTS_SCHEMA);
+        let saved = serde_json::json!({
+            "schema": super::schema_for(&r),
+            "pipeline": super::schema_for(&r),
+            "recipe": r,
+        });
+        assert!(!super::reads(&saved, super::HDR_SCHEMA));
+        assert!(super::reads(&saved, super::NEWEST));
+        let read: Recipe = serde_json::from_value(saved["recipe"].clone()).unwrap();
+        assert_eq!(read.retouch, r.retouch);
+        assert!(r.mask_asset_ids().any(|id| id.ends_with(&"b".repeat(64))));
+        const { assert!(super::GENERATED_SPOTS_SCHEMA > super::HDR_SCHEMA) };
+    }
+    /// A Color Range area sample needs schema 16, over AI Remove's 15, and a
+    /// release that reads only up to 15 refuses it; a click's sample keeps the
+    /// recipe at the version it had.
+    #[test]
+    fn an_area_sample_is_saved_as_its_own_schema() {
+        use crate::model::masks::{ColorSample, MaskComponent, MaskGroup, MaskShape};
+        use crate::model::recipe::Recipe;
+        let mut r = Recipe::default();
+        let range = |samples| MaskGroup {
+            components: vec![MaskComponent::new(MaskShape::ColorRange {
+                samples,
+                amount: 0.5,
+            })],
+            ..Default::default()
+        };
+        r.masks
+            .push(range(vec![ColorSample::point([0.5, 0.1, 0.])]));
+        assert_eq!(super::schema_for(&r), super::SCHEMA);
+        r.masks.push(range(vec![ColorSample::Area(vec![
+            [0.5, 0.1, 0.],
+            [0.4, 0.1, 0.],
+        ])]));
+        assert_eq!(super::schema_for(&r), super::AREA_SAMPLES_SCHEMA);
+        let saved = serde_json::json!({
+            "schema": super::schema_for(&r),
+            "pipeline": super::schema_for(&r),
+            "recipe": r,
+        });
+        assert!(!super::reads(&saved, super::GENERATED_SPOTS_SCHEMA));
+        assert!(super::reads(&saved, super::NEWEST));
+        let read: Recipe = serde_json::from_value(saved["recipe"].clone()).unwrap();
+        assert_eq!(read.masks, r.masks);
+        // A release before area samples reads a sample as `[f32; 3]` and fails.
+        let area = &saved["recipe"]["masks"][1]["components"][0]["shape"]["ColorRange"]["samples"];
+        assert!(serde_json::from_value::<Vec<[f32; 3]>>(area.clone()).is_err());
+        const { assert!(super::AREA_SAMPLES_SCHEMA > super::GENERATED_SPOTS_SCHEMA) };
     }
 }

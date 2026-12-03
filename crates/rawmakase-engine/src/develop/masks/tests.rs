@@ -3,6 +3,7 @@ use super::*;
 use crate::model::masks::{BrushStroke, LocalAdjust, MaskComponent, MaskGroup, MaskOp, MaskShape};
 use crate::model::recipe::Recipe;
 use crate::{camera_data::CameraImage, develop::Geometry};
+use rawmakase_cancel::Cancel;
 use std::sync::Arc;
 
 fn image(width: u32, height: u32) -> CameraImage {
@@ -26,6 +27,7 @@ fn image(width: u32, height: u32) -> CameraImage {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
         recovered: Default::default(),
     }
 }
@@ -317,7 +319,7 @@ fn ranges_use_the_developed_colors() {
     let color = weights(
         &im,
         group(vec![MaskComponent::new(MaskShape::ColorRange {
-            samples: vec![red],
+            samples: vec![crate::model::masks::ColorSample::point(red)],
             amount: 0.5,
         })]),
         Some(&developed),
@@ -391,8 +393,8 @@ fn full_frame_mask_equals_the_global_slider() {
             }],
             ..base.clone()
         };
-        let a = crate::develop::render(&im, &masked.checked().unwrap(), 0).unwrap();
-        let b = crate::develop::render(&im, &global.checked().unwrap(), 0).unwrap();
+        let a = crate::develop::render(&im, &masked.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+        let b = crate::develop::render(&im, &global.checked().unwrap(), 0, Cancel::NEVER).unwrap();
         let max = a
             .pixels
             .iter()
@@ -412,7 +414,15 @@ fn full_frame_mask_equals_the_global_slider() {
 fn masked_shadows_adapts_black_locally_and_can_cancel_global_shadows() {
     let im = image(120, 80);
     let base = Recipe::with_profiles(&im.metadata, &[]);
-    for (global, local) in [(0., 1.), (0.5, -0.5), (0., 0.37)] {
+    for (global, local) in [
+        (0., 1.),
+        (0.5, -0.5),
+        (0., 0.37),
+        (0., -1.),
+        (-0.5, -0.3),
+        (-0.5, 0.5),
+        (0.3, -0.67),
+    ] {
         let recipe = Recipe {
             shadows: global,
             ..base.clone()
@@ -436,9 +446,10 @@ fn masked_shadows_adapts_black_locally_and_can_cancel_global_shadows() {
             shadows: global + local,
             ..base.clone()
         };
-        let a = crate::develop::render(&im, &masked.checked().unwrap(), 0).unwrap();
-        let b = crate::develop::render(&im, &recipe.checked().unwrap(), 0).unwrap();
-        let c = crate::develop::render(&im, &combined.checked().unwrap(), 0).unwrap();
+        let a = crate::develop::render(&im, &masked.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+        let b = crate::develop::render(&im, &recipe.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+        let c =
+            crate::develop::render(&im, &combined.checked().unwrap(), 0, Cancel::NEVER).unwrap();
         for y in 0..80 {
             for x in [10, 110] {
                 let i = y * 120 + x;
@@ -490,7 +501,7 @@ fn exposure_of_a_mask_scales_the_scene_as_the_global_slider_does() {
             &im,
             r,
             crate::develop::quality::Stage::SceneInput,
-            &std::sync::atomic::AtomicBool::new(false),
+            Cancel::NEVER,
         )
         .unwrap()
     };
@@ -503,6 +514,88 @@ fn exposure_of_a_mask_scales_the_scene_as_the_global_slider_does() {
         .map(|(x, y)| (x - y).abs() / y.abs().max(1e-3))
         .fold(0., f32::max);
     assert!(max < 1e-4, "{max}");
+}
+/// A mask's Exposure must not shift a pixel away from the pre-mask map's base level
+/// when Shadows/Highlights reads `LocalToneMap::base`: on a dark patch well under the
+/// white curve, a mask with Exposure +2 and Shadows +100 lifts by the same factor over
+/// Exposure +2 alone as Shadows +100 alone lifts over default.
+#[test]
+fn mask_exposure_keeps_shadows_base_on_the_measured_map() {
+    let mut im = image(120, 80);
+    // Dark left half (0.02), bright right half (2.0), plus a tiny 0.0001 anchor so
+    // default black is negligible on both 0.02 and 0.08, and 0.08 * lift at Shadows +25
+    // stays well under the white shoulder.
+    for y in 0..80usize {
+        for x in 0..120usize {
+            let v = if y < 2 && x < 20 {
+                0.0001
+            } else if x < 60 {
+                0.02
+            } else {
+                2.0
+            };
+            im.pixels[y * 120 + x] = [v; 3];
+        }
+    }
+    let base = Recipe::with_profiles(&im.metadata, &[]);
+    let everywhere = || MaskComponent {
+        invert: true,
+        ..MaskComponent::new(MaskShape::Linear {
+            from: [0., -3.],
+            to: [0., -2.9],
+        })
+    };
+    let masked_both = Recipe {
+        masks: vec![MaskGroup {
+            components: vec![everywhere()],
+            adjust: LocalAdjust {
+                exposure: 2.,
+                shadows: 0.25,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..base.clone()
+    };
+    let masked_exp = Recipe {
+        masks: vec![MaskGroup {
+            components: vec![everywhere()],
+            adjust: LocalAdjust {
+                exposure: 2.,
+                ..Default::default()
+            },
+            ..Default::default()
+        }],
+        ..base.clone()
+    };
+    let global_sh = Recipe {
+        shadows: 0.25,
+        ..base.clone()
+    };
+    let out = |r: &Recipe| {
+        crate::develop::quality::render_stage(
+            &im,
+            r,
+            crate::develop::quality::Stage::SceneOutput,
+            Cancel::NEVER,
+        )
+        .unwrap()
+    };
+    let r_both = out(&masked_both);
+    let r_exp = out(&masked_exp);
+    let g_sh = out(&global_sh);
+    let g_def = out(&base);
+    // Centre of the dark half: linear ProPhoto output of the scene tone stage.
+    let i = 40 * 120 + 25;
+    let ratio_masked = (r_both.pixels[i][1] / r_exp.pixels[i][1]).log2();
+    let ratio_global = (g_sh.pixels[i][1] / g_def.pixels[i][1]).log2();
+    // Both read the same pre-mask base level; a ~0.02 EV residual remains from the
+    // global tone curve's slight nonlinearity between 0.02 and 0.08 (pre-fix error was
+    // >0.5 EV when mask Exposure +2 shifted the local-tone base level).
+    assert!(
+        (ratio_masked - ratio_global).abs() < 0.03,
+        "mask Exposure shifted Shadows lift: masked {ratio_masked:+.3} EV vs global {ratio_global:+.3} EV"
+    );
 }
 #[test]
 fn partial_masks_blend_and_amount_scales() {
@@ -528,7 +621,7 @@ fn partial_masks_blend_and_amount_scales() {
             &im,
             r,
             crate::develop::quality::Stage::SceneInput,
-            &std::sync::atomic::AtomicBool::new(false),
+            Cancel::NEVER,
         )
         .unwrap()
     };
@@ -644,7 +737,7 @@ fn rendering_a_mask_whose_raster_is_missing_is_an_error_not_an_empty_mask() {
         masks: vec![group(vec![MaskComponent::new(missing)])],
         ..Default::default()
     };
-    let error = crate::develop::render(&im, &r.checked().unwrap(), 60)
+    let error = crate::develop::render(&im, &r.checked().unwrap(), 60, Cancel::NEVER)
         .err()
         .unwrap();
     assert!(error.to_string().contains("missing"), "{error}");
@@ -656,18 +749,18 @@ fn rendering_a_mask_whose_raster_is_missing_is_an_error_not_an_empty_mask() {
     described.width = 2;
     described.height = 3;
     r.masks[0].components[0].shape = MaskShape::Bitmap(described);
-    let error = crate::develop::render(&im, &r.checked().unwrap(), 60)
+    let error = crate::develop::render(&im, &r.checked().unwrap(), 60, Cancel::NEVER)
         .err()
         .unwrap();
     assert!(error.to_string().contains("damaged"), "{error}");
     // Hidden, the mask is not rendered and needs nothing.
     r.masks[0].hidden = true;
-    assert!(crate::develop::render(&im, &r.checked().unwrap(), 60).is_ok());
+    assert!(crate::develop::render(&im, &r.checked().unwrap(), 60, Cancel::NEVER).is_ok());
     // And its raster, once provided, renders.
     let (_, shape) = register(2, 2, vec![255; 4]);
     r.masks[0].hidden = false;
     r.masks[0].components[0].shape = shape;
-    assert!(crate::develop::render(&im, &r.checked().unwrap(), 60).is_ok());
+    assert!(crate::develop::render(&im, &r.checked().unwrap(), 60, Cancel::NEVER).is_ok());
 }
 
 #[test]
@@ -681,4 +774,88 @@ fn the_selection_input_keeps_switched_off_spots_off() {
         input.panels.state(Panel::RedEye),
         user.panels.state(Panel::RedEye)
     );
+}
+
+/// Saved masks record these texts: a change to how they are made
+/// makes every raster saved before it look made from another input.
+#[test]
+fn a_selections_input_is_known_by_the_texts_saved_masks_record() {
+    assert_eq!(
+        super::selection_image_key(2, 1, &[1, 2, 3, 4, 5, 6]),
+        "3baabbb886c3e450a7e92a45f5b07c09"
+    );
+    assert_eq!(
+        super::selection_input_identity("k", "v1", "blob", super::SelectionAsked::Auto),
+        "110ee2145f5b7f57"
+    );
+    use super::{PromptClick, SelectionAsked, selection_input_text};
+    assert_eq!(selection_input_text(SelectionAsked::Auto), "auto");
+    let clicks = [
+        PromptClick {
+            x: 0.25,
+            y: 0.75,
+            positive: true,
+        },
+        PromptClick {
+            x: 0.5,
+            y: 0.125,
+            positive: false,
+        },
+    ];
+    let prompt = selection_input_text(SelectionAsked::Prompt {
+        clicks: &clicks,
+        bounds: Some([0.1, 0.2, 0.3, 0.4]),
+    });
+    assert_eq!(
+        prompt,
+        "prompt|0.2500,0.7500,true|0.5000,0.1250,false|[0.1000, 0.2000, 0.3000, 0.4000]"
+    );
+    // As the desktop's rasters record it, from before the text had an owner.
+    assert_eq!(
+        super::selection_input_identity(
+            "k",
+            "v1",
+            "blob",
+            SelectionAsked::Prompt {
+                clicks: &clicks,
+                bounds: Some([0.1, 0.2, 0.3, 0.4]),
+            }
+        ),
+        "49e4bdcb46b415bb"
+    );
+    assert_eq!(
+        selection_input_text(SelectionAsked::Prompt {
+            clicks: &clicks[..1],
+            bounds: None,
+        }),
+        "prompt|0.2500,0.7500,true"
+    );
+    assert_eq!(
+        selection_input_text(SelectionAsked::Prompt {
+            clicks: &[],
+            bounds: Some([0., 0., 1., 1.]),
+        }),
+        "prompt|[0.0000, 0.0000, 1.0000, 1.0000]"
+    );
+    // Each value is rounded to four places, not cut.
+    assert_eq!(
+        selection_input_text(SelectionAsked::Prompt {
+            clicks: &[PromptClick {
+                x: 0.12345,
+                y: 0.99996,
+                positive: true,
+            }],
+            bounds: Some([-0., 0.00006, 0.99995, 1.]),
+        }),
+        "prompt|0.1235,1.0000,true|[-0.0000, 0.0001, 0.9999, 1.0000]"
+    );
+    assert_eq!(
+        selection_input_text(SelectionAsked::Prompt {
+            clicks: &[],
+            bounds: None,
+        }),
+        "prompt"
+    );
+    // The image a selection model is given is this long on its long edge.
+    assert_eq!(super::SELECTION_INPUT_EDGE, 1280);
 }

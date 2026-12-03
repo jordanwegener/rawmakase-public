@@ -17,7 +17,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::olympus;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// How an ORF's sensor data is coded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +136,7 @@ pub(crate) fn open(t: TiffFile) -> Result<RawInfo> {
     info.uncompressed_preview = t.has_uncompressed_thumbnail();
     let notes = olympus::read(&t).unwrap_or_default();
     info.preview_space = notes.color_space;
+    info.camera_look = notes.picture_mode;
     info.cam_mul = notes.cam_mul;
     info.presets = notes.presets;
     if info.lens.is_empty()
@@ -239,9 +240,20 @@ fn aspect([left, top, width, height]: [u32; 4], [across, down]: [u32; 2]) -> Opt
     ])
 }
 
-/// The JPEG some compacts store after their fields of sensor data: at the
-/// next 2 KiB boundary after the odd rows' field (our measurements), to the
-/// end of the file. `(offset, length)` from the TIFF header.
+/// Where the JPEG some compacts store after their fields of sensor data
+/// starts, from the TIFF header: at the next 2 KiB boundary after the odd
+/// rows' field (our measurements).
+fn trailing_jpeg_at(offset: u64, p: Packing, width: u32, height: u32) -> u64 {
+    let stride = p.row_bytes(width as usize) as u64;
+    let even = u64::from(height.div_ceil(2));
+    let second = (even * stride).next_multiple_of(2048);
+    let end = offset + second + u64::from(height / 2) * stride;
+    end.next_multiple_of(2048)
+}
+
+/// The JPEG some compacts store after their fields of sensor data
+/// ([`trailing_jpeg_at`]), to the end of the file. `(offset, length)` from
+/// the TIFF header.
 fn trailing_jpeg(
     tiff: &[u8],
     offset: u32,
@@ -249,16 +261,37 @@ fn trailing_jpeg(
     width: u32,
     height: u32,
 ) -> Option<(u64, u64)> {
-    let stride = p.row_bytes(width as usize) as u64;
-    let even = u64::from(height.div_ceil(2));
-    let second = (even * stride).next_multiple_of(2048);
-    let end = u64::from(offset) + second + u64::from(height / 2) * stride;
-    let at = end.next_multiple_of(2048);
+    let at = trailing_jpeg_at(u64::from(offset), p, width, height);
     let len = (tiff.len() as u64).checked_sub(at)?;
     crate::preview::is_jpeg(tiff, at).then_some((at, len))
 }
 
-/// The colour filter from EXIF's CFAPattern at the sensor's corner,
+/// Where an ORF keeps what [`open`] reads beyond its directories, as offset
+/// and length in the file, for a file read in pieces (`partial`): the first
+/// bytes of the JPEG a compact stores after its fields of sensor data, which
+/// say whether it is there. Empty for other files, and until the directories
+/// read say where the sensor data is.
+pub(crate) fn header_parts(t: TiffFile) -> Vec<(u64, u64)> {
+    let mut parts = olympus::header_parts(&t);
+    let base = t.base;
+    let Ok(info) = open(t) else {
+        return parts;
+    };
+    if let Plan::Orf(OrfPlan {
+        offset,
+        coding: Coding::Fields(p),
+        width,
+        height,
+        ..
+    }) = info.plan
+    {
+        // The three bytes `preview::is_jpeg` reads.
+        parts.push((base + trailing_jpeg_at(offset - base, p, width, height), 3));
+    }
+    parts
+}
+
+/// The color filter from EXIF's CFAPattern at the sensor's corner,
 /// red first when the file has none.
 fn cfa(t: &TiffFile) -> Cfa {
     let colors = super::tiff_exif::cfa_pattern(t).unwrap_or(vec![0, 1, 1, 2]);
@@ -274,7 +307,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &OrfPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let (width, height) = (plan.width as usize, plan.height as usize);
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
@@ -304,7 +337,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: plan.black,
         black_pattern: (0, 0, Vec::new()),
@@ -314,9 +347,10 @@ pub(crate) fn decode(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::container::test_tiff::{E, ascii, dir, long, offsets, short, shorts, tiff};
+    use std::sync::atomic::AtomicBool;
 
     const LE: Order = Order::Little;
 
@@ -326,7 +360,13 @@ mod tests {
 
     /// A little-endian ORF (`IIRO`) of `width × height` and `bps` bits, its
     /// data `strip`, IFD0 entries `more` and a maker note.
-    fn orf(size: [u32; 2], bps: u16, strip: &[u8], more: Vec<E>, note: Option<Vec<u8>>) -> Vec<u8> {
+    pub(crate) fn orf(
+        size: [u32; 2],
+        bps: u16,
+        strip: &[u8],
+        more: Vec<E>,
+        note: Option<Vec<u8>>,
+    ) -> Vec<u8> {
         let mut blobs: Vec<&[u8]> = vec![strip];
         if let Some(n) = &note {
             blobs.push(n);
@@ -368,8 +408,22 @@ mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
+    }
+
+    #[test]
+    fn olympus_picture_mode_becomes_camera_look() {
+        let strip = crate::codec::olympus::tests::row_of_four();
+        let mut mn = b"OLYMPUS\0II\x03\0".to_vec();
+        let main_len = dir(&[E(0x2020, 13, vec![0; 4])], 12, LE).len() as u32;
+        let main = [E(0x2020, 13, (12 + main_len).to_le_bytes().to_vec())];
+        mn.extend(dir(&main, 12, LE));
+        let settings = [short(LE, 0x0520, &[12, 2])];
+        mn.extend(dir(&settings, 12 + main_len, LE));
+        let file = orf([4, 4], 16, &strip, vec![], Some(mn));
+        let info = crate::open(&file).unwrap();
+        assert_eq!(info.camera_look.as_deref(), Some("Monochrome Profile 1"));
     }
 
     #[test]
@@ -413,7 +467,7 @@ mod tests {
         assert_eq!(s.white, 16383);
         assert_eq!(s.area, [0, 0, 4, 4]);
         // (The later rows decode what follows the data, the note.)
-        assert_eq!(s.data[..4], [21, 65527, 97, 65525]);
+        assert_eq!(s.data.u16s()[..4], [21, 65527, 97, 65525]);
     }
 
     #[test]
@@ -474,7 +528,7 @@ mod tests {
         let strip = crate::codec::olympus::tests::row_of_four();
         let (info, s) = decode(&orf([4, 4], 16, &strip, vec![], None)).unwrap();
         assert_eq!(info.variant, Variant::OrfCompressed);
-        assert_eq!(&s.data[..4], &[21, 65527, 97, 65525]);
+        assert_eq!(&s.data.u16s()[..4], &[21, 65527, 97, 65525]);
         assert_eq!((s.black, s.white), ([0; 4], 4095));
     }
 
@@ -501,7 +555,7 @@ mod tests {
         let file = orf([10, 2], 16, &[block.clone(), block].concat(), vec![], None);
         let (info, s) = decode(&file).unwrap();
         assert_eq!(info.variant, Variant::OrfPacked);
-        assert_eq!(&s.data[..4], &[0x200, 0x100, 0x201, 0x101]);
+        assert_eq!(&s.data.u16s()[..4], &[0x200, 0x100, 0x201, 0x101]);
         // 12-bit samples in 32-bit little-endian words, 1.5 bytes a sample.
         let words: Vec<u8> = [0x1234_5678u32, 0x9abc_def0, 0x1357_9bdf]
             .iter()
@@ -511,7 +565,7 @@ mod tests {
         let (info, s) = decode(&file).unwrap();
         assert_eq!(info.variant, Variant::OrfPacked);
         assert_eq!(
-            &s.data[..8],
+            &s.data.u16s()[..8],
             &[0x123, 0x456, 0x789, 0xabc, 0xdef, 0x013, 0x579, 0xbdf]
         );
     }
@@ -527,7 +581,10 @@ mod tests {
         let file = orf([4, 3], 12, &strip, vec![short(LE, 262, &[2])], None);
         let (info, s) = decode(&file).unwrap();
         assert_eq!(info.variant, Variant::OrfPacked);
-        assert_eq!(s.data, [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]);
+        assert_eq!(
+            s.data.u16s(),
+            [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4]
+        );
     }
 
     #[test]
@@ -562,7 +619,7 @@ mod tests {
         let (info, s) = decode(&file).unwrap();
         assert_eq!(info.variant, Variant::OrfUnpacked);
         assert_eq!(info.normalized_model, "E-20");
-        assert_eq!(s.data, [100, 200, 300, 400]);
+        assert_eq!(s.data.u16s(), [100, 200, 300, 400]);
         assert_eq!((s.black, s.white), ([32, 33, 35, 34], 1023));
         assert_eq!(info.cam_mul, [396., 256., 368., 256.]);
     }
@@ -604,7 +661,7 @@ mod tests {
             let info = crate::open(&file).unwrap();
             let cancelled = AtomicBool::new(true);
             assert_eq!(
-                crate::decode(&info, &file, &cancelled).unwrap_err(),
+                crate::decode(&info, &file, Cancel::new(&cancelled)).unwrap_err(),
                 Error::Cancelled,
                 "{:?}",
                 info.variant
@@ -630,7 +687,7 @@ mod tests {
             for end in (0..file.len()).step_by(3) {
                 let _ = decode(&file[..end]);
             }
-            let mut noisy = file.clone();
+            let mut noisy = file;
             for (i, b) in noisy.iter_mut().enumerate().skip(8) {
                 *b ^= (i * 7919 % 251) as u8;
             }

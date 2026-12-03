@@ -11,7 +11,99 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-pub fn load(path: &Path, m: &Metadata) -> Result<Arc<CameraProfile>> {
+/// The camera profiles installed in a set of folders: what a photo's profile
+/// menu lists, what a recipe naming a profile resolves to, and where imports
+/// go (the first folder). A clone shares the folders and the header cache, so
+/// each file's camera is read once for every thread that lists profiles.
+#[derive(Clone)]
+pub struct ProfileLibrary(Arc<LibraryIn>);
+struct LibraryIn {
+    dirs: Vec<PathBuf>,
+    cameras: Cameras,
+}
+impl std::fmt::Debug for ProfileLibrary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ProfileLibrary").field(&self.0.dirs).finish()
+    }
+}
+impl Default for ProfileLibrary {
+    /// [`ProfileLibrary::none`].
+    fn default() -> Self {
+        Self::none()
+    }
+}
+impl ProfileLibrary {
+    /// The profiles in `dirs`, searched in order; imports go to the first.
+    pub fn in_dirs(dirs: Vec<PathBuf>) -> Self {
+        Self(Arc::new(LibraryIn {
+            dirs,
+            cameras: Cameras::default(),
+        }))
+    }
+    /// The profiles in the `camera-profiles` folder of each data folder, where
+    /// RAWmakase imports them.
+    pub fn in_data_dirs(data_dirs: &[PathBuf]) -> Self {
+        Self::in_dirs(
+            data_dirs
+                .iter()
+                .map(|d| d.join("camera-profiles"))
+                .collect(),
+        )
+    }
+    /// No installed profiles at all.
+    pub fn none() -> Self {
+        Self::in_dirs(Vec::new())
+    }
+    /// The folders searched, in order.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.0.dirs
+    }
+    /// The folder imports write to: the first, if there is one.
+    pub fn destination(&self) -> Option<&Path> {
+        self.0.dirs.first().map(PathBuf::as_path)
+    }
+    /// The folder imports write to, for the profile manager.
+    pub fn manager(&self) -> Option<super::manage::Library> {
+        self.destination().map(super::manage::Library::at)
+    }
+    /// The profiles that fit `m`, and the files that failed to read.
+    pub fn installed(&self, m: &Metadata) -> (Vec<Arc<CameraProfile>>, Vec<String>) {
+        let listed = self.listed(m);
+        (listed.profiles, listed.errors)
+    }
+    /// The profiles for a photo, as [`Self::installed`] lists them, with where
+    /// the profile menu shows each.
+    pub fn listed(&self, m: &Metadata) -> Listed {
+        listed_in(&self.0.dirs, m, &self.0.cameras)
+    }
+    /// What the library holds, as one hash: each file's path, size and
+    /// modification time. Unedited photos' previews follow the library (which
+    /// profile a default picks, and whether a photo without color data gets a
+    /// fitted look, depend on it), so importing or removing any profile
+    /// changes it.
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of(&self.0.dirs)
+    }
+    /// The profile file at `path` for the photo `m`: a DCP, or an XMP look
+    /// composed over its base among this library's profiles.
+    pub fn load(&self, path: &Path, m: &Metadata) -> Result<Arc<CameraProfile>> {
+        load_with(path, m, || self.installed(m).0)
+    }
+    /// Adobe's own profiles for this camera from a local Lightroom / Camera
+    /// Raw installation (Adobe Standard plus Camera Matching), skipping ones
+    /// already in the folder imports go to, so the app can offer to import
+    /// them. Nothing is read from those folders otherwise; rendering only sees
+    /// imported profiles.
+    pub fn adobe_installed(&self, m: &Metadata) -> Vec<PathBuf> {
+        adobe_installed_beside(m, self.destination())
+    }
+}
+
+fn load_with(
+    path: &Path,
+    m: &Metadata,
+    installed: impl FnOnce() -> Vec<Arc<CameraProfile>>,
+) -> Result<Arc<CameraProfile>> {
     if path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("xmp"))
@@ -21,7 +113,7 @@ pub fn load(path: &Path, m: &Metadata) -> Result<Arc<CameraProfile>> {
             "Profile too large"
         );
         let look = LookFile::read(path)?;
-        let (profiles, _) = installed(m);
+        let profiles = installed();
         let base = look_base(&look, &profiles, builtin(m).as_deref())
             .context("Unsupported XMP look or missing matching base camera profile")?;
         return Ok(Arc::new(look.compose(base)?));
@@ -93,27 +185,11 @@ impl Cameras {
         map.retain(|path, _| found.contains(path.as_path()));
     }
 }
-static CAMERAS: std::sync::LazyLock<Cameras> = std::sync::LazyLock::new(Cameras::default);
 /// The profile a DNG embeds for its camera, which Lightroom lists as the file's own.
 /// No Adobe profiles are bundled; RAWmakase's own profiles are in `open`.
 pub fn builtin(m: &Metadata) -> Option<Arc<CameraProfile>> {
     let dcp = m.embedded_dcp.as_deref()?;
     super::from_bytes(dcp).ok().map(Arc::new)
-}
-/// User-installed profiles stay outside the source tree and are filtered by camera.
-pub fn library_dirs() -> Vec<std::path::PathBuf> {
-    crate::storage::asset_dirs()
-        .into_iter()
-        .map(|p| p.join("camera-profiles"))
-        .collect()
-}
-
-/// What the profile library holds, as one hash: each file's path, size and
-/// modification time. Unedited photos' previews follow the library (which profile
-/// a default picks, and whether a photo without colour data gets a fitted look,
-/// depend on it), so importing or removing any profile changes it.
-pub fn fingerprint() -> String {
-    fingerprint_of(&library_dirs())
 }
 pub(crate) fn fingerprint_of(dirs: &[std::path::PathBuf]) -> String {
     use sha2::Digest;
@@ -142,15 +218,6 @@ pub(crate) fn fingerprint_of(dirs: &[std::path::PathBuf]) -> String {
         .collect()
 }
 
-pub fn installed(m: &Metadata) -> (Vec<Arc<CameraProfile>>, Vec<String>) {
-    let listed = listed(m);
-    (listed.profiles, listed.errors)
-}
-/// The profiles for a photo, as [`installed`] lists them, with where the profile
-/// menu shows each.
-pub fn listed(m: &Metadata) -> Listed {
-    listed_in(&library_dirs(), m, &CAMERAS)
-}
 /// The profiles that fit a photo, name-sorted, the files that failed to read, and
 /// the groups of the looks among them.
 #[derive(Clone, Debug, Default)]
@@ -208,7 +275,11 @@ impl Groups {
             .iter()
             .find(|(p, _)| p.name == profile.name && p.camera == profile.camera && **p == *profile)
             .map_or_else(
-                || super::fitted::title(profile).unwrap_or_else(|| profile.name.clone()),
+                || {
+                    super::fitted::title(profile)
+                        .or_else(|| super::catalogue::catalogue().title(profile))
+                        .unwrap_or_else(|| profile.name.clone())
+                },
                 |(_, title)| title.clone(),
             );
         MenuEntry {
@@ -218,13 +289,18 @@ impl Groups {
         }
     }
 }
-/// [`listed`] from `dirs` instead of the user's library, for tests.
+/// [`ProfileLibrary::listed`] from `dirs`, with a header cache of its own, for
+/// tests.
 #[cfg(any(test, feature = "test-support"))]
 pub fn listed_from(dirs: &[PathBuf], m: &Metadata) -> Listed {
     listed_in(dirs, m, &Cameras::default())
 }
-/// [`import_files`] into `destination` instead of the user's library, for tests.
-#[cfg(any(test, feature = "test-support"))]
+/// Explicitly import files into the profile library folder `destination` (a
+/// data folder's `camera-profiles`, [`ProfileLibrary::destination`]): DCPs
+/// and look XMPs are copied, and a `.cube` or HaldCLUT `.png` becomes a look
+/// XMP (see `cube_look`) for colors in `space`, one for the whole batch (DCPs
+/// and XMPs have their own). Validate the complete batch before writing;
+/// never follow or discover Adobe application directories.
 pub fn import_into_dir(
     paths: &[PathBuf],
     destination: &Path,
@@ -251,6 +327,12 @@ fn listed_in(dirs: &[PathBuf], m: &Metadata, cameras: &Cameras) -> Listed {
             .flatten()
             .map(Arc::new),
     );
+    for p in super::film_looks::listed(m) {
+        if let Some(look) = &p.enhanced {
+            groups.insert(&p.name, &look.uuid, super::film_looks::GROUP);
+        }
+        profiles.push(Arc::new(p));
+    }
     let mut files = Vec::new();
     for dir in dirs {
         collect(dir, 0, &mut files);
@@ -418,7 +500,7 @@ pub(super) fn look_base<'a>(
     }
     .map(|b| &**b)
 }
-fn collect(dir: &Path, depth: usize, files: &mut Vec<std::path::PathBuf>) {
+pub(super) fn collect(dir: &Path, depth: usize, files: &mut Vec<std::path::PathBuf>) {
     if depth > 8 {
         return;
     }
@@ -439,18 +521,7 @@ fn collect(dir: &Path, depth: usize, files: &mut Vec<std::path::PathBuf>) {
     }
 }
 
-/// Explicitly import files into RAWmakase's own library: DCPs and look XMPs are
-/// copied, and a `.cube` becomes a look XMP (see `cube_look`) for colours in `space`,
-/// one for the whole batch (DCPs and XMPs have their own). Validate the complete batch
-/// before writing; never follow or discover Adobe application directories.
-pub fn import_files(paths: &[std::path::PathBuf], space: LutSpace) -> Result<Vec<ImportedProfile>> {
-    import_into(
-        paths,
-        &crate::storage::data_dir().join("camera-profiles"),
-        space,
-    )
-}
-/// One file [`import_files`] took into the library.
+/// One file [`import_into_dir`] took into the library.
 #[derive(Clone, Debug)]
 pub struct ImportedProfile {
     /// The file chosen.
@@ -460,19 +531,19 @@ pub struct ImportedProfile {
     /// For a `.cube`, the look it became.
     pub cube: Option<CubeImport>,
 }
-/// What became of a `.cube`.
+/// What became of a LUT (a `.cube` or HaldCLUT `.png`).
 #[derive(Clone, Debug)]
 pub struct CubeImport {
     /// The look's name in the profile list.
     pub name: String,
-    /// The cube's file stem, which the look is named after unless a different
+    /// The LUT's file stem, which the look is named after unless a different
     /// profile has that name.
     pub stem: String,
     /// In the library already, under `name`: nothing was written.
     pub already: bool,
     /// How faithfully the look holds the cube.
     pub fidelity: Fidelity,
-    /// The colour space the cube was imported as expecting.
+    /// The color space the cube was imported as expecting.
     pub space: LutSpace,
 }
 impl CubeImport {
@@ -498,14 +569,32 @@ impl std::fmt::Display for CubeImport {
         write!(f, ": {}", self.fidelity)
     }
 }
-/// Whether a `.cube` can be imported, and how faithfully: what [`import_files`] would
-/// make of its bytes, in any space (the space changes neither).
-pub fn read_cube(bytes: &[u8]) -> Result<Fidelity> {
-    ensure!(
-        bytes.len() as u64 <= cube_look::MAX_BYTES,
-        "the cube is too large"
-    );
-    Ok(cube_look::convert(bytes, LutSpace::Srgb)?.fidelity)
+/// Whether a LUT file (a `.cube` or a HaldCLUT `.png`, told apart by `path`'s
+/// extension) can be imported, as [`import_into_dir`] would in any space: it tells
+/// whether the import fails, not how faithfully the look will hold the LUT.
+pub fn read_lut(path: &Path, bytes: &[u8]) -> Result<()> {
+    let format = cube_look::Format::of(path).context("not a .cube or HaldCLUT .png LUT")?;
+    cube_look::read(bytes, format)?.check()
+}
+/// What a folder import makes of a `.png` it found, rather than was given by name:
+/// `None` to pass it over, else whether it can be imported, as [`read_lut`] says.
+///
+/// LUT packs ship sample images beside their LUTs, so a PNG found in a folder is passed
+/// over when it is not a HaldCLUT's size, or is but does not look like a table
+/// (`hald::looks_like_lut`), and when it is too large or unreadable to be one. A PNG
+/// of a HaldCLUT's size that does not decode is reported, as a damaged `.cube` is.
+pub fn found_hald(path: &Path) -> Option<Result<()>> {
+    use cube_look::Format;
+    let fits = std::fs::metadata(path).is_ok_and(|m| m.len() <= Format::Hald.max_bytes());
+    let bytes = fits.then(|| std::fs::read(path).ok()).flatten()?;
+    if !super::hald::has_hald_size(&bytes) {
+        return None;
+    }
+    match cube_look::read(&bytes, Format::Hald) {
+        Ok(lut) if !lut.looks_like_lut() => None,
+        Ok(lut) => Some(lut.check()),
+        Err(e) => Some(Err(e)),
+    }
 }
 /// What [`import_readable`] did.
 #[derive(Debug, Default)]
@@ -515,14 +604,11 @@ pub struct Imported {
     /// Files left out, with why RAWmakase can't read them.
     pub skipped: Vec<(std::path::PathBuf, String)>,
 }
-/// [`import_files`] for a set the user didn't pick file by file (a camera's
+/// [`import_into_dir`] for a set the user didn't pick file by file (a camera's
 /// profiles from Camera Raw's folder): DCPs RAWmakase can't read, such as Camera
 /// Raw's HDR profiles, are skipped instead of failing the rest. A `.cube` among
 /// them imports at the sRGB default.
-pub fn import_readable(paths: &[std::path::PathBuf]) -> Result<Imported> {
-    import_readable_into(paths, &crate::storage::data_dir().join("camera-profiles"))
-}
-fn import_readable_into(paths: &[std::path::PathBuf], destination: &Path) -> Result<Imported> {
+pub fn import_readable(paths: &[std::path::PathBuf], destination: &Path) -> Result<Imported> {
     let mut readable = Vec::new();
     let mut skipped = Vec::new();
     for path in paths {
@@ -551,7 +637,7 @@ fn import_readable_into(paths: &[std::path::PathBuf], destination: &Path) -> Res
     };
     Ok(Imported { imported, skipped })
 }
-fn import_into(
+pub(super) fn import_into(
     paths: &[std::path::PathBuf],
     destination: &Path,
     space: LutSpace,
@@ -575,7 +661,10 @@ fn import_into(
         super::fitted::MATRIX_BASE,
         "Adobe Standard",
         "Adobe Color",
-    ] {
+    ]
+    .into_iter()
+    .chain(super::film_looks::names())
+    {
         names.profile(name);
     }
     let mut existing = Vec::new();
@@ -605,23 +694,20 @@ fn import_into(
             .and_then(|v| v.to_str())
             .unwrap_or("")
             .to_ascii_lowercase();
+        let lut = cube_look::Format::of(path);
         ensure!(
-            matches!(ext.as_str(), "dcp" | "xmp" | "cube"),
-            "Choose DCP or XMP profiles or .cube files"
+            lut.is_some() || matches!(ext.as_str(), "dcp" | "xmp"),
+            "Choose DCP or XMP profiles, .cube LUTs or HaldCLUT .png LUTs"
         );
-        let limit = if ext == "cube" {
-            cube_look::MAX_BYTES
-        } else {
-            16_000_000
-        };
+        let limit = lut.map_or(16_000_000, cube_look::Format::max_bytes);
         ensure!(
             std::fs::metadata(path)?.len() <= limit,
             "Profile too large: {}",
             path.display()
         );
         let bytes = std::fs::read(path)?;
-        if ext == "cube" {
-            cubes.push((path, bytes));
+        if let Some(format) = lut {
+            cubes.push((path, bytes, format));
             continue;
         }
         if ext == "dcp" {
@@ -676,15 +762,17 @@ fn import_into(
                 && let Ok(text) = std::fs::read_to_string(&p)
                 && let Ok((name, uuid)) = LookFile::identity(&text)
             {
-                names.look(&name, &uuid, &p);
+                names.library_look(&name, &uuid, &p);
             }
         }
     }
     // Cubes last, so their names avoid every other profile's in this import.
     let mut imported = Vec::new();
-    for (path, bytes) in cubes {
+    for (path, bytes, format) in cubes {
         let file = path.file_name().unwrap_or_default().to_string_lossy();
-        let converted = cube_look::convert(&bytes, space).with_context(|| format!("{file}"))?;
+        let converted = cube_look::read(&bytes, format)
+            .and_then(|lut| cube_look::convert_lut(&lut, space))
+            .with_context(|| format!("{file}"))?;
         let (stem, group) = cube_look::stem_and_group(path)?;
         let report = |name: String, already| CubeImport {
             name,
@@ -746,11 +834,8 @@ fn module_of_camera(name: &str, m: &Metadata) -> bool {
     })
 }
 
-/// Adobe's own profiles for this camera from a local Lightroom / Camera Raw
-/// installation (Adobe Standard plus Camera Matching), skipping ones already
-/// in the library, so the app can offer to import them. Nothing is read from
-/// those folders otherwise; rendering only sees imported profiles.
-pub fn adobe_installed(m: &Metadata) -> Vec<std::path::PathBuf> {
+/// [`ProfileLibrary::adobe_installed`], skipping what is in `installed`.
+fn adobe_installed_beside(m: &Metadata, installed: Option<&Path>) -> Vec<std::path::PathBuf> {
     let root = Path::new(if cfg!(target_os = "macos") {
         "/Library/Application Support/Adobe/CameraRaw/CameraProfiles"
     } else if cfg!(windows) {
@@ -789,18 +874,18 @@ pub fn adobe_installed(m: &Metadata) -> Vec<std::path::PathBuf> {
             }
         }
     }
-    let installed = crate::storage::data_dir().join("camera-profiles");
     paths
         .into_iter()
         .filter(|p| {
             p.is_file()
                 && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dcp"))
-                && p.file_name().is_some_and(|n| !installed.join(n).exists())
+                && p.file_name()
+                    .is_some_and(|n| installed.is_none_or(|dir| !dir.join(n).exists()))
         })
         .collect()
 }
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     fn installed_in(
         dirs: &[PathBuf],
@@ -811,7 +896,7 @@ mod tests {
         (listed.profiles, listed.errors)
     }
     /// A minimal DCP: the camera it is for, its name and an identity forward matrix.
-    fn dcp(camera: &str, name: &str) -> Vec<u8> {
+    pub(in super::super) fn dcp(camera: &str, name: &str) -> Vec<u8> {
         dcp_with(camera, name, [])
     }
     /// [`dcp`] with more tags after its own, in ascending order.
@@ -909,6 +994,39 @@ mod tests {
         assert_eq!(names(&profiles), ["Other"]);
         Ok(())
     }
+    /// Two libraries on two data folders each list their own profiles, with a
+    /// header cache each; a clone is the same library; imports go to the first
+    /// folder.
+    #[test]
+    fn each_library_lists_its_own_folders() -> Result<()> {
+        let (a, b) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        for dir in [a.path(), b.path()] {
+            std::fs::create_dir(dir.join("camera-profiles"))?;
+        }
+        std::fs::write(
+            a.path().join("camera-profiles/mine.dcp"),
+            dcp("Sony ILCE-7M2", "Mine"),
+        )?;
+        let first = ProfileLibrary::in_data_dirs(&[a.path().to_path_buf(), b.path().to_path_buf()]);
+        let second = ProfileLibrary::in_data_dirs(&[b.path().to_path_buf()]);
+        let m = camera("ILCE-7M2");
+        assert_eq!(names(&first.installed(&m).0), ["Mine"]);
+        assert!(second.installed(&m).0.is_empty());
+        assert_ne!(first.fingerprint(), second.fingerprint());
+        assert_eq!(
+            first.destination(),
+            Some(a.path().join("camera-profiles").as_path())
+        );
+        // A clone lists through the same header cache.
+        let reads =
+            |l: &ProfileLibrary| l.0.cameras.reads.load(std::sync::atomic::Ordering::Relaxed);
+        let before = reads(&first);
+        let shared = first.clone();
+        assert_eq!(names(&shared.installed(&m).0), ["Mine"]);
+        assert_eq!((reads(&first), reads(&shared)), (before + 1, before + 1));
+        assert!(ProfileLibrary::none().installed(&m).0.is_empty());
+        Ok(())
+    }
     #[cfg(unix)]
     #[test]
     fn a_rescan_notices_changes_that_keep_the_size_and_modification_time() -> Result<()> {
@@ -920,6 +1038,28 @@ mod tests {
         let cameras = Cameras::default();
         let m = camera("ILCE-7M2");
         assert!(names(&installed_in(&dirs, &m, &cameras).0).is_empty());
+        // The status change time moves in clock ticks: a kernel tick on Linux before
+        // 6.13, a second on some file systems. A change within the tick of the last
+        // scanned write that keeps the size and modification time leaves the file's
+        // metadata exactly as it was, so no scan can notice it without reading every
+        // file. Before each change, wait until a fresh write lands on a later tick.
+        let tick = dir.path().join("tick");
+        let next_tick = || -> Result<()> {
+            let last = Stamp::read(&other).map(|s| s.changed);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                std::fs::write(&tick, [])?;
+                if Stamp::read(&tick).map(|s| s.changed) != last {
+                    return Ok(());
+                }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "The status change time did not move"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        next_tick()?;
         // Rewritten for this camera, same size, its modification time put back.
         let modified = std::fs::metadata(&other)?.modified()?;
         std::fs::write(&other, dcp("Sony ILCE-7M2", "Other"))?;
@@ -929,6 +1069,7 @@ mod tests {
             .set_modified(modified)?;
         assert_eq!(names(&installed_in(&dirs, &m, &cameras).0), ["Other"]);
         // Made unreadable, it is reported as the first scan would, for any camera.
+        next_tick()?;
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o000))?;
         let unreadable = std::fs::read(&other).is_err();
         let (_, errors) = installed_in(&dirs, &camera("ILCE-7M4"), &cameras);
@@ -1041,20 +1182,71 @@ mod tests {
     #[test]
     fn importing_a_cameras_adobe_profiles_skips_the_unreadable_ones() -> Result<()> {
         // Camera Raw files HDR Camera Matching profiles with the others for newer
-        // bodies (Nikon's Z 8, say); one of them must not stop the rest.
+        // bodies (Nikon's Z 8, say). Tag 52551 (ProfileDynamicRange) is a version, a
+        // dynamic range and a float hint, in the file's byte order: a profile marked
+        // standard dynamic range imports as an ordinary one, one marked HDR imports as
+        // an HDR profile, and an unknown version is refused without stopping the rest.
         let temp = tempfile::tempdir()?;
         let standard = temp.path().join("NIKON Z 8 Adobe Standard.dcp");
         std::fs::write(&standard, dcp("NIKON Z 8", "Adobe Standard"))?;
+        let marked = temp.path().join("Nikon Z 8 Camera Flat.dcp");
+        let sdr = (52551, 7, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(&marked, dcp_with("NIKON Z 8", "Camera Flat", [sdr]))?;
         let hdr = temp.path().join("Nikon Z 8 Camera Flat HDR.dcp");
-        let flag = (52551, 7, vec![1, 0, 0, 0, 0, 0, 0, 0]);
+        let flag = (52551, 7, vec![1, 0, 1, 0, 0, 0, 0, 0]);
         std::fs::write(&hdr, dcp_with("NIKON Z 8", "Camera Flat HDR", [flag]))?;
+        let future = temp.path().join("Nikon Z 8 Camera Future.dcp");
+        let version = (52551, 7, vec![2, 0, 0, 0, 0, 0, 0, 0]);
+        std::fs::write(&future, dcp_with("NIKON Z 8", "Camera Future", [version]))?;
         let dest = temp.path().join("library");
-        let done = import_readable_into(&[standard, hdr.clone()], &dest)?;
-        assert_eq!(done.imported, [dest.join("NIKON Z 8 Adobe Standard.dcp")]);
+        let done = import_readable(&[standard, marked, hdr, future.clone()], &dest)?;
+        assert_eq!(
+            done.imported,
+            [
+                dest.join("NIKON Z 8 Adobe Standard.dcp"),
+                dest.join("Nikon Z 8 Camera Flat.dcp"),
+                dest.join("Nikon Z 8 Camera Flat HDR.dcp"),
+            ]
+        );
         assert_eq!(done.skipped.len(), 1, "{:?}", done.skipped);
-        assert_eq!(done.skipped[0].0, hdr);
-        assert!(done.skipped[0].1.contains("HDR"), "{}", done.skipped[0].1);
-        assert!(!dest.join("Nikon Z 8 Camera Flat HDR.dcp").exists());
+        assert_eq!(done.skipped[0].0, future);
+        assert!(
+            done.skipped[0].1.contains("version 2"),
+            "{}",
+            done.skipped[0].1
+        );
+        let marked =
+            super::super::from_bytes(&std::fs::read(dest.join("Nikon Z 8 Camera Flat.dcp"))?)?;
+        assert!(
+            !marked.is_hdr(),
+            "an explicit SDR tag is an ordinary profile"
+        );
+        let hdr =
+            super::super::from_bytes(&std::fs::read(dest.join("Nikon Z 8 Camera Flat HDR.dcp"))?)?;
+        assert!(hdr.is_hdr());
+        assert_eq!(hdr.hdr_tone()?, super::super::hdr_tone::HdrTone::Overrange);
+        Ok(())
+    }
+    #[test]
+    fn an_hdr_profile_is_read_and_saved_only_in_the_hdr_format() -> Result<()> {
+        use crate::model::{recipe::Recipe, saved_format};
+        let flag = (52551, 7, vec![1, 0, 1, 0, 0, 0, 0, 0]);
+        let hdr = super::super::dcp::parse(&dcp_with("NIKON Z 8", "Camera Flat HDR", [flag]))?;
+        assert!(hdr.is_hdr());
+        assert!(hdr.validate().is_ok());
+        let standard = super::super::dcp::from_bytes(&dcp("NIKON Z 8", "Adobe Standard"))?;
+        assert!(!standard.is_hdr());
+        assert!(!serde_json::to_string(&standard)?.contains("dynamic_range"));
+        assert!(serde_json::to_string(&hdr)?.contains(r#""dynamic_range":"high""#));
+        let mut r = Recipe {
+            profile: Some(Arc::new(standard)),
+            ..Default::default()
+        };
+        assert!(!r.uses_hdr());
+        assert!(saved_format::schema_for(&r) < saved_format::HDR_SCHEMA);
+        r.profile = Some(Arc::new(hdr));
+        assert!(r.uses_hdr());
+        assert_eq!(saved_format::schema_for(&r), saved_format::HDR_SCHEMA);
         Ok(())
     }
     #[test]
@@ -1065,7 +1257,7 @@ mod tests {
             model: "iPhone 15".into(),
             ..Default::default()
         };
-        let (profiles, errors) = installed_in(&[], &m, &CAMERAS);
+        let (profiles, errors) = installed_in(&[], &m, &Cameras::default());
         assert_eq!(names_all(&profiles), ["Embedded"]);
         assert!(errors.is_empty());
     }
@@ -1486,7 +1678,56 @@ mod tests {
         let error = import_into(&[good, bad], &dest, LutSpace::Srgb).unwrap_err();
         assert!(format!("{error:#}").starts_with("Log.cube: "), "{error:#}");
         assert!(!dest.join("Good.xmp").exists());
-        assert!(read_cube(&std::fs::read(temp.path().join("Pack/Good.cube"))?).is_ok());
+        let good = temp.path().join("Pack/Good.cube");
+        assert!(read_lut(&good, &std::fs::read(&good)?).is_ok());
+        let bad = temp.path().join("Pack/Log.cube");
+        assert!(read_lut(&bad, &std::fs::read(&bad)?).is_err());
+        Ok(())
+    }
+
+    /// A HaldCLUT imports as the look its table would as a `.cube`: the same table,
+    /// so the same look, which the second import finds already imported. It has no
+    /// title, so its look has no description.
+    #[test]
+    fn a_hald_clut_imports_as_the_same_look_as_its_cube() -> Result<()> {
+        use super::super::hald::tests::{Encoding, hald_png};
+        let temp = tempfile::tempdir()?;
+        let dest = temp.path().join("library");
+        let pack = temp.path().join("Film");
+        std::fs::create_dir_all(&pack)?;
+        let png = pack.join("Portra.png");
+        // Colors both files store exactly, at 16 bits, so both give one table.
+        let warm = |p| warm(p).map(|v| (v * 65535.).round() / 65535.);
+        // Level 3: the 9 divisions `write_cube` writes.
+        std::fs::write(&png, hald_png(3, warm, Encoding::Rgb16))?;
+        let done = import_into(std::slice::from_ref(&png), &dest, LutSpace::Srgb)?;
+        let report = done[0].cube.as_ref().expect("a LUT's report");
+        assert_eq!((report.name.as_str(), report.already), ("Portra", false));
+        let xmp = std::fs::read_to_string(&done[0].path)?;
+        assert!(!xmp.contains("crs:Description"), "{xmp}");
+        let cube = write_cube(&temp.path().join("Elsewhere"), "Portra.cube", warm);
+        let again = import_into(std::slice::from_ref(&cube), &dest, LutSpace::Srgb)?;
+        assert!(again[0].cube.as_ref().unwrap().already);
+        Ok(())
+    }
+
+    /// A PNG that is not a HaldCLUT's size fails the import with why, before writing.
+    #[test]
+    fn a_png_of_another_size_is_refused() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let png = temp.path().join("Sample.png");
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 10, 10);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.write_header()?.write_image_data(&[0; 300])?;
+        }
+        std::fs::write(&png, &bytes)?;
+        let dest = temp.path().join("library");
+        let error = import_into(std::slice::from_ref(&png), &dest, LutSpace::Srgb).unwrap_err();
+        assert!(format!("{error:#}").contains("not a HaldCLUT"), "{error:#}");
+        assert!(read_lut(&png, &bytes).is_err());
+        assert!(!dest.exists());
         Ok(())
     }
 }

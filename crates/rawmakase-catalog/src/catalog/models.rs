@@ -15,7 +15,11 @@ pub struct Photo {
     pub master: Option<super::PhotoId>,
     /// Its place in a folder stack, if it is in one.
     pub stack: Option<super::StackPlace>,
-    pub keywords: String,
+    /// Its keywords as the Library names them (see [`super::keyword_labels`]),
+    /// each whole: a name read from XMP may hold a comma.
+    pub keywords: Vec<String>,
+    /// The keywords themselves, by id.
+    pub keyword_ids: Vec<i64>,
     pub has_lightroom_edits: bool,
 }
 impl Photo {
@@ -50,6 +54,11 @@ pub struct Collection {
     pub name: String,
     pub parent: Option<super::CollectionId>,
     pub kind: CollectionKind,
+    /// Photos can be added to it and taken out of it by hand: a plain
+    /// collection, the Quick Collection included, but not a saved print,
+    /// book, slideshow or web creation, which [`CollectionKind::Collection`]
+    /// also covers.
+    pub takes_photos: bool,
 }
 /// The name Lightroom gives its Quick Collection.
 pub const QUICK_COLLECTION: &str = "quick collection";
@@ -60,7 +69,7 @@ pub enum CollectionKind {
     Set,
     /// A collection, or a saved print, book, slideshow or web creation.
     Collection,
-    /// A smart collection, whose rules are not evaluated yet.
+    /// A smart collection: its photos are the ones its rules match.
     Smart,
     /// Lightroom's own: the Quick Collection and unsaved creations.
     System,

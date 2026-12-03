@@ -5,6 +5,7 @@ use super::tree::{FolderNode, TreeAction, folder_tree_row};
 use super::*;
 use crate::catalog::{Folder, PhotoId};
 use eframe::egui::{Color32, Vec2};
+use rawmakase_cancel::Cancel;
 use std::{collections::HashMap, path::PathBuf};
 #[test]
 fn develop_workspace_drains_library_preview_results() -> Result<()> {
@@ -22,7 +23,9 @@ fn develop_workspace_drains_library_preview_results() -> Result<()> {
         tx.try_send(previews::PreviewResult {
             path,
             image: Some(image::RgbImage::new(16, 16)),
+            display: Default::default(),
             cache_error: None,
+            skipped: false,
         })?;
     }
     let mut editor = crate::app::Editor::with_context(&ctx, None, Default::default(), None);
@@ -37,9 +40,41 @@ fn develop_workspace_drains_library_preview_results() -> Result<()> {
     Ok(())
 }
 
+/// Where profiles were imported from while a photo is open in Develop.
+#[derive(Clone, Copy, PartialEq)]
+enum ProfileImport {
+    /// The file chooser or Preferences, applied when the import finishes.
+    Manual,
+    /// The Inspector's Adobe shortcuts, applied after the frame.
+    Shortcut,
+    /// A shortcut whose listing arrives after another photo began loading.
+    StaleShortcut,
+    /// A preset import that took its pack's look profiles too (#790).
+    PresetPack,
+}
+
 #[test]
 fn manual_profile_import_keeps_only_the_unchanged_current_thumbnail() -> Result<()> {
-    use crate::app::bulk_import::{ImportKind, Summary};
+    profile_import_keeps_only_the_unchanged_current_thumbnail(ProfileImport::Manual)
+}
+
+#[test]
+fn a_preset_pack_with_looks_refreshes_profiles_as_a_profile_import_does() -> Result<()> {
+    profile_import_keeps_only_the_unchanged_current_thumbnail(ProfileImport::PresetPack)
+}
+
+#[test]
+fn adobe_profile_shortcut_keeps_only_the_unchanged_current_thumbnail() -> Result<()> {
+    profile_import_keeps_only_the_unchanged_current_thumbnail(ProfileImport::Shortcut)
+}
+
+#[test]
+fn a_stale_adobe_profile_shortcut_keeps_no_thumbnail() -> Result<()> {
+    profile_import_keeps_only_the_unchanged_current_thumbnail(ProfileImport::StaleShortcut)
+}
+
+fn profile_import_keeps_only_the_unchanged_current_thumbnail(import: ProfileImport) -> Result<()> {
+    use crate::import::{ImportKind, Summary};
     for (new_defaults, missing_metadata, wrong_path, dirty) in [
         (false, false, false, false),
         (true, false, false, false),
@@ -50,26 +85,30 @@ fn manual_profile_import_keeps_only_the_unchanged_current_thumbnail() -> Result<
     ] {
         let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "saved.RAF"])?;
         let ctx = library.ctx.clone();
-        let photos = library.session.photos.clone();
+        let photos = library.session.photos().to_vec();
         let mut editor = crate::app::Editor::with_context(&ctx, None, Default::default(), None);
         editor.presets.next_scan();
+        editor.document.start_load();
         let metadata = crate::camera_data::Metadata {
             make: "Test".into(),
             model: "Import refresh".into(),
             cam_xyz: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
             ..Default::default()
         };
-        editor.document.profiles = crate::camera_profiles::listed(&metadata).profiles;
-        editor.document.metadata = Some(metadata);
+        editor.document.profiles = crate::camera_profiles::ProfileLibrary::none()
+            .listed(&metadata)
+            .profiles;
+        editor.document.metadata = Some(metadata.clone());
         editor.refresh_photo_defaults();
         if dirty {
             editor.document.edit.setup_mut().exposure = 1.25;
             editor.document.edit.save_state_mut().mark_changed();
         }
         let recipe = editor.document.edit.recipe().clone();
-        library.session.catalog.save_edit(
+        library.session.save_edit(
             photos[2].id,
             &photos[2].path,
+            &crate::storage::Identity::read(&photos[2].path)?,
             &recipe,
             &Default::default(),
             crate::catalog::HistoryUpdate::Keep,
@@ -78,8 +117,13 @@ fn manual_profile_import_keeps_only_the_unchanged_current_thumbnail() -> Result<
             library.update_edited(
                 &ctx,
                 photo.id,
+                crate::storage::Identity::read(&photo.path)
+                    .ok()
+                    .as_ref()
+                    .map(super::RenderedFrom::Original),
+                super::PreviewAi::Off,
                 image::RgbImage::from_pixel(4, 4, image::Rgb([30, 140, 250])),
-                serde_json::to_string(&recipe)?,
+                &recipe,
             );
         }
         let current = photos[0].id;
@@ -87,12 +131,25 @@ fn manual_profile_import_keeps_only_the_unchanged_current_thumbnail() -> Result<
         let saved = library.thumbnail(photos[2].id).unwrap().id();
         assert!(!library.cache.thumbs.contains_key(&photos[0].path));
         editor.document.catalog_photo = Some(current);
-        editor.document.path = Some(if wrong_path {
+        editor.document.opened_at(if wrong_path {
             PathBuf::from("a-replaced-photo.RAF")
         } else {
             photos[0].path.clone()
         });
         editor.library = Some(Box::new(library));
+        if matches!(
+            import,
+            ProfileImport::Shortcut | ProfileImport::StaleShortcut
+        ) {
+            // The shortcut lists the profiles in its frame; they apply later.
+            editor.list_imported_profiles(&metadata);
+            let library = editor.library.as_ref().unwrap();
+            assert_eq!(
+                library.thumbnail(current).map(egui::TextureHandle::id),
+                Some(original),
+                "nothing is discarded before the listing applies"
+            );
+        }
         if new_defaults {
             editor.raw_defaults = std::sync::Arc::new(crate::raw_defaults::brighter_defaults());
         }
@@ -100,21 +157,38 @@ fn manual_profile_import_keeps_only_the_unchanged_current_thumbnail() -> Result<
             editor.document.metadata = None;
             editor.document.defaults = None;
         }
-        editor.imported(
-            Summary {
-                kind: ImportKind::CameraProfiles,
-                imported: 1,
-                already: 0,
-                without_base: 0,
-                failed: Vec::new(),
-                cubes: Vec::new(),
-            },
-            &ctx,
-        );
+        match import {
+            ProfileImport::Manual => editor.imported(
+                Summary {
+                    kind: ImportKind::CameraProfiles,
+                    imported: 1,
+                    profiles: 0,
+                    already: 0,
+                    without_base: 0,
+                    failed: Vec::new(),
+                    cubes: Vec::new(),
+                },
+                &ctx,
+            ),
+            ProfileImport::PresetPack => editor.imported(
+                Summary {
+                    profiles: 1,
+                    ..Summary::new(ImportKind::Presets)
+                },
+                &ctx,
+            ),
+            ProfileImport::Shortcut => editor.events(&ctx),
+            ProfileImport::StaleShortcut => {
+                editor.document.start_load();
+                editor.events(&ctx);
+            }
+        }
+        let stale = import == ProfileImport::StaleShortcut;
         let library = editor.library.as_ref().unwrap();
         assert_eq!(
             library.thumbnail(current).map(egui::TextureHandle::id),
-            ((!new_defaults || dirty) && !missing_metadata && !wrong_path).then_some(original),
+            ((!new_defaults || dirty) && !missing_metadata && !wrong_path && !stale)
+                .then_some(original),
             "only the unchanged, identified open photo keeps its render"
         );
         assert!(library.thumbnail(photos[1].id).is_none());
@@ -124,7 +198,7 @@ fn manual_profile_import_keeps_only_the_unchanged_current_thumbnail() -> Result<
         );
         assert_eq!(
             editor.document.edit.recipe().exposure,
-            if new_defaults && !dirty {
+            if new_defaults && !dirty && !stale {
                 0.7
             } else {
                 recipe.exposure
@@ -146,26 +220,29 @@ fn find_on_disk_is_offered_for_one_offline_photo() -> Result<()> {
     let path = directory.path().join("library.rawmakase");
     Catalog::create(&path)?.add_folder(&folder)?;
     let mut library = Library::load(&path, egui::Context::default())?;
-    let (a, b) = (library.session.photos[0].id, library.session.photos[1].id);
+    let (a, b) = (
+        library.session.photos()[0].id,
+        library.session.photos()[1].id,
+    );
     // Offline and alone: offered; online: not.
-    assert!(library.menu_single(a, true));
+    assert!(library.menu_target(a, true).single());
     assert!(cell::find_on_disk_enabled(
         false,
-        library.menu_single(a, true)
+        library.menu_target(a, true).single()
     ));
     assert!(!cell::find_on_disk_enabled(
         true,
-        library.menu_single(a, true)
+        library.menu_target(a, true).single()
     ));
     // One of several selected: the menu acts on them all, so not offered.
     library.selection.selected.extend([a, b]);
-    assert!(!library.menu_single(a, true));
+    assert!(!library.menu_target(a, true).single());
     assert!(!cell::find_on_disk_enabled(
         false,
-        library.menu_single(a, true)
+        library.menu_target(a, true).single()
     ));
     // A strip cell whose menu acts on its photo alone.
-    assert!(library.menu_single(a, false));
+    assert!(library.menu_target(a, false).single());
     // The offline reason says what to do.
     assert!(Refusal::Offline.detail().contains("Find on Disk"));
     Ok(())
@@ -183,10 +260,10 @@ fn a_folder_added_with_something_skipped_is_a_warning() -> Result<()> {
         unreadable: vec![("a.xmp".into(), "not XML".into())],
         ignored: Vec::new(),
     };
-    crate::app::folder_locations::folder_added(&mut library, &report, &[]);
+    crate::app::catalog::folder_locations::folder_added(&mut library, &report, &[]);
     assert_eq!(
         library.messages.level(),
-        crate::app::messages::Level::Warning
+        crate::app::shell::messages::Level::Warning
     );
     assert!(
         library
@@ -207,7 +284,7 @@ fn develop_says_why_it_cannot_open_a_photo() -> Result<()> {
     Catalog::create(&path)?.add_folder(&folder)?;
     let ctx = egui::Context::default();
     let library = Library::load(&path, ctx.clone())?;
-    let photo = library.session.photos[0].clone();
+    let photo = library.session.photos()[0].clone();
     // A JPEG opens in Develop; only an offline file is refused.
     assert_eq!(develop_refusal(&photo, true), None);
     assert_eq!(develop_refusal(&photo, false), Some(Refusal::Offline));
@@ -247,15 +324,16 @@ fn an_unsupported_jpeg_says_why_in_develop() -> Result<()> {
     Catalog::create(&path)?.add_folder(&folder)?;
     let ctx = egui::Context::default();
     let library = Library::load(&path, ctx.clone())?;
-    let photo = library.session.photos[0].clone();
+    let photo = library.session.photos()[0].clone();
     // Found before anything opens it.
     let refusal = develop_refusal(&photo, true).expect("refused");
     assert_eq!(refusal.label(), "JPG file");
     assert_eq!(refusal.detail(), "RAWmakase can't edit CMYK images");
     // What opening it fails with says the same.
-    let error = crate::photo::open_source(&file, &Default::default())
-        .err()
-        .expect("a CMYK file can't be opened");
+    let error =
+        crate::photo::open_source(&file, &crate::photo::LensProfiles::none(), Cancel::NEVER)
+            .err()
+            .expect("a CMYK file can't be opened");
     assert_eq!(Refusal::opening(&file, &error), Some(refusal));
     // Develop says so in its dialog, and stays in the Library.
     let mut editor = crate::app::Editor::with_context(&ctx, None, Default::default(), None);
@@ -263,12 +341,82 @@ fn an_unsupported_jpeg_says_why_in_develop() -> Result<()> {
     editor.module = Module::Library;
     editor.develop_catalog_photo(photo.id);
     assert!(editor.module == Module::Library);
-    assert!(!editor.load.is_running());
+    assert!(!editor.document.loading());
     assert!(
         editor
             .messages
             .has_entry("print.jpg can't be opened: RAWmakase can't edit CMYK images")
     );
+    Ok(())
+}
+
+#[cfg(not(windows))]
+/// An HDR AVIF opens in Develop, as an HDR edit.
+#[test]
+fn an_hdr_avif_is_not_refused_for_develop() -> Result<()> {
+    let formats = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/formats");
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    std::fs::copy(formats.join("pq.avif"), folder.join("pq.avif"))?;
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let library = Library::load(&path, egui::Context::default())?;
+    let photo = library.session.photos()[0].clone();
+    assert_eq!(develop_refusal(&photo, true), None);
+    Ok(())
+}
+
+/// A phone's HEIC is added with a folder and opens in Develop as a JPEG does, and
+/// an HDR one as an HDR edit, where this system decodes HEIC (macOS, and Linux with
+/// libheif). On Windows, whose decoder isn't checked for HDR, Develop says why it
+/// can't edit an HDR one.
+#[test]
+fn a_heic_opens_in_develop_and_so_does_an_hdr_one() -> Result<()> {
+    if let Err(why) = crate::raster::heif_decoder() {
+        // CI's Arch job requires one (see raster's tests).
+        assert!(
+            std::env::var_os("RAWMAKASE_REQUIRE_HEIF").is_none(),
+            "{why}"
+        );
+        eprintln!("HEIC pixels not tested: {why}");
+        return Ok(());
+    }
+    let formats = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/formats");
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    std::fs::copy(formats.join("grid.heic"), folder.join("IMG_0001.HEIC"))?;
+    std::fs::copy(formats.join("pq.heic"), folder.join("IMG_0002.HEIC"))?;
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let ctx = egui::Context::default();
+    let library = Library::load(&path, ctx.clone())?;
+    let photo = |name: &str| {
+        library
+            .session
+            .photos()
+            .iter()
+            .find(|p| p.filename == name)
+            .cloned()
+            .unwrap()
+    };
+    let (heic, hdr) = (photo("IMG_0001.HEIC"), photo("IMG_0002.HEIC"));
+    assert_eq!(develop_refusal(&heic, true), None);
+    if cfg!(windows) {
+        let refusal = develop_refusal(&hdr, true).expect("refused");
+        assert_eq!(refusal.label(), "HEIC file");
+        assert_eq!(refusal.detail(), "RAWmakase can't edit HDR images");
+    } else {
+        assert_eq!(develop_refusal(&hdr, true), None);
+    }
+    let mut editor = crate::app::Editor::with_context(&ctx, None, Default::default(), None);
+    editor.library = Some(Box::new(library));
+    editor.module = Module::Library;
+    editor.develop_catalog_photo(heic.id);
+    assert!(editor.module == Module::Develop);
+    assert!(!editor.messages.has_entry_with("can't be opened"));
+    assert_eq!(editor.document.catalog_photo, Some(heic.id));
     Ok(())
 }
 
@@ -293,7 +441,7 @@ fn editor_with_a_cmyk_jpeg_between(
     let id = |name: &str| {
         library
             .session
-            .photos
+            .photos()
             .iter()
             .find(|p| p.filename == name)
             .map(|p| p.id)
@@ -359,7 +507,7 @@ fn loupe_develops_a_jpeg_once_it_has_an_edit() -> Result<()> {
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx)?;
     library.wait_for_availability();
-    let id = library.session.photos[0].id;
+    let id = library.session.photos()[0].id;
     library.select(Some(id));
     library.open_loupe();
     assert_eq!(library.loupe_develops(), None);
@@ -367,9 +515,10 @@ fn loupe_develops_a_jpeg_once_it_has_an_edit() -> Result<()> {
         exposure: 1.,
         ..Default::default()
     };
-    library.session.catalog.save_edit(
+    library.session.save_edit(
         id,
         &file,
+        &crate::storage::Identity::read(&file)?,
         &recipe,
         &Default::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -388,7 +537,7 @@ fn a_file_found_again_is_checked_back_online() -> Result<()> {
     Catalog::create(&path)?.add_folder(&folder)?;
     let mut library = Library::load(&path, egui::Context::default())?;
     // As the catalog stores it, which on Windows differs from `file`.
-    let stored = library.session.photos[0].path.clone();
+    let stored = library.session.photos()[0].path.clone();
     std::fs::rename(&file, folder.join("moved"))?;
     library.refresh()?;
     library.wait_for_availability();
@@ -422,7 +571,8 @@ fn photo_cells_preserve_texture_proportions_at_different_grid_widths() {
         copy_name: String::new(),
         master: None,
         stack: None,
-        keywords: String::new(),
+        keywords: Vec::new(),
+        keyword_ids: Vec::new(),
         has_lightroom_edits: false,
     };
     for size in [[360, 240], [160, 240], [240, 240], [360, 90]] {
@@ -437,11 +587,16 @@ fn photo_cells_preserve_texture_proportions_at_different_grid_widths() {
                     mark: selection::Mark::None,
                     number: 1,
                     available: true,
+                    copy: None,
                     quick: false,
                     style: cell::Style::Compact,
                     details: String::new(),
-                    single: true,
+                    target: cell::MenuTarget::Photo,
                     stacks: true,
+                    collections: Default::default(),
+                    in_collections: Vec::new(),
+                    remove_from: None,
+                    editors: std::sync::Arc::from(Vec::new()),
                 };
                 photo_cell(ui, &photo, Some(&texture), shown, width);
             });
@@ -468,7 +623,7 @@ fn photo_cells_preserve_texture_proportions_at_different_grid_widths() {
 }
 #[test]
 fn metadata_edits_persist_toggle_and_advance_through_filtered_photos() -> Result<()> {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let d = tempfile::tempdir()?;
     let folder = d.path().join("photos");
     std::fs::create_dir(&folder)?;
@@ -480,7 +635,7 @@ fn metadata_edits_persist_toggle_and_advance_through_filtered_photos() -> Result
     catalog.add_folder(&folder)?;
     drop(catalog);
     let mut library = Library::load(&path, egui::Context::default())?;
-    let ids: Vec<_> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<_> = library.session.photos().iter().map(|p| p.id).collect();
     library.select(Some(ids[0]));
     library.edit_metadata(ids[0], Edit::Rating(5), false)?;
     library.edit_metadata(ids[0], Edit::Flag(1), false)?;
@@ -626,6 +781,10 @@ fn tree_click_modifiers_choose_how_the_folder_is_selected() {
         (egui::Modifiers::NONE, Click::Replace),
         (egui::Modifiers::COMMAND, Click::Toggle),
         (egui::Modifiers::SHIFT, Click::Range),
+        (
+            egui::Modifiers::SHIFT | egui::Modifiers::COMMAND,
+            Click::Range,
+        ),
     ] {
         frame(modifiers, None);
         frame(modifiers, Some(true));
@@ -658,7 +817,7 @@ fn a_folder_can_show_only_its_own_photos() -> Result<()> {
     let path = directory.path().join("days.rawmakase");
     Catalog::create(&path)?.add_folder(&root)?;
     let mut library = Library::load(&path, egui::Context::default())?;
-    let root_key = format!("root:{}", library.session.roots[0].0);
+    let root_key = format!("root:{}", library.session.roots()[0].0);
     let key = |sub: &str| format!("{root_key}/{sub}");
     let shown = |library: &Library| {
         let mut names: Vec<&str> = visible_names(library);
@@ -717,7 +876,7 @@ fn a_folder_can_show_only_its_own_photos() -> Result<()> {
 
     // Kept across launches: the session's source comes back as it was shown.
     let layout = library.layout();
-    let saved: crate::app::session::LibraryLayout =
+    let saved: crate::app::preferences::session::LibraryLayout =
         serde_json::from_str(&serde_json::to_string(&layout)?)?;
     let mut restored = Library::load(&path, egui::Context::default())?;
     restored.restore_source(&key("day1"), None);
@@ -725,7 +884,8 @@ fn a_folder_can_show_only_its_own_photos() -> Result<()> {
     assert!(!restored.subfolders_shown());
     assert_eq!(shown(&restored), "one.RAF");
     // A layout saved before the setting shows subfolders.
-    let old: crate::app::session::LibraryLayout = serde_json::from_str(r#"{"sort": "rating"}"#)?;
+    let old: crate::app::preferences::session::LibraryLayout =
+        serde_json::from_str(r#"{"sort": "rating"}"#)?;
     restored.apply_layout(&old);
     assert!(restored.subfolders_shown());
     assert_eq!(shown(&restored), "deep.RAF one.RAF");
@@ -769,7 +929,7 @@ fn several_folders_show_their_photos_together() -> Result<()> {
     let path = directory.path().join("days.rawmakase");
     Catalog::create(&path)?.add_folder(&root)?;
     let mut library = Library::load(&path, egui::Context::default())?;
-    let root_id = library.session.roots[0].0;
+    let root_id = library.session.roots()[0].0;
     let key = |sub: &str| format!("root:{root_id}/{sub}");
     // The rows as the Folders panel shows them, day2 folded.
     let rows = [
@@ -894,12 +1054,12 @@ fn root_mapping_survives_reopen() -> Result<()> {
     std::fs::rename(&old, &new)?;
     let ctx = egui::Context::default();
     let mut l = Library::load(&db, ctx.clone())?;
-    l.session.catalog.relink_root(root, &new)?;
+    l.session.catalog_mut_for_tests().relink_root(root, &new)?;
     drop(l);
     let mut l = Library::load(&db, ctx)?;
-    assert_eq!(l.session.photos[0].path, new.join("image.ARW"));
+    assert_eq!(l.session.photos()[0].path, new.join("image.ARW"));
     l.wait_for_availability();
-    assert!(l.is_available(&l.session.photos[0].path));
+    assert!(l.is_available(&l.session.photos()[0].path));
     Ok(())
 }
 
@@ -915,7 +1075,7 @@ fn library_opens_before_the_online_check_and_then_marks_missing_photos() -> Resu
     std::fs::remove_file(d.path().join("gone.ARW"))?;
     let mut l = Library::load(&db, egui::Context::default())?;
     let gone = d.path().canonicalize()?.join("gone.ARW");
-    assert!(l.session.photos.iter().any(|p| p.path == gone));
+    assert!(l.session.photos().iter().any(|p| p.path == gone));
     assert_eq!(l.available_count(), 2);
     l.filters.only_missing = true;
     l.filter();
@@ -944,7 +1104,7 @@ fn the_online_count_follows_photos_removed_from_the_catalog() -> Result<()> {
     assert_eq!(l.available_count(), 4);
     let b: HashSet<FolderId> = l
         .session
-        .folders
+        .folders()
         .iter()
         .filter(|f| f.path.ends_with("b"))
         .map(|f| f.id)
@@ -987,7 +1147,7 @@ fn folders_with_no_photo_online_are_counted_once_the_check_is_in() -> Result<()>
 
 #[test]
 fn thumbnails_keep_portrait_and_landscape_proportions() {
-    use super::thumbnails::fit;
+    use crate::thumbnail::fit;
     assert_eq!(fit(4000, 6000, 640), (427, 640));
     assert_eq!(fit(6000, 4000, 640), (640, 427));
     assert_eq!(fit(300, 200, 640), (300, 200));
@@ -1053,7 +1213,7 @@ fn copy_previews_ignore_stale_results_and_reuse_of_a_removed_id() -> Result<()> 
     Catalog::create(&path)?.add_folder(&folder)?;
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
-    let master = library.session.photos[0].id;
+    let master = library.session.photos()[0].id;
     let (tx, rx) = std::sync::mpsc::channel();
     library.cache.edit_rx = rx;
     let copy = library.create_virtual_copy(master)?.value;
@@ -1099,11 +1259,11 @@ fn a_copy_name_being_typed_is_saved_when_committed() -> Result<()> {
     Catalog::create(&path)?.add_folder(&folder)?;
     let mut library = Library::load(&path, egui::Context::default())?;
     let copy = library
-        .create_virtual_copy(library.session.photos[0].id)?
+        .create_virtual_copy(library.session.photos()[0].id)?
         .value;
     library.copy_names.draft = Some((copy, " B&W ".into()));
     library.commit_drafts()?;
-    let saved = library.session.catalog.photos()?;
+    let saved = library.session.catalog().photos()?;
     assert_eq!(
         saved.iter().find(|p| p.id == copy).unwrap().copy_name,
         "B&W"
@@ -1112,7 +1272,7 @@ fn a_copy_name_being_typed_is_saved_when_committed() -> Result<()> {
     // A removed copy's draft never renames a new copy that reuses its id.
     library.remove_virtual_copy(copy)?;
     let next = library
-        .create_virtual_copy(library.session.photos[0].id)?
+        .create_virtual_copy(library.session.photos()[0].id)?
         .value;
     library.commit_drafts()?;
     assert_eq!(library.photo(next).unwrap().copy_name, "Copy 1");
@@ -1128,7 +1288,7 @@ fn selecting_another_copy_keeps_the_name_being_typed() -> Result<()> {
     Catalog::create(&path)?.add_folder(&folder)?;
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
-    let master = library.session.photos[0].id;
+    let master = library.session.photos()[0].id;
     let first = library.create_virtual_copy(master)?.value;
     let second = library.create_virtual_copy(master)?.value;
     library.copy_names.draft = Some((first, "B&W".into()));
@@ -1153,11 +1313,14 @@ fn a_copy_name_that_fails_to_save_survives_selecting_another_copy() -> Result<()
     Catalog::create(&path)?.add_folder(&folder)?;
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
-    let master = library.session.photos[0].id;
+    let master = library.session.photos()[0].id;
     let first = library.create_virtual_copy(master)?.value;
     let second = library.create_virtual_copy(master)?.value;
     // Renaming fails once the copy is gone from the catalog.
-    library.session.catalog.remove_virtual_copy(first)?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .remove_virtual_copy(first)?;
     library.copy_names.draft = Some((first, "B&W".into()));
     let photo = library.photo(second).unwrap().clone();
     for _ in 0..2 {
@@ -1186,11 +1349,37 @@ fn library_of(names: &[&str]) -> Result<(tempfile::TempDir, Library)> {
     let library = Library::load(&path, egui::Context::default())?;
     Ok((directory, library))
 }
+/// As in Lightroom Classic, a copy made while a collection is shown joins
+/// it, and shows there right after its source.
+#[test]
+fn a_copy_made_in_a_collection_shows_in_it() -> Result<()> {
+    let (_d, mut library) = library_of(&["a.ARW", "b.ARW"])?;
+    let [a, b] = [
+        library.session.photos()[0].id,
+        library.session.photos()[1].id,
+    ];
+    let picks = library.session.catalog_mut_for_tests().create_collection(
+        crate::catalog::CollectionKind::Collection,
+        "Picks",
+        None,
+    )?;
+    library.session.reload()?;
+    library.change_collection(picks, &[a, b], &[])?;
+    library.select_collection(picks);
+    let copy = library.create_virtual_copy(a)?.value;
+    let mut shown = library.shown();
+    shown.sort();
+    let mut expected = vec![a, b, copy];
+    expected.sort();
+    assert_eq!(shown, expected);
+    assert_eq!(library.selected(), Some(copy));
+    Ok(())
+}
 fn visible_names(library: &Library) -> Vec<&str> {
     library
         .visible
         .iter()
-        .map(|i| library.session.photos[*i].filename.as_str())
+        .map(|i| library.session.photos()[*i].filename.as_str())
         .collect()
 }
 #[test]
@@ -1199,7 +1388,7 @@ fn filters_combine_and_a_hidden_selection_is_cleared() -> Result<()> {
     let id = |library: &Library, name: &str| {
         library
             .session
-            .photos
+            .photos()
             .iter()
             .find(|p| p.filename == name)
             .unwrap()
@@ -1210,9 +1399,18 @@ fn filters_combine_and_a_hidden_selection_is_cleared() -> Result<()> {
         id(&library, "b.RAF"),
         id(&library, "c.RAF"),
     );
-    library.session.catalog.set_metadata(a, 3, 1, "Red")?;
-    library.session.catalog.set_metadata(b, 5, 0, "")?;
-    library.session.catalog.set_metadata(c, 0, -1, "Client")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(a, 3, 1, "Red")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(b, 5, 0, "")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(c, 0, -1, "Client")?;
     library.refresh()?;
     library.wait_for_availability();
     assert_eq!(visible_names(&library), ["a.RAF", "b.RAF", "c.RAF"]);
@@ -1264,16 +1462,315 @@ fn filters_combine_and_a_hidden_selection_is_cleared() -> Result<()> {
     Ok(())
 }
 #[test]
+fn the_metadata_filter_picks_attributes_with_counts() -> Result<()> {
+    use super::facets::Attribute;
+    use crate::metadata::PhotoInfo;
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.jpg"])?;
+    library.wait_for_availability();
+    // The synthetic files have no info; their read ends before ours is stored.
+    let started = std::time::Instant::now();
+    while library.session.reading_photo_info() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        library.poll_photo_info();
+        std::thread::yield_now();
+    }
+    let ids = ids_of(&library);
+    let info = |camera: &str, lens: Option<&str>, focal: f64, aperture: f64, iso: f64| {
+        Some(PhotoInfo {
+            camera: Some(camera.into()),
+            lens: lens.map(Into::into),
+            focal: Some(focal),
+            aperture: Some(aperture),
+            iso: Some(iso),
+            exposure: Some(1. / iso),
+            ..PhotoInfo::default()
+        })
+    };
+    let catalog = library.session.catalog_mut_for_tests();
+    catalog.fill_photo_info(&[
+        (ids[0], info("X-T5", Some("XF23mmF2"), 23., 2., 160.)),
+        (ids[1], info("X-T5", Some("XF56mmF1.2"), 56., 1.2, 800.)),
+        (ids[2], info("X100V", None, 23., 2., 3200.)),
+    ])?;
+    catalog.add_keywords(&[ids[0], ids[1]], &[vec!["City".into()]])?;
+    catalog.add_keywords(&[ids[1]], &[vec!["Night".into()]])?;
+    library.refresh()?;
+    library.wait_for_availability();
+    let copy = library.create_virtual_copy(ids[1])?.value;
+    library.filter();
+    let value = |v: &str| Some(v.to_string());
+    let choose = |library: &mut Library, attribute: Attribute, values: &[Option<String>]| {
+        library
+            .filters
+            .metadata
+            .insert(attribute, values.iter().cloned().collect());
+        library.filter();
+    };
+    // Each column counts the photos the rest of the bar shows, its own
+    // choice aside; a copy has its master's info.
+    assert_eq!(
+        library.metadata_counts(Attribute::Camera),
+        [(value("X-T5"), 3), (value("X100V"), 1)]
+    );
+    choose(&mut library, Attribute::Camera, &[value("X-T5")]);
+    assert_eq!(ids_of(&library), [ids[0], ids[1], copy]);
+    assert!(library.filters.bar_set());
+    assert_eq!(
+        library.metadata_counts(Attribute::Camera),
+        [(value("X-T5"), 3), (value("X100V"), 1)]
+    );
+    assert_eq!(
+        library.metadata_counts(Attribute::Lens),
+        [(value("XF23mmF2"), 1), (value("XF56mmF1.2"), 2)]
+    );
+    // Columns combine; values in one column are either.
+    choose(&mut library, Attribute::Lens, &[value("XF23mmF2")]);
+    assert_eq!(ids_of(&library), [ids[0]]);
+    library.filters.metadata.clear();
+    // Settings as the Metadata panel shows them, in numeric order; a photo
+    // without a lens is Unknown, listed last.
+    assert_eq!(
+        library.metadata_counts(Attribute::FocalLength),
+        [(value("23 mm"), 2), (value("56 mm"), 2)]
+    );
+    assert_eq!(
+        library.metadata_counts(Attribute::Iso),
+        [
+            (value("ISO 160"), 1),
+            (value("ISO 800"), 2),
+            (value("ISO 3200"), 1)
+        ]
+    );
+    assert_eq!(
+        library.metadata_counts(Attribute::ShutterSpeed),
+        [
+            (value("1/3200 sec"), 1),
+            (value("1/800 sec"), 2),
+            (value("1/160 sec"), 1)
+        ]
+    );
+    assert_eq!(
+        library.metadata_counts(Attribute::Aperture),
+        [(value("f/1.2"), 2), (value("f/2"), 2)]
+    );
+    assert_eq!(
+        library.metadata_counts(Attribute::Lens).last(),
+        Some(&(None, 1))
+    );
+    choose(&mut library, Attribute::Lens, &[None]);
+    assert_eq!(ids_of(&library), [ids[2]]);
+    library.filters.metadata.clear();
+    // File type from the file; a photo counts under each of its keywords.
+    assert_eq!(
+        library.metadata_counts(Attribute::FileType),
+        [(value("JPEG"), 1), (value("Raw"), 3)]
+    );
+    assert_eq!(
+        library.metadata_counts(Attribute::Keyword),
+        [(value("City"), 3), (value("Night"), 2), (None, 1)]
+    );
+    // All counts each photo once, however many keywords it has.
+    assert_eq!(library.metadata_total(Attribute::Keyword), 4);
+    choose(&mut library, Attribute::Keyword, &[value("Night"), None]);
+    assert_eq!(ids_of(&library), [ids[1], copy, ids[2]]);
+    library.filters.metadata.clear();
+    choose(&mut library, Attribute::Aperture, &[value("f/2")]);
+    choose(
+        &mut library,
+        Attribute::Iso,
+        &[value("ISO 160"), value("ISO 3200")],
+    );
+    assert_eq!(ids_of(&library), [ids[0], ids[2]]);
+    // With the other filters too.
+    library.filters.query = "x100".into();
+    library.filter();
+    assert_eq!(ids_of(&library), [ids[2]]);
+    // Cmd+L keeps it but doesn't apply it; Clear clears it.
+    library.filters.enabled = false;
+    library.filter();
+    assert_eq!(ids_of(&library).len(), 4);
+    library.filters.clear_bar();
+    library.filter();
+    assert!(library.filters.metadata.is_empty());
+    assert_eq!(ids_of(&library).len(), 4);
+    Ok(())
+}
+#[test]
+fn the_metadata_filter_follows_info_saved_later_and_keeps_its_choices() -> Result<()> {
+    use super::facets::Attribute;
+    use crate::metadata::PhotoInfo;
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF"])?;
+    library.wait_for_availability();
+    let started = std::time::Instant::now();
+    while library.session.reading_photo_info() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        library.poll_photo_info();
+        std::thread::yield_now();
+    }
+    let ids = ids_of(&library);
+    let value = |v: &str| Some(v.to_string());
+    library
+        .filters
+        .metadata
+        .insert(Attribute::Camera, [value("X-T5")].into());
+    library.filter();
+    assert!(ids_of(&library).is_empty());
+    // A chosen value no photo has stays listed, to be unchosen.
+    assert_eq!(
+        library.metadata_counts(Attribute::Camera),
+        [(value("X-T5"), 0), (None, 2)]
+    );
+    // Info saved once the facets were read: they are read again when the
+    // background read is over, and the photos shown follow.
+    let x_t5 = PhotoInfo {
+        camera: Some("X-T5".into()),
+        ..PhotoInfo::default()
+    };
+    library
+        .session
+        .catalog_mut_for_tests()
+        .fill_photo_info(&[(ids[1], Some(x_t5))])?;
+    assert!(library.facets_after_info_saved(true));
+    library.filter();
+    assert_eq!(ids_of(&library), [ids[1]]);
+    // Two keywords of one name, under different parents, are listed apart,
+    // as Lightroom's Keyword column lists them.
+    library.filters.metadata.clear();
+    library.session.catalog_mut_for_tests().add_keywords(
+        &[ids[0]],
+        &[
+            vec!["Places".into(), "Granada".into()],
+            vec!["Events".into(), "Granada".into()],
+        ],
+    )?;
+    library.refresh()?;
+    library.filter();
+    assert_eq!(
+        library.metadata_counts(Attribute::Keyword),
+        [
+            (value("Granada < Events"), 1),
+            (value("Granada < Places"), 1),
+            (None, 1)
+        ]
+    );
+    // A keyword read from XMP may have a comma in its name: it is one value.
+    library.session.catalog_mut_for_tests().add_keywords(
+        &[ids[1]],
+        &[vec!["Washington, D.C.".into()], vec!["Washington".into()]],
+    )?;
+    library.refresh()?;
+    library.filter();
+    assert_eq!(
+        library.metadata_counts(Attribute::Keyword),
+        [
+            (value("Granada < Events"), 1),
+            (value("Granada < Places"), 1),
+            (value("Washington"), 1),
+            (value("Washington, D.C."), 1),
+        ]
+    );
+    library
+        .filters
+        .metadata
+        .insert(Attribute::Keyword, [value("Washington, D.C.")].into());
+    library.filter();
+    assert_eq!(ids_of(&library), [ids[1]]);
+    Ok(())
+}
+#[test]
+fn the_metadata_filter_and_strip_come_back_with_the_layout() -> Result<()> {
+    use super::facets::Attribute;
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF"])?;
+    let value = |v: &str| Some(v.to_string());
+    library
+        .filters
+        .metadata
+        .insert(Attribute::Camera, [value("X-T5"), None].into());
+    library
+        .filters
+        .metadata
+        .insert(Attribute::Keyword, [value("Washington, D.C.")].into());
+    library.metadata_bar.open = true;
+    library.metadata_bar.set_column(1, Attribute::Iso);
+    // A Library read again, as after a folder sync, or at the next launch.
+    let saved: crate::app::preferences::session::LibraryLayout =
+        serde_json::from_str(&serde_json::to_string(&library.layout())?)?;
+    let (_other, mut restored) = library_of(&["a.RAF", "b.RAF"])?;
+    restored.apply_layout(&saved);
+    assert_eq!(restored.filters.metadata, library.filters.metadata);
+    assert!(restored.metadata_bar.open);
+    assert_eq!(
+        restored.metadata_bar.columns(),
+        [
+            Attribute::Camera,
+            Attribute::Iso,
+            Attribute::FocalLength,
+            Attribute::Keyword
+        ]
+    );
+    // A layout from before the filter, or naming an attribute this version
+    // doesn't know, keeps the default columns and chooses nothing.
+    let old: crate::app::preferences::session::LibraryLayout = serde_json::from_str(
+        r#"{"metadata": {"location": ["Kraków"]}, "metadata_columns": ["camera", "location"]}"#,
+    )?;
+    restored.apply_layout(&old);
+    assert!(restored.filters.metadata.is_empty());
+    assert!(!restored.metadata_bar.open);
+    assert_eq!(
+        restored.metadata_bar.columns(),
+        super::metadata_bar::MetadataBar::default().columns()
+    );
+    Ok(())
+}
+#[test]
+fn the_search_finds_camera_and_lens() -> Result<()> {
+    use crate::metadata::PhotoInfo;
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF"])?;
+    library.wait_for_availability();
+    let started = std::time::Instant::now();
+    while library.session.reading_photo_info() {
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        library.poll_photo_info();
+        std::thread::yield_now();
+    }
+    let ids = ids_of(&library);
+    library.session.catalog_mut_for_tests().fill_photo_info(&[(
+        ids[1],
+        Some(PhotoInfo {
+            camera: Some("ILCE-7M4".into()),
+            lens: Some("FE 35mm F1.4 GM".into()),
+            ..PhotoInfo::default()
+        }),
+    )])?;
+    library.refresh()?;
+    library.filters.query = "ilce".into();
+    library.filter();
+    assert_eq!(ids_of(&library), [ids[1]]);
+    library.filters.query = "35mm f1.4".into();
+    library.filter();
+    assert_eq!(ids_of(&library), [ids[1]]);
+    Ok(())
+}
+#[test]
 fn attribute_filters_match_lightroom() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
     let ids = ids_of(&library);
-    library.session.catalog.set_metadata(ids[0], 3, 1, "Red")?;
-    library.session.catalog.set_metadata(ids[1], 5, 0, "")?;
     library
         .session
-        .catalog
+        .catalog_mut_for_tests()
+        .set_metadata(ids[0], 3, 1, "Red")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(ids[1], 5, 0, "")?;
+    library
+        .session
+        .catalog_mut_for_tests()
         .set_metadata(ids[2], 0, -1, "Client")?;
-    library.session.catalog.set_metadata(ids[3], 1, 0, "Blue")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(ids[3], 1, 0, "Blue")?;
     library.refresh()?;
     library.wait_for_availability();
     let copy = library.create_virtual_copy(ids[1])?.value;
@@ -1335,7 +1832,7 @@ fn file_type_filter_combines_with_search_rating_and_filter_switch() -> Result<()
     library.filter();
     assert_eq!(visible_names(&library), ["a.RAF", "b.dNg", "c.NEF"]);
     assert!(library.filters.bar_set());
-    std::fs::remove_file(&library.session.photos[0].path)?;
+    std::fs::remove_file(&library.session.photos()[0].path)?;
     library.filter();
     assert_eq!(visible_names(&library), ["a.RAF", "b.dNg", "c.NEF"]);
     library.filters.query = "b.d".into();
@@ -1347,12 +1844,15 @@ fn file_type_filter_combines_with_search_rating_and_filter_switch() -> Result<()
     assert_eq!(visible_names(&library), ["d.JPG", "e.jpeg"]);
     let jpeg = library
         .session
-        .photos
+        .photos()
         .iter()
         .find(|p| p.filename == "d.JPG")
         .unwrap()
         .id;
-    library.session.catalog.set_metadata(jpeg, 4, 1, "Red")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(jpeg, 4, 1, "Red")?;
     library.refresh()?;
     library.filters.rating = Some(4);
     library.filter();
@@ -1372,7 +1872,7 @@ fn file_type_filter_combines_with_search_rating_and_filter_switch() -> Result<()
 
 #[test]
 fn file_type_filter_layout_round_trips_and_reads_older_sessions() -> Result<()> {
-    use crate::app::session::LibraryLayout;
+    use crate::app::preferences::session::LibraryLayout;
     let (_directory, mut library) = library_of(&["a.RAF", "b.JPG"])?;
     for file_type in [FileType::All, FileType::Raw, FileType::Jpeg] {
         library.filters.file_type = file_type;
@@ -1409,7 +1909,7 @@ fn file_type_filter_visibility_is_saved_without_hiding_photos() -> Result<()> {
     library.filter();
     assert_eq!(library.visible.len(), 2);
     assert_eq!(library.filters.file_type, FileType::All);
-    let mut saved: crate::app::session::LibraryLayout =
+    let mut saved: crate::app::preferences::session::LibraryLayout =
         serde_json::from_str(&serde_json::to_string(&library.layout())?)?;
     saved.file_type = "raw".into();
     library.filters.set_file_type_visible(true);
@@ -1528,7 +2028,7 @@ fn file_type_filter_preserves_folder_scope() -> Result<()> {
     let path = directory.path().join("library.rawmakase");
     Catalog::create(&path)?.add_folder(&root)?;
     let mut library = Library::load(&path, egui::Context::default())?;
-    let key = format!("root:{}/2026", library.session.roots[0].0);
+    let key = format!("root:{}/2026", library.session.roots()[0].0);
     library.restore_source(&key, None);
     for file_type in [FileType::Raw, FileType::Jpeg] {
         library.filters.file_type = file_type;
@@ -1536,7 +2036,7 @@ fn file_type_filter_preserves_folder_scope() -> Result<()> {
         assert_eq!(library.visible.len(), 1);
         assert_eq!(library.source_key(), key);
         assert!(
-            library.session.photos[library.visible[0]]
+            library.session.photos()[library.visible[0]]
                 .path
                 .starts_with(root.join("2026"))
         );
@@ -1557,10 +2057,10 @@ fn restore_source_scopes_to_the_folder_and_its_subfolders() -> Result<()> {
     Catalog::create(&path)?.add_folder(&root)?;
     let mut library = Library::load(&path, egui::Context::default())?;
     assert_eq!(library.visible.len(), 4);
-    let root_id = library.session.roots[0].0;
+    let root_id = library.session.roots()[0].0;
     let in_day2 = library
         .session
-        .photos
+        .photos()
         .iter()
         .find(|p| p.path.ends_with("day2/image.RAF"))
         .unwrap()
@@ -1587,7 +2087,7 @@ fn thumbnail_requests_are_not_repeated_while_pending_or_failed() -> Result<()> {
     let ctx = library.ctx.clone();
     let (tx, rx) = std::sync::mpsc::sync_channel(8);
     library.cache.thumb_tx = tx;
-    let path = library.session.photos[0].path.clone();
+    let path = library.session.photos()[0].path.clone();
     library.cache.request_thumbnail(&path, &ctx);
     library.cache.request_thumbnail(&path, &ctx);
     assert_eq!(rx.try_iter().count(), 1);
@@ -1602,7 +2102,150 @@ fn thumbnail_requests_are_not_repeated_while_pending_or_failed() -> Result<()> {
         .insert_thumb(&ctx, path.clone(), &image::RgbImage::new(2, 2));
     library.cache.request_thumbnail(&path, &ctx);
     assert_eq!(rx.try_iter().count(), 0);
-    assert!(library.texture(&library.session.photos[0]).is_some());
+    assert!(library.texture(&library.session.photos()[0]).is_some());
+    Ok(())
+}
+/// A file saved again by another program (Edit In) keeps its thumbnail shown
+/// while the new one is made: the cell never goes blank waiting for a slow
+/// decode. It is asked for once, and not again once it has come.
+#[test]
+fn a_rewritten_files_thumbnail_stays_until_the_new_one_comes() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    library.cache.thumb_tx = tx;
+    let photo = library.session.photos()[0].clone();
+    library
+        .cache
+        .insert_thumb(&ctx, photo.path.clone(), &image::RgbImage::new(2, 2));
+    library.file_rewritten(&photo.path);
+    assert!(library.texture(&photo).is_some(), "the old one stays shown");
+    library.cache.request_thumbnail(&photo.path, &ctx);
+    library.cache.request_thumbnail(&photo.path, &ctx);
+    assert_eq!(rx.try_iter().count(), 1, "asked for again, once");
+    // The new one comes from the worker: shown, and not asked for again.
+    let (results, rx_results) = std::sync::mpsc::sync_channel(1);
+    library.cache.thumb_rx = rx_results;
+    results.send(super::previews::PreviewResult {
+        path: photo.path.clone(),
+        image: Some(image::RgbImage::new(3, 3)),
+        display: Default::default(),
+        cache_error: None,
+        skipped: false,
+    })?;
+    library.cache.poll(&ctx);
+    library.cache.request_thumbnail(&photo.path, &ctx);
+    assert_eq!(rx.try_iter().count(), 0);
+    assert!(library.texture(&photo).is_some());
+    Ok(())
+}
+/// A thumbnail asked for before the file was saved again, still out when it
+/// was, is of the version before: what it brings is dropped, and the new one
+/// asked for.
+#[test]
+fn a_thumbnail_asked_for_before_a_save_is_dropped() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    library.cache.thumb_tx = tx;
+    let photo = library.session.photos()[0].clone();
+    library
+        .cache
+        .insert_thumb(&ctx, photo.path.clone(), &image::RgbImage::new(2, 2));
+    let old = library.texture(&photo).unwrap().id();
+    // A request out (the cache's, for another monitor profile, say) when the save comes.
+    library.cache.pending.insert(photo.path.clone());
+    library.file_rewritten(&photo.path);
+    let (results, rx_results) = std::sync::mpsc::sync_channel(2);
+    library.cache.thumb_rx = rx_results;
+    let result = |size| super::previews::PreviewResult {
+        path: photo.path.clone(),
+        image: Some(image::RgbImage::new(size, size)),
+        display: Default::default(),
+        cache_error: None,
+        skipped: false,
+    };
+    results.send(result(3))?;
+    library.cache.poll(&ctx);
+    assert_eq!(
+        library.texture(&photo).unwrap().id(),
+        old,
+        "the old one kept"
+    );
+    library.cache.request_thumbnail(&photo.path, &ctx);
+    assert_eq!(rx.try_iter().count(), 1, "asked for again");
+    results.send(result(4))?;
+    library.cache.poll(&ctx);
+    assert_ne!(
+        library.texture(&photo).unwrap().id(),
+        old,
+        "the new one shown"
+    );
+    Ok(())
+}
+/// The views publish what they showed last frame before asking for this
+/// frame's thumbnails: one shown for the first time is made, not skipped by
+/// a worker that takes it before the next frame publishes it.
+#[test]
+fn a_thumbnail_asked_for_in_its_first_frame_is_not_skipped() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let path = library.session.photos()[0].path.clone();
+    library.cache.publish_shown();
+    library.cache.request_thumbnail(&path, &ctx);
+    let result = library
+        .cache
+        .thumb_rx
+        .recv_timeout(std::time::Duration::from_secs(5))?;
+    assert_eq!(result.path, path);
+    assert!(!result.skipped);
+    Ok(())
+}
+/// A thumbnail queued, not shown for a frame and shown again while still
+/// queued is made, not skipped as not shown in the frame between.
+#[test]
+fn a_queued_thumbnail_shown_again_is_not_skipped() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let path = library.session.photos()[0].path.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    library.cache.thumb_tx = tx;
+    library.cache.publish_shown();
+    library.cache.request_thumbnail(&path, &ctx);
+    assert_eq!(rx.try_iter().count(), 1);
+    // A frame without it, then one with it again.
+    library.cache.publish_shown();
+    library.cache.publish_shown();
+    library.cache.request_thumbnail(&path, &ctx);
+    let shown = library.cache.thumb_shown.lock().unwrap();
+    assert!(shown.as_ref().is_some_and(|shown| shown.contains(&path)));
+    Ok(())
+}
+/// A thumbnail skipped because it was no longer shown isn't failed: shown
+/// again, it is asked for again.
+#[test]
+fn a_skipped_thumbnail_is_asked_for_again() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(8);
+    library.cache.thumb_tx = tx;
+    let (result_tx, result_rx) = std::sync::mpsc::sync_channel(8);
+    library.cache.thumb_rx = result_rx;
+    let path = library.session.photos()[0].path.clone();
+    library.cache.request_thumbnail(&path, &ctx);
+    assert_eq!(rx.try_iter().count(), 1);
+    result_tx.try_send(previews::PreviewResult {
+        path: path.clone(),
+        image: None,
+        display: Default::default(),
+        cache_error: None,
+        skipped: true,
+    })?;
+    library.cache.poll(&ctx);
+    assert!(!library.cache.pending.contains(&path));
+    assert!(!library.cache.failed.contains(&path));
+    library.cache.request_thumbnail(&path, &ctx);
+    assert_eq!(rx.try_iter().count(), 1);
     Ok(())
 }
 #[test]
@@ -1631,30 +2274,306 @@ fn preview_textures_keep_the_newest_192() -> Result<()> {
     assert_eq!(library.cache.thumb_order.len(), 192);
     Ok(())
 }
+/// Every thumbnail shown in one frame stays: a grid of more than 192 cells (a
+/// wide screen with small thumbnails, the filmstrip below) dropped thumbnails
+/// still shown for the ones it had just asked for, and asked for them again,
+/// flickering. Once fewer are shown, the usual number is kept.
+#[test]
+fn preview_textures_keep_every_one_shown_in_a_frame() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let image = image::RgbImage::new(2, 2);
+    for n in 0..300 {
+        library.cache.edit_seen.insert(PhotoId(n));
+    }
+    library.cache.publish_shown();
+    for n in 0..300 {
+        library
+            .cache
+            .insert_thumb(&ctx, PathBuf::from(format!("{n}.RAF")), &image);
+        library.cache.edited_requested.insert(PhotoId(n), 1);
+        library.cache.insert_edited(&ctx, PhotoId(n), &image);
+    }
+    assert_eq!(library.cache.thumbs.len(), 300);
+    assert_eq!(library.cache.edited.len(), 300);
+    // A frame showing a few: the oldest go again, down to 192.
+    library.cache.edit_seen.insert(PhotoId(0));
+    library.cache.publish_shown();
+    library
+        .cache
+        .insert_thumb(&ctx, PathBuf::from("300.RAF"), &image);
+    assert_eq!(library.cache.thumbs.len(), 192);
+    assert!(library.cache.thumbs.contains_key(&PathBuf::from("300.RAF")));
+    Ok(())
+}
+/// A grid of more cells than [`KEPT`] scrolled down a row and back up: the
+/// thumbnails coming back push out ones not shown, never ones still shown,
+/// which would be asked for again and push out the next row, and so on.
+#[test]
+fn preview_textures_keep_the_ones_shown_when_scrolling_back() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let image = image::RgbImage::new(2, 2);
+    let path = |n: usize| PathBuf::from(format!("{n}.RAF"));
+    // 27 columns and 8 rows shown: rows `first` to `first + 7`.
+    let show = |library: &mut Library, first: usize| {
+        for n in first * 27..(first + 8) * 27 {
+            library.cache.edit_seen.insert(PhotoId(n as _));
+            library.cache.thumb_seen.insert(path(n));
+        }
+        library.cache.publish_shown();
+        // Only those not already kept were asked for, and come back.
+        let missing: Vec<usize> = (first * 27..(first + 8) * 27)
+            .filter(|&n| !library.cache.thumbs.contains_key(&path(n)))
+            .collect();
+        for n in missing {
+            library.cache.insert_thumb(&ctx, path(n), &image);
+        }
+        let missing: Vec<usize> = (first * 27..(first + 8) * 27)
+            .filter(|&n| !library.cache.edited.contains_key(&PhotoId(n as _)))
+            .collect();
+        for n in missing {
+            library.cache.edited_requested.insert(PhotoId(n as _), 1);
+            library.cache.insert_edited(&ctx, PhotoId(n as _), &image);
+        }
+    };
+    show(&mut library, 0);
+    show(&mut library, 1);
+    show(&mut library, 0);
+    for n in 0..8 * 27 {
+        assert!(library.cache.thumbs.contains_key(&path(n)), "{n} dropped");
+        assert!(
+            library.cache.edited.contains_key(&PhotoId(n as _)),
+            "edited {n} dropped"
+        );
+    }
+    Ok(())
+}
+/// A thumbnail that comes back after its cell has scrolled out, when every
+/// texture kept is shown, is the one dropped, not one shown.
+#[test]
+fn a_thumbnail_back_after_its_cell_left_drops_none_shown() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let image = image::RgbImage::new(2, 2);
+    let path = |n: usize| PathBuf::from(format!("{n}.RAF"));
+    let show = |library: &mut Library| {
+        for n in 0..216 {
+            library.cache.edit_seen.insert(PhotoId(n as _));
+            library.cache.thumb_seen.insert(path(n));
+        }
+        library.cache.publish_shown();
+    };
+    show(&mut library);
+    for n in 0..216 {
+        library.cache.insert_thumb(&ctx, path(n), &image);
+    }
+    show(&mut library);
+    // Asked for while scrolled down a row, back once scrolled up again.
+    library.cache.insert_thumb(&ctx, path(216), &image);
+    for n in 0..216 {
+        assert!(library.cache.thumbs.contains_key(&path(n)), "{n} dropped");
+    }
+    assert!(!library.cache.thumbs.contains_key(&path(216)));
+    library.cache.edited_requested.insert(PhotoId(216), 1);
+    for n in 0..216 {
+        library.cache.edited_requested.insert(PhotoId(n as _), 1);
+        library.cache.insert_edited(&ctx, PhotoId(n as _), &image);
+    }
+    library.cache.insert_edited(&ctx, PhotoId(216), &image);
+    assert_eq!(library.cache.edited.len(), 216);
+    assert!(!library.cache.edited.contains_key(&PhotoId(216)));
+    // Not kept, so asked for again once shown.
+    assert!(library.cache.edited_ticket(PhotoId(216)).is_none());
+    Ok(())
+}
+/// Develop's render is kept for the file it was rendered from: the store
+/// carries that file's stamp, and a render of a file not known is shown, not
+/// cached.
+#[test]
+fn an_edited_preview_from_develop_is_kept_for_the_file_it_was_rendered_from() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let ctx = library.ctx.clone();
+    let photo = library.session.photos()[0].clone();
+    let (job_tx, jobs) = previews::EditQueue::detached();
+    library.cache.edit_tx = job_tx;
+    library.update_edited(
+        &ctx,
+        photo.id,
+        None,
+        super::PreviewAi::Off,
+        image::RgbImage::new(4, 4),
+        &Default::default(),
+    );
+    assert!(library.has_edited_thumbnail(photo.id));
+    assert!(jobs.try_recv().is_none(), "nothing to check it against");
+    let rendered = crate::storage::Identity::read(&photo.path)?;
+    std::fs::write(&photo.path, b"replaced since")?;
+    library.update_edited(
+        &ctx,
+        photo.id,
+        Some(super::RenderedFrom::Original(&rendered)),
+        super::PreviewAi::Off,
+        image::RgbImage::new(4, 4),
+        &Default::default(),
+    );
+    match jobs.try_recv() {
+        Some(previews::EditJob::Store { stamp, .. }) => assert_eq!(stamp, rendered.stamp()),
+        _ => panic!("not a store"),
+    }
+    Ok(())
+}
+/// Develop's render of a photo opened from its editable preview is kept under
+/// the copy's file and stamp; the Library asks for an offline photo's edited
+/// preview under its up-to-date copy too, and for an online one under its
+/// original alone (docs/editable-previews.md, Caches).
+#[test]
+fn renders_from_an_editable_preview_are_kept_and_looked_up_under_the_copy() -> Result<()> {
+    let (directory, mut library) = library_of(&["a.RAF", "b.RAF"])?;
+    let ctx = library.ctx.clone();
+    let [a, b] = [0, 1].map(|i| library.session.photos()[i].clone());
+    let folder = library.session.catalog().editable_previews_folder();
+    std::fs::create_dir_all(&folder)?;
+    let mut copies = Vec::new();
+    for photo in [&a, &b] {
+        let identity = crate::storage::Identity::read(&photo.path)?;
+        let file = crate::catalog::editable_preview_file_name(photo.id, &identity);
+        std::fs::write(folder.join(&file), b"a copy")?;
+        library
+            .session
+            .catalog_mut_for_tests()
+            .record_editable_preview(photo.id, &identity)?;
+        copies.push(folder.join(&file));
+    }
+    // a offline, b online, as the Library finds them when it opens.
+    std::fs::remove_file(&a.path)?;
+    drop(library);
+    let mut library = Library::load(&directory.path().join("library.rawmakase"), ctx.clone())?;
+    library.wait_for_availability();
+    let (job_tx, jobs) = previews::EditQueue::detached();
+    library.cache.edit_tx = job_tx;
+    let copy = crate::storage::Identity::read(&copies[0])?;
+    library.update_edited(
+        &ctx,
+        a.id,
+        Some(super::RenderedFrom::Copy(&copies[0], &copy)),
+        super::PreviewAi::Off,
+        image::RgbImage::new(4, 4),
+        &Default::default(),
+    );
+    match jobs.try_recv() {
+        Some(previews::EditJob::Store { path, stamp, .. }) => {
+            assert_eq!(path, copies[0]);
+            assert_eq!(stamp, copy.stamp());
+        }
+        _ => panic!("not a store"),
+    }
+    let edit = || Some(EditSource::saved(Default::default()));
+    library.cache.edited_requested.clear();
+    for photo in [&a, &b] {
+        library.cache.request_edited(photo, edit);
+    }
+    let looked: Vec<_> = std::iter::from_fn(|| jobs.try_recv())
+        .filter_map(|job| match job {
+            previews::EditJob::Render { id, path, copy, .. } => Some((id, path, copy)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        looked,
+        vec![
+            (a.id, a.path.clone(), Some(copies[0].clone())),
+            (b.id, b.path.clone(), None),
+        ]
+    );
+    Ok(())
+}
+/// A photo whose original comes back after its thumbnail was asked for from
+/// its editable preview is asked for again from the original, with nothing
+/// else clearing the request, and the earlier request's result is no longer
+/// the latest, so it is dropped.
+#[test]
+fn a_photo_back_online_is_asked_for_again_from_its_original() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF"])?;
+    let a = library.session.photos()[0].clone();
+    let (job_tx, jobs) = previews::EditQueue::detached();
+    library.cache.edit_tx = job_tx;
+    let edit = || Some(EditSource::saved(Default::default()));
+    let copy = std::path::PathBuf::from("copy.dng");
+    library
+        .cache
+        .set_copies(std::collections::HashMap::from([(a.id, copy.clone())]));
+    library.cache.request_edited(&a, edit);
+    let offline = library.cache.edited_ticket(a.id).expect("asked for");
+    match jobs.try_recv() {
+        Some(previews::EditJob::Render { copy: found, .. }) => assert_eq!(found, Some(copy)),
+        _ => panic!("not a render"),
+    }
+    // The original is back: the Library finds no copy to look under.
+    library.cache.set_copies(std::collections::HashMap::new());
+    library.cache.request_edited(&a, edit);
+    match jobs.try_recv() {
+        Some(previews::EditJob::Render { ticket, copy, .. }) => {
+            assert_eq!(copy, None);
+            assert_ne!(ticket, offline);
+        }
+        _ => panic!("not asked for again"),
+    }
+    Ok(())
+}
+/// A photo shown without AI Denoise's result is asked for again once one is
+/// stored for its file, whichever job made it, so the Library can show it.
+#[test]
+fn a_stored_ai_denoise_result_asks_for_the_photos_preview_again() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF"])?;
+    let sent = library.detach_edited_previews();
+    let [a, b] = [0, 1].map(|i| library.session.photos()[i].clone());
+    let requests = |library: &mut super::Library| {
+        for photo in [&a, &b] {
+            library
+                .cache
+                .request_edited(photo, || Some(EditSource::saved(Default::default())));
+        }
+        std::iter::from_fn(|| sent.try_recv()).count()
+    };
+    assert_eq!(requests(&mut library), 2);
+    assert_eq!(requests(&mut library), 0, "asked once");
+    library.ai_result_stored(&a.path);
+    assert_eq!(requests(&mut library), 1, "a's asked again, b's not");
+    Ok(())
+}
 #[test]
 fn an_edited_preview_from_develop_outranks_renders_in_flight() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF"])?;
     let ctx = library.ctx.clone();
-    let id = library.session.photos[0].id;
-    let (job_tx, jobs) = std::sync::mpsc::channel();
+    let id = library.session.photos()[0].id;
+    let (job_tx, jobs) = previews::EditQueue::detached();
     let (result_tx, results) = std::sync::mpsc::channel();
     let (thumb_tx, _thumbs) = std::sync::mpsc::sync_channel(8);
     library.cache.edit_tx = job_tx;
     library.cache.edit_rx = results;
     library.cache.thumb_tx = thumb_tx;
     // A photo without an edit asks the catalog once and sends nothing.
-    let photo = library.session.photos[0].clone();
+    let photo = library.session.photos()[0].clone();
     library.request_previews(&photo, &ctx);
     library.request_previews(&photo, &ctx);
-    assert!(jobs.try_recv().is_err());
+    assert!(jobs.try_recv().is_none());
     assert_eq!(library.cache.edits_pending, 0);
     let first = library.cache.edited_requested[&id];
     // Develop's render arrives: it is shown, kept, and outranks `first`.
-    library.update_edited(&ctx, id, image::RgbImage::new(4, 4), "{}".into());
+    let rendered = crate::storage::Identity::read(&photo.path)?;
+    library.update_edited(
+        &ctx,
+        id,
+        Some(super::RenderedFrom::Original(&rendered)),
+        super::PreviewAi::Off,
+        image::RgbImage::new(4, 4),
+        &Default::default(),
+    );
     assert!(library.has_edited_thumbnail(id));
     assert!(matches!(
         jobs.try_recv(),
-        Ok(previews::EditJob::Store { .. })
+        Some(previews::EditJob::Store { .. })
     ));
     let newest = library.cache.edited_requested[&id];
     assert!(newest > first);
@@ -1676,8 +2595,8 @@ fn an_edited_preview_from_develop_outranks_renders_in_flight() -> Result<()> {
 #[test]
 fn collections_panel_shows_imported_collections_and_filters_through_them() -> Result<()> {
     let (directory, library) = library_of(&["a.RAF", "b.RAF", "c.RAF"])?;
-    let crate::catalog::CatalogLocation::File(path) = library.session.catalog.location().clone();
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let crate::catalog::CatalogLocation::File(path) = library.session.catalog().location().clone();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     drop(library);
     {
         let db = rusqlite::Connection::open(&path)?;
@@ -1700,14 +2619,24 @@ fn collections_panel_shows_imported_collections_and_filters_through_them() -> Re
     }
     let mut library = Library::load(&path, egui::Context::default())?;
     let tree = collections::tree(
-        &library.session.collections,
-        &library.session.collection_photos,
+        library.session.collections(),
+        library.session.collection_photos(),
+        &Default::default(),
+        None,
     );
-    // Sets first, then collections, by name; smart and system ones hidden,
-    // and a set left empty by hiding them is dropped too.
+    // Sets first, then collections, by name; system ones hidden. A smart
+    // collection shows (issue 998), being worked out until its members are
+    // known.
     let names: Vec<_> = tree.iter().map(|n| n.name.as_str()).collect();
-    assert_eq!(names, ["Empty set", "Trips", "Archive"]);
-    let trips: Vec<_> = tree[1]
+    assert_eq!(
+        names,
+        ["Empty set", "Smart Collections", "Trips", "Archive"]
+    );
+    assert_eq!(
+        tree[1].children[0].smart,
+        Some(collections::SmartCount::Pending)
+    );
+    let trips: Vec<_> = tree[2]
         .children
         .iter()
         .map(|n| (n.name.as_str(), n.count))
@@ -1719,7 +2648,10 @@ fn collections_panel_shows_imported_collections_and_filters_through_them() -> Re
     assert_eq!(library.source_name(), "Japan");
     assert_eq!(library.source_key(), "collection:11");
     // The filter bar still applies inside a collection.
-    library.session.catalog.set_metadata(ids[0], 0, 1, "")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(ids[0], 0, 1, "")?;
     library.reload()?;
     library.filters.flags = [1].into();
     library.filter();
@@ -1733,12 +2665,12 @@ fn collections_panel_shows_imported_collections_and_filters_through_them() -> Re
     assert_eq!(restored.visible.len(), 2);
     assert_eq!(restored.selected(), Some(ids[1]));
     let mut other = Library::load(&path, egui::Context::default())?;
-    other.restore_source("collection:4", None);
+    other.restore_source("collection:5", None);
     assert_eq!(other.filters.collection, None);
     assert_eq!(other.visible.len(), 3);
 
     // Choosing a folder clears the collection.
-    let root = library.session.roots[0].0;
+    let root = library.session.roots()[0].0;
     library.restore_source(&format!("root:{root}"), None);
     assert_eq!(library.filters.collection, None);
     assert_eq!(library.visible.len(), 3);
@@ -1772,7 +2704,7 @@ fn capture_times_are_read_in_the_background_and_resort_in_place() -> Result<()> 
         visible_names(&library),
         ["a.tif", "b.jpg", "c.jpg", "z.ARW"]
     );
-    let a = library.session.photos[0].id;
+    let a = library.session.photos()[0].id;
     library.select(Some(a));
     library.wait_for_availability();
     let started = std::time::Instant::now();
@@ -1787,7 +2719,7 @@ fn capture_times_are_read_in_the_background_and_resort_in_place() -> Result<()> 
         ["z.ARW", "c.jpg", "b.jpg", "a.tif"]
     );
     assert_eq!(
-        library.session.photos[1].captured,
+        library.session.photos()[1].captured,
         "2024-03-02T10:00:01.100"
     );
     // The selection stays, and the grid follows it from where it was.
@@ -1807,7 +2739,7 @@ fn ids_of(library: &Library) -> Vec<PhotoId> {
     library
         .visible
         .iter()
-        .map(|i| library.session.photos[*i].id)
+        .map(|i| library.session.photos()[*i].id)
         .collect()
 }
 fn selected_names(library: &Library) -> Vec<&str> {
@@ -1883,6 +2815,33 @@ fn grid_keys_move_extend_and_clear_the_selection() -> Result<()> {
     assert_eq!(library.selected(), Some(ids[0]));
     Ok(())
 }
+/// Lightroom's Select Flagged Photos (Cmd+Alt+A): only the shown picks, and
+/// the active photo moves to a pick when it is not one.
+#[test]
+fn select_flagged_selects_the_shown_picks() -> Result<()> {
+    use crate::app::library::photo_metadata::Edit;
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF", "e.RAF"])?;
+    let ids = ids_of(&library);
+    library.edit_metadata(ids[1], Edit::Flag(1), false)?;
+    library.edit_metadata(ids[3], Edit::Flag(1), false)?;
+    library.edit_metadata(ids[4], Edit::Flag(-1), false)?;
+    library.select(Some(ids[0]));
+    library.select_flagged();
+    assert_eq!(selected_names(&library), ["b.RAF", "d.RAF"]);
+    assert_eq!(library.selected(), Some(ids[1]));
+    // An active pick stays active.
+    library.click(ids[3], egui::Modifiers::NONE);
+    library.select_flagged();
+    assert_eq!(selected_names(&library), ["b.RAF", "d.RAF"]);
+    assert_eq!(library.selected(), Some(ids[3]));
+    // A pick the filters hide is not selected, and with none shown nothing is.
+    library.filters.flags = [0, -1].into();
+    library.filter();
+    library.select_flagged();
+    assert!(library.selected_ids().is_empty());
+    assert_eq!(library.selected(), None);
+    Ok(())
+}
 #[test]
 fn a_rejected_range_leaves_the_unflagged_view_in_one_write() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF", "e.RAF"])?;
@@ -1891,17 +2850,17 @@ fn a_rejected_range_leaves_the_unflagged_view_in_one_write() -> Result<()> {
     library.filter();
     library.click(ids[1], egui::Modifiers::NONE);
     library.click(ids[3], egui::Modifiers::SHIFT);
-    library.edit_selection(crate::app::photo_metadata::Edit::Flag(-1), false)?;
+    library.edit_selection(crate::app::library::photo_metadata::Edit::Flag(-1), false)?;
     assert_eq!(visible_names(&library), ["a.RAF", "e.RAF"]);
     assert_eq!(library.selected(), Some(ids[4]));
     assert_eq!(library.messages.line(), "3 photos · Reject");
-    let saved = library.session.catalog.photos()?;
+    let saved = library.session.catalog().photos()?;
     assert_eq!(saved.iter().filter(|p| p.flag == -1).count(), 3);
     // One failing photo saves none of the batch.
     assert!(
         library
             .session
-            .catalog
+            .catalog_mut_for_tests()
             .set_metadata_of(&[
                 (ids[0], 5, 0, String::new()),
                 (PhotoId(9999), 5, 0, String::new())
@@ -1911,7 +2870,7 @@ fn a_rejected_range_leaves_the_unflagged_view_in_one_write() -> Result<()> {
     assert!(
         library
             .session
-            .catalog
+            .catalog()
             .photos()?
             .iter()
             .all(|p| p.rating == 0)
@@ -1920,7 +2879,7 @@ fn a_rejected_range_leaves_the_unflagged_view_in_one_write() -> Result<()> {
 }
 #[test]
 fn a_toggle_on_a_selection_follows_the_active_photo() -> Result<()> {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF"])?;
     let ids = ids_of(&library);
     library.edit_metadata(ids[0], Edit::Flag(1), false)?;
@@ -1928,9 +2887,9 @@ fn a_toggle_on_a_selection_follows_the_active_photo() -> Result<()> {
     library.select_all();
     // The active photo is picked, so the toggle unflags all three.
     library.edit_selection(Edit::TogglePick, false)?;
-    assert!(library.session.photos.iter().all(|p| p.flag == 0));
+    assert!(library.session.photos().iter().all(|p| p.flag == 0));
     library.edit_selection(Edit::ToggleLabel("Red".into()), false)?;
-    assert!(library.session.photos.iter().all(|p| p.label == "Red"));
+    assert!(library.session.photos().iter().all(|p| p.label == "Red"));
     // Shift does not advance a multi-photo selection.
     assert_eq!(library.edit_selection(Edit::Rating(3), true)?, None);
     assert_eq!(library.selected_ids().len(), 3);
@@ -1955,8 +2914,16 @@ fn up_and_down_stay_in_their_column_at_the_edges() -> Result<()> {
 fn a_hidden_active_photo_hands_over_to_the_rest_of_the_selection() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF"])?;
     let ids = ids_of(&library);
-    library.edit_metadata(ids[1], crate::app::photo_metadata::Edit::Rating(3), false)?;
-    library.edit_metadata(ids[2], crate::app::photo_metadata::Edit::Rating(3), false)?;
+    library.edit_metadata(
+        ids[1],
+        crate::app::library::photo_metadata::Edit::Rating(3),
+        false,
+    )?;
+    library.edit_metadata(
+        ids[2],
+        crate::app::library::photo_metadata::Edit::Rating(3),
+        false,
+    )?;
     library.select_all();
     library.select(Some(ids[0]));
     library.select_all();
@@ -2002,7 +2969,7 @@ fn the_filmstrip_keeps_its_place_across_views() -> Result<()> {
                         .exact_size(super::filmstrip::HEIGHT)
                         .show(ui, |ui| {
                             strip.set(Some(ui.make_persistent_id(egui::IdSalt::new("filmstrip"))));
-                            library.filmstrip(ui, current, module);
+                            library.filmstrip(ui, current, module, None);
                         });
                 },
             );
@@ -2072,7 +3039,7 @@ fn a_mouse_wheel_over_the_filmstrip_scrolls_it_sideways() -> Result<()> {
                         .exact_size(super::filmstrip::HEIGHT)
                         .show(ui, |ui| {
                             strip.set(Some(ui.make_persistent_id(egui::IdSalt::new("filmstrip"))));
-                            library.filmstrip(ui, None, Module::Develop);
+                            library.filmstrip(ui, None, Module::Develop, None);
                         });
                 },
             );
@@ -2096,7 +3063,7 @@ fn the_filmstrip_follows_a_change_made_after_it_was_drawn() -> Result<()> {
     let draw = |library: &mut Library| {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
             let active = library.selected();
-            library.filmstrip_panel(ui, active, Module::Library);
+            library.filmstrip_panel(ui, active, Module::Library, None);
         });
         output.textures_delta.clear();
     };
@@ -2191,6 +3158,169 @@ fn a_filmstrip_click_does_what_the_view_shown_does() -> Result<()> {
     ));
     Ok(())
 }
+/// A right click in the Loupe opens the backdrop's menu, and the shade chosen
+/// goes to the editor to keep; the click doesn't zoom.
+#[test]
+fn the_loupe_reports_the_backdrop_chosen_from_its_menu() -> Result<()> {
+    use crate::app::view::backdrop::Backdrop;
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("c.jpg"), b"not a jpeg")?;
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    ctx.all_styles_mut(|s| s.animation_time = 0.);
+    let mut library = Library::load(&path, ctx.clone())?;
+    library.wait_for_availability();
+    library.select(Some(library.session.photos()[0].id));
+    library.open_loupe();
+    let mut zoom = crate::app::view::navigator::Zoom::default();
+    let mut frame = |events: Vec<egui::Event>| {
+        let mut action = Action::None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(800., 600.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| action = library.grid(ui, &mut zoom, false, None, Backdrop::Default),
+        );
+        output.textures_delta.clear();
+        (
+            action,
+            output
+                .platform_output
+                .accesskit_update
+                .expect("accessibility is on"),
+        )
+    };
+    let click = |at: egui::Pos2, button: egui::PointerButton, pressed: bool| {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton {
+                pos: at,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+    let at = egui::pos2(400., 300.);
+    frame(vec![]);
+    frame(click(at, egui::PointerButton::Secondary, true));
+    frame(click(at, egui::PointerButton::Secondary, false));
+    let (_, tree) = frame(vec![]);
+    let black = crate::app::testing::labelled(&tree, "Black").expect("the backdrop's menu");
+    let black = crate::app::testing::centre(black);
+    frame(click(black, egui::PointerButton::Primary, true));
+    let (action, _) = frame(click(black, egui::PointerButton::Primary, false));
+    assert_eq!(action, Action::Backdrop(Backdrop::Black));
+    assert!(!zoom.on);
+    Ok(())
+}
+/// A result on its way when the Loupe is reset is the forgotten photo's:
+/// its failure is neither shown nor said about whatever is shown next.
+#[test]
+fn loupe_reset_drops_a_failure_on_its_way() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("c.jpg"), b"not a jpeg")?;
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let ctx = egui::Context::default();
+    let mut library = Library::load(&path, ctx.clone())?;
+    library.wait_for_availability();
+    library.select(Some(library.session.photos()[0].id));
+    library.open_loupe();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1200., 800.),
+        )),
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        library.grid(ui, &mut Default::default(), true, None, Default::default());
+    });
+    output.textures_delta.clear();
+    // Its failure comes in, not yet taken, as the Loupe is reset.
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    library.loupe.reset();
+    library.loupe.poll_now(&ctx);
+    assert_eq!(library.loupe.state, loupe::State::Loading);
+    assert_eq!(library.loupe.take_failure(), None);
+    Ok(())
+}
+
+/// A failure received for a photo stepped away from to one prepared ahead,
+/// which is shown at once, is not said over it.
+#[test]
+fn loupe_says_no_failure_over_a_photo_prepared_ahead() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    for name in ["a.jpg", "b.jpg"] {
+        image::RgbImage::from_pixel(300, 200, image::Rgb([200, 120, 40]))
+            .save(folder.join(name))?;
+    }
+    std::fs::write(folder.join("c.jpg"), b"not a jpeg")?;
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let ctx = egui::Context::default();
+    let mut library = Library::load(&path, ctx.clone())?;
+    library.wait_for_availability();
+    let id = |library: &Library, name: &str| {
+        library
+            .session
+            .photos()
+            .iter()
+            .find(|p| p.filename == name)
+            .unwrap()
+            .id
+    };
+    let (a, b, c) = (
+        id(&library, "a.jpg"),
+        id(&library, "b.jpg"),
+        id(&library, "c.jpg"),
+    );
+    library.select(Some(a));
+    library.open_loupe();
+    let frame = |library: &mut Library| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200., 800.),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            library.grid(ui, &mut Default::default(), true, None, Default::default());
+        });
+        output.textures_delta.clear();
+    };
+    // a is shown, and b, the next one along, prepared.
+    frame(&mut library);
+    library.loupe.wait(&ctx);
+    frame(&mut library);
+    library.loupe.wait_ahead(&ctx);
+    // c fails, and before the Library's next frame says so, b is chosen.
+    library.select(Some(c));
+    frame(&mut library);
+    library.loupe.wait(&ctx);
+    assert!(matches!(library.loupe.state, loupe::State::Failed(_)));
+    library.select(Some(b));
+    frame(&mut library);
+    assert_eq!(library.loupe.state, loupe::State::Ready);
+    assert!(!library.messages.has_entry_with("Preview unavailable"));
+    Ok(())
+}
+
 #[test]
 fn loupe_shows_a_jpeg_at_the_size_of_the_view() -> Result<()> {
     let directory = tempfile::tempdir()?;
@@ -2204,7 +3334,7 @@ fn loupe_shows_a_jpeg_at_the_size_of_the_view() -> Result<()> {
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
     library.wait_for_availability();
-    library.select(Some(library.session.photos[0].id));
+    library.select(Some(library.session.photos()[0].id));
     library.open_loupe();
     assert!(library.loupe_open());
     let input = || egui::RawInput {
@@ -2215,7 +3345,7 @@ fn loupe_shows_a_jpeg_at_the_size_of_the_view() -> Result<()> {
         ..Default::default()
     };
     let mut output = ctx.run_ui(input(), |ui| {
-        library.grid(ui, &mut Default::default(), true, None);
+        library.grid(ui, &mut Default::default(), true, None, Default::default());
     });
     output.textures_delta.clear();
     library.loupe.wait(&ctx);
@@ -2225,18 +3355,48 @@ fn loupe_shows_a_jpeg_at_the_size_of_the_view() -> Result<()> {
     // The next photo replaces it; a damaged file says why.
     library.step(selection::Step::By(1), false);
     let mut output = ctx.run_ui(input(), |ui| {
-        library.grid(ui, &mut Default::default(), true, None);
+        library.grid(ui, &mut Default::default(), true, None, Default::default());
     });
     output.textures_delta.clear();
     library.loupe.wait(&ctx);
     assert!(matches!(library.loupe.state, loupe::State::Failed(_)));
+    // Stepped away from before the Library's next frame: its failure is not
+    // said over the photo stepped to.
+    library.step(selection::Step::By(-1), false);
+    let mut output = ctx.run_ui(input(), |ui| {
+        library.grid(ui, &mut Default::default(), true, None, Default::default());
+    });
+    output.textures_delta.clear();
+    library.loupe.wait(&ctx);
+    assert_eq!(library.loupe.state, loupe::State::Ready);
+    let mut output = ctx.run_ui(input(), |ui| {
+        library.grid(ui, &mut Default::default(), true, None, Default::default());
+    });
+    output.textures_delta.clear();
+    assert!(!library.messages.has_entry_with("Preview unavailable"));
+    // Back on it: said once in the top bar with the app's other messages,
+    // not over the photo, however many frames show it.
+    library.step(selection::Step::By(1), false);
+    let mut output = ctx.run_ui(input(), |ui| {
+        library.grid(ui, &mut Default::default(), true, None, Default::default());
+    });
+    output.textures_delta.clear();
+    library.loupe.wait(&ctx);
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(input(), |ui| {
+            library.grid(ui, &mut Default::default(), true, None, Default::default());
+        });
+        output.textures_delta.clear();
+    }
+    assert!(library.messages.has_entry_with("Preview unavailable"));
+    assert_eq!(library.messages.entry_count(), 1);
     library.close_loupe();
     assert!(!library.loupe_open());
     Ok(())
 }
 #[test]
 fn flag_steps_up_and_down_and_stops_at_the_ends() {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let photo = |flag| Photo {
         id: PhotoId(1),
         folder: FolderId(1),
@@ -2250,7 +3410,8 @@ fn flag_steps_up_and_down_and_stops_at_the_ends() {
         copy_name: String::new(),
         master: None,
         stack: None,
-        keywords: String::new(),
+        keywords: Vec::new(),
+        keyword_ids: Vec::new(),
         has_lightroom_edits: false,
     };
     assert_eq!(Edit::FlagDelta(1).values(&photo(-1)).1, 0);
@@ -2275,12 +3436,12 @@ fn the_loupes_own_view_magnifies_from_the_full_resolution_file() -> Result<()> {
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
     library.wait_for_availability();
-    library.select(Some(library.session.photos[0].id));
+    library.select(Some(library.session.photos()[0].id));
     library.open_loupe();
     assert!(library.loupe_develops().is_none());
     assert!(library.loupe_zoomable());
-    let mut zoom = crate::app::navigator::Zoom::default();
-    let mut magnifier = crate::app::magnifier::Magnifier::default();
+    let mut zoom = crate::app::view::navigator::Zoom::default();
+    let mut magnifier = crate::app::view::magnifier::Magnifier::default();
     let mut frame = |library: &mut Library, lens: bool| {
         ctx.run_ui(
             egui::RawInput {
@@ -2292,7 +3453,13 @@ fn the_loupes_own_view_magnifies_from_the_full_resolution_file() -> Result<()> {
                 ..Default::default()
             },
             |ui| {
-                library.grid(ui, &mut zoom, true, lens.then_some(&mut magnifier));
+                library.grid(
+                    ui,
+                    &mut zoom,
+                    true,
+                    lens.then_some(&mut magnifier),
+                    Default::default(),
+                );
             },
         )
         .textures_delta
@@ -2336,10 +3503,10 @@ fn moving_on_with_the_magnifier_lets_the_last_photos_decode_go() -> Result<()> {
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
     library.wait_for_availability();
-    library.select(Some(library.session.photos[0].id));
+    library.select(Some(library.session.photos()[0].id));
     library.open_loupe();
-    let mut zoom = crate::app::navigator::Zoom::default();
-    let mut magnifier = crate::app::magnifier::Magnifier::default();
+    let mut zoom = crate::app::view::navigator::Zoom::default();
+    let mut magnifier = crate::app::view::magnifier::Magnifier::default();
     let mut frame = |library: &mut Library, pointer: egui::Event| {
         ctx.run_ui(
             egui::RawInput {
@@ -2351,7 +3518,13 @@ fn moving_on_with_the_magnifier_lets_the_last_photos_decode_go() -> Result<()> {
                 ..Default::default()
             },
             |ui| {
-                library.grid(ui, &mut zoom, true, Some(&mut magnifier));
+                library.grid(
+                    ui,
+                    &mut zoom,
+                    true,
+                    Some(&mut magnifier),
+                    Default::default(),
+                );
             },
         )
         .textures_delta
@@ -2388,10 +3561,10 @@ fn loupe_zooms_at_the_navigator_levels_and_prepares_the_next_photo() -> Result<(
     let ctx = egui::Context::default();
     let mut library = Library::load(&path, ctx.clone())?;
     library.wait_for_availability();
-    library.select(Some(library.session.photos[0].id));
+    library.select(Some(library.session.photos()[0].id));
     library.open_loupe();
-    let mut zoom = crate::app::navigator::Zoom::default();
-    let frame = |library: &mut Library, zoom: &mut crate::app::navigator::Zoom| {
+    let mut zoom = crate::app::view::navigator::Zoom::default();
+    let frame = |library: &mut Library, zoom: &mut crate::app::view::navigator::Zoom| {
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
@@ -2403,8 +3576,8 @@ fn loupe_zooms_at_the_navigator_levels_and_prepares_the_next_photo() -> Result<(
             |ui| {
                 // The filmstrip below, as the workspace draws it.
                 let active = library.selected();
-                library.filmstrip_panel(ui, active, Module::Library);
-                library.grid(ui, zoom, true, None);
+                library.filmstrip_panel(ui, active, Module::Library, None);
+                library.grid(ui, zoom, true, None, Default::default());
             },
         );
         output.textures_delta.clear();
@@ -2439,10 +3612,109 @@ fn loupe_zooms_at_the_navigator_levels_and_prepares_the_next_photo() -> Result<(
     frame(&mut library, &mut zoom);
     let (_, rect) = library.loupe.regions.region.clone().unwrap();
     assert_eq!([rect[0], rect[1]], [0., 0.]);
+    assert!(
+        library
+            .loupe_minimap()
+            .and_then(|(_, shown)| shown)
+            .is_some()
+    );
+    // Zoomed out below Fit the whole photo shows: the minimap outlines no part.
+    zoom.set(0.125);
+    frame(&mut library, &mut zoom);
+    library.loupe.regions.wait(&ctx);
+    frame(&mut library, &mut zoom);
+    let (_, rect) = library.loupe.regions.region.clone().unwrap();
+    assert_eq!(rect, [0., 0., 1., 1.]);
+    assert_eq!(library.loupe_minimap().and_then(|(_, shown)| shown), None);
     zoom.set(0.);
     frame(&mut library, &mut zoom);
     assert!(library.loupe.regions.region.is_none());
     Ok(())
+}
+/// Zoomed in, the next photo, prepared ahead, shows at the zoom level at once,
+/// placed by the size read with its preview, not at Fit until its region is read.
+#[test]
+fn loupe_shows_the_next_photo_zoomed_at_once() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    for name in ["a.jpg", "b.jpg"] {
+        image::RgbImage::from_fn(3000, 2000, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 90])
+        })
+        .save(folder.join(name))?;
+    }
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let ctx = egui::Context::default();
+    let mut library = Library::load(&path, ctx.clone())?;
+    library.wait_for_availability();
+    library.select(Some(library.session.photos()[0].id));
+    library.open_loupe();
+    let mut zoom = crate::app::view::navigator::Zoom::default();
+    // Where the frame drew the Loupe's own preview.
+    let frame = |library: &mut Library, zoom: &mut crate::app::view::navigator::Zoom| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1200., 800.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                library.grid(ui, zoom, true, None, Default::default());
+            },
+        );
+        output.textures_delta.clear();
+        let texture = library.loupe.texture().map(|t| t.id());
+        output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Mesh(mesh) if Some(mesh.texture_id) == texture => {
+                    Some(mesh.calc_bounds())
+                }
+                _ => None,
+            })
+    };
+    frame(&mut library, &mut zoom);
+    library.loupe.wait(&ctx);
+    frame(&mut library, &mut zoom);
+    library.loupe.wait_ahead(&ctx);
+    zoom.set(1.);
+    frame(&mut library, &mut zoom);
+    library.loupe.regions.wait(&ctx);
+    library.step(selection::Step::By(1), false);
+    let drawn = frame(&mut library, &mut zoom);
+    assert_eq!(library.loupe.state, loupe::State::Ready);
+    assert_eq!(drawn.map(|r| r.size()), Some(egui::vec2(3000., 2000.)));
+    Ok(())
+}
+/// Zoomed in, an offline RAW, whose Loupe preview is its stored Standard one,
+/// is laid out at the size of the 1:1 preview its regions come from, and not
+/// at all until that is read; a JPEG read whole is laid out at its own size
+/// at once.
+#[test]
+fn an_offline_raw_zooms_at_the_size_of_its_one_to_one_preview() {
+    use loupe::zoomed_size;
+    let standard = Some((2048, 1365));
+    assert_eq!(
+        zoomed_size(Some([6000, 4000]), standard, false),
+        Some([6000, 4000])
+    );
+    assert_eq!(zoomed_size(None, standard, false), None);
+    assert_eq!(
+        zoomed_size(None, Some((3000, 2000)), true),
+        Some([3000, 2000])
+    );
+    // Until then, nothing rather than its Standard preview at Fit, unless it has
+    // no 1:1 preview to read; a JPEG shows at Fit only once its preview is in
+    // and its size still isn't known.
+    assert!(loupe::awaits_size(false, false, false));
+    assert!(!loupe::awaits_size(false, false, true));
+    assert!(loupe::awaits_size(true, true, false));
+    assert!(!loupe::awaits_size(false, true, false));
 }
 #[test]
 fn photo_info_of_folder_photos_is_read_once_and_kept() -> Result<()> {
@@ -2453,7 +3725,7 @@ fn photo_info_of_folder_photos_is_read_once_and_kept() -> Result<()> {
     let path = directory.path().join("library.rawmakase");
     Catalog::create(&path)?.add_folder(&folder)?;
     let mut library = Library::load(&path, egui::Context::default())?;
-    let id = library.session.photos[0].id;
+    let id = library.session.photos()[0].id;
     library.wait_for_availability();
     let started = std::time::Instant::now();
     while library.session.reading_photo_info() {
@@ -2465,12 +3737,12 @@ fn photo_info_of_folder_photos_is_read_once_and_kept() -> Result<()> {
     let info = library.active_info().unwrap();
     assert_eq!(info.dimensions_text().as_deref(), Some("300 × 200"));
     // Kept: nothing is left to read on the next open.
-    assert!(library.session.catalog.photos_to_read_info()?.is_empty());
+    assert!(library.session.catalog().photos_to_read_info()?.is_empty());
     Ok(())
 }
 #[test]
 fn compare_shows_the_select_beside_a_candidate() -> Result<()> {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
     let ids = ids_of(&library);
     // The active photo beside the next one selected with it.
@@ -2544,7 +3816,7 @@ fn compare_shows_the_select_beside_a_candidate() -> Result<()> {
 }
 #[test]
 fn compare_follows_edits_sources_and_other_commands() -> Result<()> {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
     let ids = ids_of(&library);
     library.select(Some(ids[0]));
@@ -2587,7 +3859,7 @@ fn compare_follows_edits_sources_and_other_commands() -> Result<()> {
 }
 #[test]
 fn a_compare_edit_keeps_the_select_and_records_where_it_left() -> Result<()> {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
     let ids = ids_of(&library);
     library.select(Some(ids[0]));
@@ -2630,7 +3902,7 @@ fn a_compare_edit_keeps_the_select_and_records_where_it_left() -> Result<()> {
 }
 #[test]
 fn survey_shows_the_selection_and_rates_the_active_photo() -> Result<()> {
-    use crate::app::photo_metadata::Edit;
+    use crate::app::library::photo_metadata::Edit;
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
     let ids = ids_of(&library);
     library.click(ids[0], egui::Modifiers::NONE);
@@ -2676,7 +3948,10 @@ fn survey_shows_the_selection_and_rates_the_active_photo() -> Result<()> {
 fn a_filter_hiding_the_active_candidate_passes_its_role_on() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF"])?;
     let ids = ids_of(&library);
-    library.session.catalog.set_metadata(ids[1], 0, -1, "")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(ids[1], 0, -1, "")?;
     library.refresh()?;
     library.wait_for_availability();
     library.select(Some(ids[0]));
@@ -2701,7 +3976,10 @@ fn compare_follows_a_restored_place_that_hides_its_active_photo() -> Result<()> 
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
     let ids = ids_of(&library);
     for id in [ids[0], ids[1], ids[3]] {
-        library.session.catalog.set_metadata(id, 1, 0, "")?;
+        library
+            .session
+            .catalog_mut_for_tests()
+            .set_metadata(id, 1, 0, "")?;
     }
     library.refresh()?;
     library.wait_for_availability();
@@ -2730,7 +4008,10 @@ fn compare_follows_a_restored_place_within_its_pair() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF"])?;
     let ids = ids_of(&library);
     for id in [ids[0], ids[1]] {
-        library.session.catalog.set_metadata(id, 1, 0, "")?;
+        library
+            .session
+            .catalog_mut_for_tests()
+            .set_metadata(id, 1, 0, "")?;
     }
     library.refresh()?;
     library.wait_for_availability();
@@ -2802,7 +4083,7 @@ fn grid_cells_cycle_through_lightrooms_styles() -> Result<()> {
         library.poll_photo_info();
     }
     // Expanded cells add a line of details: dimensions and format.
-    let photo = library.session.photos[0].clone();
+    let photo = library.session.photos()[0].clone();
     assert_eq!(library.cell_details(&photo), "300 × 200 · PNG");
     assert_eq!(cell::Style::Expanded.height(200.), 216.);
     assert_eq!(cell::Style::Plain.height(200.), 200.);
@@ -2825,7 +4106,7 @@ fn photos_sort_in_lightrooms_orders() -> Result<()> {
     let id = |library: &Library, name: &str| {
         library
             .session
-            .photos
+            .photos()
             .iter()
             .find(|p| p.filename == name)
             .unwrap()
@@ -2836,9 +4117,18 @@ fn photos_sort_in_lightrooms_orders() -> Result<()> {
         id(&library, "a.NEF"),
         id(&library, "b9.RAF"),
     );
-    library.session.catalog.set_metadata(b10, 2, 1, "Green")?;
-    library.session.catalog.set_metadata(a, 5, -1, "")?;
-    library.session.catalog.set_metadata(b9, 0, 0, "Red")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(b10, 2, 1, "Green")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(a, 5, -1, "")?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(b9, 0, 0, "Red")?;
     library.refresh()?;
     library.wait_for_availability();
     let order = |library: &mut Library, sort| {
@@ -2864,9 +4154,10 @@ fn photos_sort_in_lightrooms_orders() -> Result<()> {
     library.filters.reverse = false;
     // Edit time: photos never edited first, then by when.
     let path = library.photo(b9).unwrap().path.clone();
-    library.session.catalog.save_edit(
+    library.session.save_edit(
         b9,
         &path,
+        &crate::storage::Identity::read(&path)?,
         &crate::model::recipe::Recipe::default(),
         &Default::default(),
         crate::catalog::HistoryUpdate::Keep,
@@ -2895,7 +4186,7 @@ fn the_library_layout_is_kept_and_returned_to() -> Result<()> {
     library.open_survey();
     let layout = library.layout();
     // Through the session file and back.
-    let saved: crate::app::session::LibraryLayout =
+    let saved: crate::app::preferences::session::LibraryLayout =
         serde_json::from_str(&serde_json::to_string(&layout)?)?;
     let (_other, mut restored) = library_of(&["a.RAF", "b.RAF", "c.RAF"])?;
     restored.select(Some(ids_of(&restored)[1]));
@@ -2903,7 +4194,7 @@ fn the_library_layout_is_kept_and_returned_to() -> Result<()> {
     assert_eq!(restored.layout(), layout);
     assert!(restored.survey_open());
     // A layout from another version keeps what it can.
-    let partial: crate::app::session::LibraryLayout =
+    let partial: crate::app::preferences::session::LibraryLayout =
         serde_json::from_str(r#"{"sort": "rating", "view": "lightbox", "cell_style": "?"}"#)?;
     restored.apply_layout(&partial);
     assert_eq!(restored.filters.sort, super::sort::Sort::Rating);
@@ -2911,7 +4202,7 @@ fn the_library_layout_is_kept_and_returned_to() -> Result<()> {
     Ok(())
 }
 #[test]
-fn typed_keywords_follow_lightroom_and_refuse_the_separator() -> Result<()> {
+fn typed_keywords_follow_lightroom_s_separators() -> Result<()> {
     use super::descriptive::parse_keywords;
     assert_eq!(
         parse_keywords("Kraków < Poland < Places, Smith ,")?,
@@ -2920,7 +4211,15 @@ fn typed_keywords_follow_lightroom_and_refuse_the_separator() -> Result<()> {
             vec!["Smith".to_string()],
         ]
     );
-    assert!(parse_keywords("a|b").is_err());
+    // As Lightroom also takes them: parents first after ">", or joined by "|".
+    assert_eq!(
+        parse_keywords("Places > Poland > Kraków, Places|Poland < World")?,
+        [
+            vec!["Places", "Poland", "Kraków"],
+            vec!["World", "Places", "Poland"]
+        ]
+    );
+    assert!(parse_keywords("a||b").is_err());
     assert!(parse_keywords("Child < ").is_err());
     Ok(())
 }
@@ -2928,10 +4227,10 @@ fn typed_keywords_follow_lightroom_and_refuse_the_separator() -> Result<()> {
 fn a_mixed_field_left_alone_changes_nothing_and_typing_replaces_it_on_all() -> Result<()> {
     use crate::metadata::{LangAlt, TextField, Value};
     let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     library
         .session
-        .catalog
+        .catalog_mut_for_tests()
         .set_text(&ids[..1], TextField::Title, "Only a")?;
     library.selection.selected = ids.iter().copied().collect();
     library.selection.active = Some(ids[0]);
@@ -2940,7 +4239,7 @@ fn a_mixed_field_left_alone_changes_nothing_and_typing_replaces_it_on_all() -> R
     // Leaving the field without typing.
     library.commit_fields()?;
     assert!(library.take_descriptive_done().is_empty());
-    assert_eq!(library.session.catalog.descriptive(ids[1])?.title, None);
+    assert_eq!(library.session.catalog().descriptive(ids[1])?.title, None);
     // Typing then moving the selection saves it for the photos it was typed for.
     library.fields.drafts.title = "Both".into();
     library.selection.selected = [ids[1]].into();
@@ -2948,7 +4247,7 @@ fn a_mixed_field_left_alone_changes_nothing_and_typing_replaces_it_on_all() -> R
     library.sync_fields();
     for id in &ids {
         assert_eq!(
-            library.session.catalog.descriptive(*id)?.title,
+            library.session.catalog().descriptive(*id)?.title,
             Some(Value::Set(LangAlt::new("Both")))
         );
     }
@@ -2957,14 +4256,106 @@ fn a_mixed_field_left_alone_changes_nothing_and_typing_replaces_it_on_all() -> R
     Ok(())
 }
 #[test]
+fn a_note_typed_in_the_panel_is_saved_for_the_selection_as_one_step() -> Result<()> {
+    let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_note(&ids[..1], "Only a")?;
+    library.selection.selected = ids.iter().copied().collect();
+    library.selection.active = Some(ids[0]);
+    library.sync_fields();
+    // Mixed: nothing to show, and leaving it alone changes nothing.
+    assert_eq!(library.fields.drafts.note, "");
+    library.commit_fields()?;
+    assert!(library.take_descriptive_done().is_empty());
+    assert_eq!(library.session.catalog().note(ids[1])?, "");
+    library.fields.drafts.note = "Both, for the album  ".into();
+    library.commit_fields()?;
+    for id in &ids {
+        assert_eq!(library.session.catalog().note(*id)?, "Both, for the album");
+    }
+    let done = library.take_descriptive_done();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].summary, "2 photos · Note");
+    library.restore_descriptive(&done[0].before, &done[0].after, &[])?;
+    assert_eq!(library.session.catalog().note(ids[0])?, "Only a");
+    assert_eq!(library.session.catalog().note(ids[1])?, "");
+    Ok(())
+}
+
+/// A screen reader hears what the ⓘ beside the note says with the field.
+#[test]
+fn the_note_field_tells_a_screen_reader_where_the_note_stays() -> Result<()> {
+    let (_dir, mut library) = library_of(&["a.ARW"])?;
+    let id = library.session.photos()[0].id;
+    library.select(Some(id));
+    let ctx = egui::Context::default();
+    ctx.enable_accesskit();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| library.metadata_fields(ui));
+    output.textures_delta.clear();
+    let tree = output.platform_output.accesskit_update.expect("on");
+    let note = tree
+        .nodes
+        .iter()
+        .find(|(_, n)| {
+            n.label() == Some("Note") && n.role() == egui::accesskit::Role::MultilineTextInput
+        })
+        .map(|(_, n)| n.description())
+        .expect("the Note field");
+    assert_eq!(
+        note,
+        Some("Kept in the catalog only, never in exported photos")
+    );
+    Ok(())
+}
+
+/// The Metadata panel with a note under the caption.
+#[test]
+fn shots_of_the_note_field() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().join("photos");
+    std::fs::create_dir(&folder)?;
+    std::fs::write(folder.join("a.RAF"), b"synthetic raw")?;
+    let catalog = directory.path().join("shots.rawmakase");
+    crate::catalog::Catalog::create(&catalog)?.add_folder(&folder)?;
+    crate::app::ui::shots::shot(
+        "metadata-note",
+        egui::vec2(320., 230.),
+        move |e, ctx| {
+            let mut library = crate::app::library::Library::load(&catalog, ctx.clone()).unwrap();
+            let ids: Vec<_> = library.session.photos().iter().map(|p| p.id).collect();
+            let cat = library.session.catalog_mut_for_tests();
+            cat.set_text(
+                &ids,
+                crate::metadata::TextField::Caption,
+                "Dawn over the harbour",
+            )
+            .unwrap();
+            cat.set_note(&ids, "Ask Anna which crop goes in the album")
+                .unwrap();
+            library.select(Some(ids[0]));
+            e.library = Some(Box::new(library));
+        },
+        |e, ctx| {
+            crate::app::ui::shots::panel(ctx, 300., |ui| {
+                e.library.as_mut().unwrap().metadata_fields(ui);
+            });
+        },
+    );
+    Ok(())
+}
+
+#[test]
 fn a_descriptive_edit_is_one_command_that_restores_each_photo() -> Result<()> {
     use super::descriptive::DescriptiveEdit;
     use crate::metadata::{TextField, Value};
     let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     library
         .session
-        .catalog
+        .catalog_mut_for_tests()
         .set_text(&ids[1..], TextField::Copyright, "")?;
     library.edit_descriptive(
         &ids,
@@ -2977,36 +4368,54 @@ fn a_descriptive_edit_is_one_command_that_restores_each_photo() -> Result<()> {
     library.edit_descriptive(&ids, DescriptiveEdit::Creators(vec![]))?;
     let done = library.take_descriptive_done();
     assert_eq!(done.len(), 3);
-    assert!(library.session.photos.iter().all(|p| p.keywords == "City"));
+    assert!(
+        library
+            .session
+            .photos()
+            .iter()
+            .all(|p| p.keywords == ["City < Places"])
+    );
     for command in done.iter().rev() {
-        library.restore_descriptive(&command.before, &command.ratings_before)?;
+        library.restore_descriptive(&command.before, &command.after, &command.ratings_before)?;
     }
     assert_eq!(
-        library.session.catalog.descriptive(ids[0])?,
+        library.session.catalog().descriptive(ids[0])?,
         Default::default()
     );
     assert_eq!(
-        library.session.catalog.descriptive(ids[1])?.copyright,
+        library.session.catalog().descriptive(ids[1])?.copyright,
         Some(Value::Cleared)
     );
-    assert!(library.session.photos.iter().all(|p| p.keywords.is_empty()));
+    assert!(
+        library
+            .session
+            .photos()
+            .iter()
+            .all(|p| p.keywords.is_empty())
+    );
     // Removing a keyword only some photos have, from all of them.
-    let city = library.session.catalog.keyword_at(&["City".into()])?;
-    library.session.catalog.add_keyword(&ids[..1], city)?;
+    let city = library
+        .session
+        .catalog_mut_for_tests()
+        .keyword_at(&["City".into()])?;
+    library
+        .session
+        .catalog_mut_for_tests()
+        .add_keyword(&ids[..1], city)?;
     library.edit_descriptive(&ids, DescriptiveEdit::RemoveKeyword(city))?;
-    assert!(library.session.catalog.keywords(ids[0])?.is_empty());
+    assert!(library.session.catalog().keywords(ids[0])?.is_empty());
     Ok(())
 }
 #[test]
 fn a_draft_that_fails_to_save_stays_with_its_photos() -> Result<()> {
     let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     library.selection.selected = [ids[0]].into();
     library.selection.active = Some(ids[0]);
     library.sync_fields();
     library.fields.drafts.title = "For a".into();
     // A write that fails, as on a full disk.
-    library.session.catalog.fail_metadata_writes()?;
+    library.session.catalog().fail_metadata_writes()?;
     library.selection.selected = [ids[1]].into();
     library.selection.active = Some(ids[1]);
     library.sync_fields();
@@ -3017,7 +4426,7 @@ fn a_draft_that_fails_to_save_stays_with_its_photos() -> Result<()> {
 #[test]
 fn a_keyword_being_typed_is_dropped_when_the_selection_moves() -> Result<()> {
     let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     library.selection.selected = [ids[0]].into();
     library.selection.active = Some(ids[0]);
     library.sync_fields();
@@ -3032,14 +4441,17 @@ fn a_keyword_being_typed_is_dropped_when_the_selection_moves() -> Result<()> {
 fn read_metadata_from_files_is_one_command_that_undo_reverses() -> Result<()> {
     use crate::metadata::{LangAlt, TextField, Value};
     let (dir, mut library) = library_of(&["a.ARW"])?;
-    let id = library.session.photos[0].id;
+    let id = library.session.photos()[0].id;
     library
         .session
-        .catalog
+        .catalog_mut_for_tests()
         .set_text(&[id], TextField::Title, "My edit")?;
-    library.session.catalog.set_metadata(id, 1, 0, "Blue")?;
-    library.session.photos[0].rating = 1;
-    library.session.photos[0].label = "Blue".into();
+    library
+        .session
+        .catalog_mut_for_tests()
+        .set_metadata(id, 1, 0, "Blue")?;
+    library.session.photos_mut_for_tests()[0].rating = 1;
+    library.session.photos_mut_for_tests()[0].label = "Blue".into();
     std::fs::write(
         dir.path().join("photos/a.ARW.xmp"),
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
@@ -3054,27 +4466,27 @@ fn read_metadata_from_files_is_one_command_that_undo_reverses() -> Result<()> {
         library.poll_reread();
     }
     assert_eq!(
-        library.session.catalog.descriptive(id)?.title,
+        library.session.catalog().descriptive(id)?.title,
         Some(Value::Set(LangAlt::new("From the file")))
     );
     assert_eq!(
         (
-            library.session.photos[0].rating,
-            library.session.photos[0].label.as_str()
+            library.session.photos()[0].rating,
+            library.session.photos()[0].label.as_str()
         ),
         (5, "Red")
     );
     let done = library.take_descriptive_done();
     assert_eq!(done.len(), 1);
-    library.restore_descriptive(&done[0].before, &done[0].ratings_before)?;
+    library.restore_descriptive(&done[0].before, &done[0].after, &done[0].ratings_before)?;
     assert_eq!(
-        library.session.catalog.descriptive(id)?.title,
+        library.session.catalog().descriptive(id)?.title,
         Some(Value::Set(LangAlt::new("My edit")))
     );
     assert_eq!(
         (
-            library.session.photos[0].rating,
-            library.session.photos[0].label.as_str()
+            library.session.photos()[0].rating,
+            library.session.photos()[0].label.as_str()
         ),
         (1, "Blue")
     );
@@ -3084,10 +4496,10 @@ fn read_metadata_from_files_is_one_command_that_undo_reverses() -> Result<()> {
 fn emptying_a_mixed_field_after_typing_clears_it_on_every_photo() -> Result<()> {
     use crate::metadata::{TextField, Value};
     let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     library
         .session
-        .catalog
+        .catalog_mut_for_tests()
         .set_text(&ids[..1], TextField::Title, "Only a")?;
     library.selection.selected = ids.iter().copied().collect();
     library.selection.active = Some(ids[0]);
@@ -3098,7 +4510,7 @@ fn emptying_a_mixed_field_after_typing_clears_it_on_every_photo() -> Result<()> 
     library.commit_fields()?;
     for id in &ids {
         assert_eq!(
-            library.session.catalog.descriptive(*id)?.title,
+            library.session.catalog().descriptive(*id)?.title,
             Some(Value::Cleared)
         );
     }
@@ -3107,7 +4519,7 @@ fn emptying_a_mixed_field_after_typing_clears_it_on_every_photo() -> Result<()> 
 #[test]
 fn the_same_photos_in_another_order_keep_what_is_typed() -> Result<()> {
     let (_dir, mut library) = library_of(&["a.ARW", "b.ARW"])?;
-    let ids: Vec<PhotoId> = library.session.photos.iter().map(|p| p.id).collect();
+    let ids: Vec<PhotoId> = library.session.photos().iter().map(|p| p.id).collect();
     library.selection.selected = ids.iter().copied().collect();
     library.selection.active = Some(ids[0]);
     library.sync_fields();
@@ -3121,7 +4533,7 @@ fn the_same_photos_in_another_order_keep_what_is_typed() -> Result<()> {
 fn a_draft_in_a_hidden_section_is_saved_when_the_values_are_read_again() -> Result<()> {
     use crate::metadata::{LangAlt, Value};
     let (_dir, mut library) = library_of(&["a.ARW"])?;
-    let id = library.session.photos[0].id;
+    let id = library.session.photos()[0].id;
     library.selection.selected = [id].into();
     library.selection.active = Some(id);
     library.sync_fields();
@@ -3133,7 +4545,7 @@ fn a_draft_in_a_hidden_section_is_saved_when_the_values_are_read_again() -> Resu
     )?;
     library.sync_fields();
     assert_eq!(
-        library.session.catalog.descriptive(id)?.title,
+        library.session.catalog().descriptive(id)?.title,
         Some(Value::Set(LangAlt::new("Typed")))
     );
     assert_eq!(library.fields.drafts.title, "Typed");
@@ -3148,7 +4560,7 @@ fn a_draft_in_a_hidden_section_is_saved_when_the_values_are_read_again() -> Resu
 #[test]
 fn a_saved_draft_is_not_saved_again_after_undo() -> Result<()> {
     let (_dir, mut library) = library_of(&["a.ARW"])?;
-    let id = library.session.photos[0].id;
+    let id = library.session.photos()[0].id;
     library.selection.selected = [id].into();
     library.selection.active = Some(id);
     library.sync_fields();
@@ -3157,10 +4569,10 @@ fn a_saved_draft_is_not_saved_again_after_undo() -> Result<()> {
     let done = library.take_descriptive_done();
     assert_eq!(done.len(), 1);
     // Undone with the panel hidden: the old draft isn't saved again.
-    library.restore_descriptive(&done[0].before, &done[0].ratings_before)?;
+    library.restore_descriptive(&done[0].before, &done[0].after, &done[0].ratings_before)?;
     library.commit_fields()?;
     assert!(library.take_descriptive_done().is_empty());
-    assert_eq!(library.session.catalog.descriptive(id)?.title, None);
+    assert_eq!(library.session.catalog().descriptive(id)?.title, None);
     Ok(())
 }
 #[test]
@@ -3185,7 +4597,7 @@ fn develop_filmstrip_cmd_and_shift_select_while_the_open_photo_stays_active() ->
 
 #[test]
 fn a_copy_made_while_previous_import_is_shown_is_shown() -> Result<()> {
-    let (_d, mut e, ids) = crate::app::tests::editor_with_catalog(&["a.RAF", "b.RAF"])?;
+    let (_d, mut e, ids) = crate::app::testing::editor_with_catalog(&["a.RAF", "b.RAF"])?;
     let library = e.library.as_mut().unwrap();
     // Adding the folder was the last import.
     library.show_previous_import();
@@ -3230,7 +4642,7 @@ fn the_sidebar_builds_its_trees_once_until_the_lists_change() -> Result<()> {
     let quick = library.session.ensure_quick_collection()?;
     let built = frame(&mut library);
     assert!(!std::sync::Arc::ptr_eq(&first, &built));
-    let id = library.session.photos[0].id;
+    let id = library.session.photos()[0].id;
     library.session.change_collection(quick, &[id], &[])?;
     let changed = frame(&mut library);
     assert!(!std::sync::Arc::ptr_eq(&built, &changed));
@@ -3241,28 +4653,96 @@ fn the_sidebar_builds_its_trees_once_until_the_lists_change() -> Result<()> {
 }
 
 #[test]
-fn the_folders_panel_groups_roots_by_the_drive_found_for_them() -> Result<()> {
-    let (_dir, mut library) = library_of(&["a.RAF"])?;
+fn two_disks_given_one_drive_letter_show_as_two_drives() -> Result<()> {
+    // #891: a disk detached from F: and another given F: showed as one F:,
+    // holding both disks' folders. Unlabelled, both are named F:.
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("library.rawmakase");
+    let mut catalog = Catalog::create(&path)?;
+    for folder in ["Holiday", "Wedding"] {
+        let folder = directory.path().join(folder);
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("a.RAF"), b"synthetic raw")?;
+        catalog.add_folder(&folder)?;
+    }
+    drop(catalog);
+    let mut library = Library::load(&path, egui::Context::default())?;
     let ctx = library.ctx.clone();
     let frame = |library: &mut Library| {
         let mut output = ctx.run_ui(Default::default(), |ui| {
             egui::Panel::left("sidebar").show(ui, |ui| library.sidebar(ui));
         });
         output.textures_delta.clear();
-        let trees = library.sidebar_trees.clone().expect("the sidebar's trees");
-        trees.drives()
+        library.sidebar_trees.clone().expect("the sidebar's trees")
     };
     frame(&mut library);
     library.volumes.wait();
-    let root = library.anchors().remove(0).2;
-    let image = crate::platform::volume::Volume {
-        name: "RMK590".into(),
-        mount: Some(root.parent().unwrap().into()),
+    let disk = |id: &str| crate::platform::volume::Volume {
+        name: "F:".into(),
+        mount: Some(directory.path().into()),
+        id: Some(id.into()),
     };
+    let roots: Vec<PathBuf> = library.anchors().into_iter().map(|a| a.2).collect();
+    library.volumes.set_seen(volumes::Seen::from([
+        (roots[0].clone(), disk("1111-1111")),
+        (roots[1].clone(), disk("2222-2222")),
+    ]));
+    let trees = frame(&mut library);
+    assert_eq!(trees.drives(), vec![disk("1111-1111"), disk("2222-2222")]);
+    assert_eq!(trees.drive_photos(), vec![1, 1]);
+    Ok(())
+}
+
+#[test]
+fn a_shift_click_range_skips_a_folded_drive_known_by_its_id() -> Result<()> {
+    // Folding a drive the system gives an id (#891) kept its folders in the
+    // rows a Shift-click spans: the range from a folder chosen on it before
+    // it was folded took in the drive's hidden rows.
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("library.rawmakase");
+    let mut catalog = Catalog::create(&path)?;
+    for folder in ["Holiday", "Wedding"] {
+        let folder = directory.path().join(folder);
+        std::fs::create_dir(&folder)?;
+        std::fs::write(folder.join("a.RAF"), b"synthetic raw")?;
+        catalog.add_folder(&folder)?;
+    }
+    drop(catalog);
+    let mut library = Library::load(&path, egui::Context::default())?;
+    let ctx = library.ctx.clone();
+    let frame = |library: &mut Library| {
+        let mut output = ctx.run_ui(Default::default(), |ui| {
+            egui::Panel::left("sidebar").show(ui, |ui| library.sidebar(ui));
+        });
+        output.textures_delta.clear();
+        library.sidebar_trees.clone().expect("the sidebar's trees")
+    };
+    frame(&mut library);
+    library.volumes.wait();
+    let disk = |id: &str| crate::platform::volume::Volume {
+        name: "F:".into(),
+        mount: Some(directory.path().into()),
+        id: Some(id.into()),
+    };
+    let roots: Vec<PathBuf> = library.anchors().into_iter().map(|a| a.2).collect();
+    library.volumes.set_seen(volumes::Seen::from([
+        (roots[0].clone(), disk("1111-1111")),
+        (roots[1].clone(), disk("2222-2222")),
+    ]));
+    let trees = frame(&mut library);
+    let (holiday, wedding) = (
+        trees.drive_trees()[0].1[0].key.clone(),
+        trees.drive_trees()[1].1[0].key.clone(),
+    );
+    use super::folder_selection::Click;
+    library.click_folder(&holiday, Click::Replace, &[&holiday]);
     library
-        .volumes
-        .set_seen(volumes::Seen::from([(root, image.clone())]));
-    assert_eq!(frame(&mut library), vec![image]);
+        .expanded
+        .insert(super::sidebar::collapsed_key(&disk("1111-1111")));
+    let rows = library.folder_rows(&trees, None);
+    assert_eq!(rows, [wedding.as_str()]);
+    library.click_folder(&wedding, Click::Range, &rows);
+    assert_eq!(library.selected_folders.keys(), [wedding]);
     Ok(())
 }
 
@@ -3305,6 +4785,7 @@ fn a_folder_located_on_another_drive_shows_under_that_drive() -> Result<()> {
     let drive = |name: &str, mount: &std::path::Path| crate::platform::volume::Volume {
         name: name.into(),
         mount: Some(mount.into()),
+        id: None,
     };
     let disk = drive("Disk", &directory.path().join("disk"));
     let other = drive("Other", &directory.path().join("other"));
@@ -3345,7 +4826,211 @@ fn a_folder_located_on_another_drive_shows_under_that_drive() -> Result<()> {
     assert_eq!(root_tree.children["Party"].path, party);
     // Each drive counts the photos on it.
     assert_eq!(trees.drive_photos(), vec![1, 1]);
+    // Filter Folders finds a folder under the drive it shows under, with the
+    // rows above it there, the drive folded away or not (#1004).
+    let other = drive("Other", &directory.path().join("other"));
+    library
+        .expanded
+        .insert(super::sidebar::collapsed_key(&other));
+    library.folder_filter = "card".into();
+    let filter = library.folder_filter(&trees).expect("a filter");
+    let wedding_card = format!("root:{id}/Wedding/RAW/Card 1");
+    assert_eq!(
+        filter.matches,
+        [format!("root:{id}/Party/RAW/Card 1"), wedding_card.clone()]
+    );
+    let rows = library.folder_rows(&trees, Some(&filter));
+    let want = [
+        format!("root:{id}"),
+        format!("root:{id}/Party"),
+        format!("root:{id}/Party/RAW"),
+        format!("root:{id}/Party/RAW/Card 1"),
+        format!("root:{id}/Wedding"),
+        format!("root:{id}/Wedding/RAW"),
+        wedding_card.clone(),
+    ];
+    assert_eq!(rows, want);
+    drop(filter);
+    // Chosen with Enter: its own drive and the rows above it there unfold,
+    // not its root's on the other drive.
+    library.reveal_folder(&trees, &wedding_card);
+    assert!(
+        !library
+            .expanded
+            .contains(&super::sidebar::collapsed_key(&other))
+    );
+    assert!(library.expanded.contains(&format!("root:{id}/Wedding")));
+    assert!(library.expanded.contains(&format!("root:{id}/Wedding/RAW")));
+    assert!(!library.expanded.contains(&format!("root:{id}")));
+    library.folder_filter.clear();
+    assert!(
+        library
+            .folder_rows(&trees, None)
+            .contains(&wedding_card.as_str())
+    );
     Ok(())
+}
+
+/// Filter Folders keeps the folders chosen in view though their names don't
+/// hold the text, as Lightroom does, but Enter never takes one of them.
+#[test]
+fn filter_folders_keeps_the_folders_chosen_but_finds_only_matches() -> Result<()> {
+    use super::folder_selection::Click;
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("photos");
+    for folder in ["Aegean/Phase", "Beta", "Pharos"] {
+        let folder = root.join(folder);
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(folder.join("a.RAF"), b"synthetic raw")?;
+    }
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&root)?;
+    let mut library = Library::load(&path, egui::Context::default())?;
+    let ctx = library.ctx.clone();
+    let mut output = ctx.run_ui(Default::default(), |ui| {
+        egui::Panel::left("sidebar").show(ui, |ui| library.sidebar(ui));
+    });
+    output.textures_delta.clear();
+    let trees = library.sidebar_trees.clone().unwrap();
+    let id = library.session.roots()[0].0;
+    let key = |logical: &str| format!("root:{id}/{logical}");
+    let beta = key("Beta");
+    library.click_folder(&beta, Click::Replace, &[&beta]);
+    library.folder_filter = "pha".into();
+    let filter = library.folder_filter(&trees).unwrap();
+    assert_eq!(filter.matches, [key("Aegean/Phase"), key("Pharos")]);
+    let rows = library.folder_rows(&trees, Some(&filter));
+    assert_eq!(
+        rows,
+        [
+            format!("root:{id}"),
+            key("Aegean"),
+            key("Aegean/Phase"),
+            beta.clone(),
+            key("Pharos")
+        ]
+    );
+    // A Shift-click from Beta spans the rows shown.
+    library.click_folder(&key("Pharos"), Click::Range, &rows);
+    assert_eq!(
+        library.selected_folders.keys(),
+        [beta.clone(), key("Pharos")]
+    );
+    // Nothing found: Beta is still shown, and no match is offered.
+    library.click_folder(&beta, Click::Replace, &[&beta]);
+    library.folder_filter = "zzzz".into();
+    let filter = library.folder_filter(&trees).unwrap();
+    assert!(filter.matches.is_empty());
+    assert_eq!(
+        library.folder_rows(&trees, Some(&filter)),
+        [format!("root:{id}"), beta]
+    );
+    Ok(())
+}
+
+/// While filtering, a click on a chevron chooses the folder and leaves what
+/// the user unfolded as it was.
+#[test]
+fn a_chevron_clicked_while_filtering_leaves_the_folders_unfolded_alone() {
+    use super::tree::{FolderFilter, TreeView, folder_tree_row_in};
+    let ctx = egui::Context::default();
+    let mut root = FolderNode::root(RootId(42), "Photos".into(), "/photos".into());
+    for (relative, id) in [("Aegean/Phase", 1), ("Beta", 2)] {
+        root.insert(
+            &Folder {
+                id: FolderId(id as _),
+                root: RootId(42),
+                relative: relative.into(),
+                path: format!("/photos/{relative}").into(),
+                count: 1,
+            },
+            &HashMap::new(),
+        );
+    }
+    root.finish();
+    let mut filter = FolderFilter::default();
+    root.filter_into("pha", &HashSet::new(), &mut filter);
+    let view = TreeView {
+        filter: Some(&filter),
+        scroll_to: None,
+    };
+    let mut expanded = HashSet::new();
+    let mut frame = |events: Vec<egui::Event>| {
+        let mut action = None;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(360., 240.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                action = folder_tree_row_in(
+                    ui,
+                    &root,
+                    0,
+                    &mut expanded,
+                    &Default::default(),
+                    true,
+                    &view,
+                );
+            },
+        );
+        output.textures_delta.clear();
+        action
+    };
+    frame(vec![]);
+    // The root's chevron, in the gutter of its row.
+    let at = egui::pos2(12., 11.);
+    frame(vec![egui::Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        frame(vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }]);
+    }
+    assert!(expanded.is_empty());
+}
+
+/// A thousand folders, all chosen, are filtered in one pass over the tree.
+#[test]
+fn filtering_a_thousand_chosen_folders_finds_each_once() {
+    let mut root = FolderNode::root(RootId(1), "Photos".into(), "/photos".into());
+    for i in 0..1000 {
+        let relative = format!("{:03}/Day {i}", i % 100);
+        root.insert(
+            &Folder {
+                id: FolderId(i as _),
+                root: RootId(1),
+                relative: relative.clone(),
+                path: format!("/photos/{relative}").into(),
+                count: 1,
+            },
+            &HashMap::new(),
+        );
+    }
+    root.finish();
+    let mut keys = Vec::new();
+    root.shown_rows(
+        &std::iter::once(root.key.clone())
+            .chain(root.children.values().map(|c| c.key.clone()))
+            .collect(),
+        None,
+        &mut keys,
+    );
+    let selected: HashSet<&str> = keys.iter().copied().collect();
+    let mut filter = super::tree::FolderFilter::default();
+    let started = std::time::Instant::now();
+    root.filter_into("day 99", &selected, &mut filter);
+    // Generous: the pass is linear, a few milliseconds even in a debug build.
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    // Day 99 and Day 990 to Day 999.
+    assert_eq!(filter.matches.len(), 11);
+    assert!(keys.iter().all(|k| filter.shows(k)));
 }
 
 #[test]
@@ -3362,9 +5047,9 @@ fn the_filmstrip_cells_keep_their_size_when_the_selection_opens_a_photo() -> Res
     // Through an Editor, as the window does, so the strip's header is laid out
     // at the app's spacing.
     let _editor = crate::app::Editor::with_context(&ctx, None, Default::default(), None);
-    crate::app::icons::install(&ctx);
+    crate::app::ui::icons::install(&ctx);
     let mut library = Library::load(&path, ctx.clone())?;
-    let photo = library.session.photos[0].clone();
+    let photo = library.session.photos()[0].clone();
     let texture = ctx.load_texture(
         "strip-cell",
         egui::ColorImage::filled([40, 30], Color32::WHITE),
@@ -3384,7 +5069,7 @@ fn the_filmstrip_cells_keep_their_size_when_the_selection_opens_a_photo() -> Res
             },
             |ui| {
                 let active = library.selected();
-                library.filmstrip_panel(ui, active, Module::Library);
+                library.filmstrip_panel(ui, active, Module::Library, None);
             },
         );
         output.textures_delta.clear();
@@ -3499,7 +5184,7 @@ fn rejected_photos_of_the_offline_source_are_only_offline_ones() -> Result<()> {
     Catalog::create(&db)?.add_folder(d.path())?;
     std::fs::remove_file(d.path().join("gone.ARW"))?;
     let mut l = Library::load(&db, egui::Context::default())?;
-    for p in &mut l.session.photos {
+    for p in l.session.photos_mut_for_tests() {
         p.flag = -1;
     }
     l.wait_for_availability();
@@ -3508,7 +5193,7 @@ fn rejected_photos_of_the_offline_source_are_only_offline_ones() -> Result<()> {
     l.filter();
     let gone = l
         .session
-        .photos
+        .photos()
         .iter()
         .find(|p| p.filename == "gone.ARW")
         .unwrap()
@@ -3516,44 +5201,57 @@ fn rejected_photos_of_the_offline_source_are_only_offline_ones() -> Result<()> {
     assert_eq!(l.rejected_in_source(), [gone]);
     Ok(())
 }
-/// A folder renamed in the tree keeps what was selected and unfolded in it,
-/// and nothing beside it changes.
+/// A folder renamed in the tree or moved into another root, or a root moved into
+/// another, keeps what was selected and unfolded in it under its new name, and
+/// nothing beside it changes.
 #[test]
-fn a_renamed_folder_keeps_its_selection_and_unfolded_folders() -> Result<()> {
+fn a_moved_or_renamed_folder_keeps_its_selection_and_unfolded_folders() -> Result<()> {
     let (_directory, mut library) = library_of(&["a.RAF"])?;
-    let root = RootId(3);
-    library.selected_folders = folder_selection::FolderSelection::one("root:3/trip/day1");
-    library.expanded = ["root:3/trip", "root:3/trip/day1", "root:3/tripod"]
-        .map(String::from)
-        .into();
-    library.folder_renamed(root, "trip", root, "Iceland");
-    assert!(library.selected_folders.contains("root:3/Iceland/day1"));
-    assert_eq!(library.selected_folders.anchor(), "root:3/Iceland/day1");
-    let mut expanded: Vec<_> = library.expanded.iter().cloned().collect();
-    expanded.sort();
-    assert_eq!(
-        expanded,
-        ["root:3/Iceland", "root:3/Iceland/day1", "root:3/tripod"]
-    );
-    Ok(())
-}
-/// A folder moved into another root keeps what was selected and unfolded
-/// in it, under that root.
-#[test]
-fn a_folder_moved_to_another_root_keeps_its_selection_and_unfolded_folders() -> Result<()> {
-    let (_directory, mut library) = library_of(&["a.RAF"])?;
-    library.selected_folders = folder_selection::FolderSelection::one("root:3/trip/day1");
-    library.expanded = ["root:3/trip", "root:3/trip/day1", "root:4/2025"]
-        .map(String::from)
-        .into();
-    library.folder_renamed(RootId(3), "trip", RootId(4), "2025/trip");
-    assert!(library.selected_folders.contains("root:4/2025/trip/day1"));
-    let mut expanded: Vec<_> = library.expanded.iter().cloned().collect();
-    expanded.sort();
-    assert_eq!(
-        expanded,
-        ["root:4/2025", "root:4/2025/trip", "root:4/2025/trip/day1"]
-    );
+    type Move<'a> = (i64, &'a str, i64, &'a str);
+    type Case<'a> = (&'a str, &'a [&'a str], Move<'a>, &'a str, &'a [&'a str]);
+    let cases: [Case; 4] = [
+        // Renamed in its root.
+        (
+            "root:3/trip/day1",
+            &["root:3/trip", "root:3/trip/day1", "root:3/tripod"],
+            (3, "trip", 3, "Iceland"),
+            "root:3/Iceland/day1",
+            &["root:3/Iceland", "root:3/Iceland/day1", "root:3/tripod"],
+        ),
+        // Moved into another root.
+        (
+            "root:3/trip/day1",
+            &["root:3/trip", "root:3/trip/day1", "root:4/2025"],
+            (3, "trip", 4, "2025/trip"),
+            "root:4/2025/trip/day1",
+            &["root:4/2025", "root:4/2025/trip", "root:4/2025/trip/day1"],
+        ),
+        // A root moved into another, as that root's folder now.
+        (
+            "root:3/day1",
+            &["root:3", "root:3/day1", "root:4/2025", "root:30"],
+            (3, "", 4, "2025/trip"),
+            "root:4/2025/trip/day1",
+            &[
+                "root:30",
+                "root:4/2025",
+                "root:4/2025/trip",
+                "root:4/2025/trip/day1",
+            ],
+        ),
+        // The root itself selected: the folder it became.
+        ("root:5", &[], (5, "", 4, "trip"), "root:4/trip", &[]),
+    ];
+    for (selected, expanded, (from_root, from, to_root, to), want, want_expanded) in cases {
+        library.selected_folders = folder_selection::FolderSelection::one(selected);
+        library.expanded = expanded.iter().map(|k| k.to_string()).collect();
+        library.folder_renamed(RootId(from_root), from, RootId(to_root), to);
+        assert!(library.selected_folders.contains(want), "{selected}");
+        assert_eq!(library.selected_folders.anchor(), want, "{selected}");
+        let mut got: Vec<_> = library.expanded.iter().cloned().collect();
+        got.sort();
+        assert_eq!(got, want_expanded, "{selected}");
+    }
     Ok(())
 }
 /// A folder dragged past 8 points onto another folder of its root is
@@ -3933,34 +5631,6 @@ fn a_root_dragged_onto_another_roots_folder_is_dropped_there() {
     // Into a folder of its own: no drop.
     assert_eq!(drop_on(1), None);
 }
-/// A root moved into another root keeps what was selected and unfolded in
-/// it, as that root's folder now.
-#[test]
-fn a_root_moved_into_another_keeps_its_selection_and_unfolded_folders() -> Result<()> {
-    let (_directory, mut library) = library_of(&["a.RAF"])?;
-    library.selected_folders = folder_selection::FolderSelection::one("root:3/day1");
-    library.expanded = ["root:3", "root:3/day1", "root:4/2025", "root:30"]
-        .map(String::from)
-        .into();
-    library.folder_renamed(RootId(3), "", RootId(4), "2025/trip");
-    assert!(library.selected_folders.contains("root:4/2025/trip/day1"));
-    let mut expanded: Vec<_> = library.expanded.iter().cloned().collect();
-    expanded.sort();
-    assert_eq!(
-        expanded,
-        [
-            "root:30",
-            "root:4/2025",
-            "root:4/2025/trip",
-            "root:4/2025/trip/day1"
-        ]
-    );
-    // The root itself selected: the folder it became.
-    library.selected_folders = folder_selection::FolderSelection::one("root:5");
-    library.folder_renamed(RootId(5), "", RootId(4), "trip");
-    assert!(library.selected_folders.contains("root:4/trip"));
-    Ok(())
-}
 /// A folder moved onto a drive that spells it otherwise (composed, on FAT,
 /// exFAT and SMB shares) keeps what was selected and unfolded in it, by the
 /// names the catalog gives its folders once read again.
@@ -3976,11 +5646,11 @@ fn a_moved_folder_s_selection_follows_the_names_the_catalog_gives_it() -> Result
     let db = directory.path().join("photos.rawmakase");
     Catalog::create(&db)?.add_folder(&photos)?;
     let mut library = Library::load(&db, egui::Context::default())?;
-    let root = library.session.roots[0].0;
+    let root = library.session.roots()[0].0;
     let key = |l: &str| format!("root:{root}/{l}");
     let day = library
         .session
-        .folders
+        .folders()
         .iter()
         .find(|f| f.relative == "Cafe\u{301}/day")
         .unwrap()
@@ -3989,12 +5659,12 @@ fn a_moved_folder_s_selection_follows_the_names_the_catalog_gives_it() -> Result
     library.expanded = [key("Cafe\u{301}"), key("Cafe\u{301}/day"), key("trips")].into();
     library.folder_renamed(root, "Cafe\u{301}", root, "trips/Cafe\u{301}");
     // What the move committed: its folders named as the copies are, composed.
-    library.session.catalog.db_for_tests().execute(
+    library.session.catalog().db_for_tests().execute(
         "UPDATE folder_paths SET path = 'trips/Caf\u{e9}' || substr(path, 6)
          WHERE path LIKE 'Cafe_%'",
         [],
     )?;
-    library.reread_after(&[])?;
+    library.reread_after(&[], &[])?;
     assert!(
         library
             .selected_folders
@@ -4037,6 +5707,15 @@ fn tree_menu(
     choose: &str,
     subfolders: bool,
 ) -> (Vec<String>, Option<TreeAction>) {
+    tree_menu_in(node, choose, subfolders, &Default::default())
+}
+/// [`tree_menu`] while the folders `selected` are chosen in the panel.
+fn tree_menu_in(
+    node: &FolderNode,
+    choose: &str,
+    subfolders: bool,
+    selected: &folder_selection::FolderSelection,
+) -> (Vec<String>, Option<TreeAction>) {
     let ctx = egui::Context::default();
     ctx.enable_accesskit();
     let mut expanded = HashSet::new();
@@ -4051,10 +5730,7 @@ fn tree_menu(
                 events,
                 ..Default::default()
             },
-            |ui| {
-                action =
-                    folder_tree_row(ui, node, 0, &mut expanded, &Default::default(), subfolders)
-            },
+            |ui| action = folder_tree_row(ui, node, 0, &mut expanded, selected, subfolders),
         );
         output.textures_delta.clear();
         (action, output.platform_output.accesskit_update)
@@ -4186,7 +5862,7 @@ fn stack_library(names: &[&str]) -> Result<(tempfile::TempDir, Library, Vec<Phot
         .map(|n| {
             library
                 .session
-                .photos
+                .photos()
                 .iter()
                 .find(|p| p.filename == *n)
                 .unwrap()
@@ -4204,7 +5880,7 @@ fn a_stack_shows_where_its_top_sorts_and_the_filters_show_every_match() -> Resul
     library.selection.selected = [b, d].into();
     library.stack_action(StackAction::Group, vec![b, d]);
     // The active photo is the top; collapsed, it shows alone where it sorts.
-    assert_eq!(library.session.catalog.stack_of(b)?, [d, b]);
+    assert_eq!(library.session.catalog().stack_of(b)?, [d, b]);
     assert_eq!(library.shown(), [a, c, d, e]);
     assert_eq!(library.selected(), Some(d));
     library.stack_action(StackAction::Toggle, vec![d]);
@@ -4247,7 +5923,7 @@ fn collapsing_hands_the_selection_to_the_photo_its_stack_shows() -> Result<()> {
     library.reveal(b);
     assert_eq!(library.shown(), [a, b, c]);
     assert_eq!(library.selected(), Some(b));
-    assert!(!library.session.catalog.stack_places()?[&b].collapsed);
+    assert!(!library.session.catalog().stack_places()?[&b].collapsed);
     Ok(())
 }
 
@@ -4261,10 +5937,10 @@ fn grouping_a_collapsed_stack_takes_all_of_its_photos() -> Result<()> {
     // Both shown collapsed by their tops; d active, so c's stack comes first.
     library.select(Some(c));
     library.stack_action(StackAction::Group, vec![a, c]);
-    assert_eq!(library.session.catalog.stack_of(a)?, [c, d, a, b]);
+    assert_eq!(library.session.catalog().stack_of(a)?, [c, d, a, b]);
     // Unstack on the collapsed top takes the whole stack apart.
     library.stack_action(StackAction::Unstack, vec![c]);
-    assert!(library.session.catalog.stack_places()?.is_empty());
+    assert!(library.session.catalog().stack_places()?.is_empty());
     assert_eq!(library.shown(), [a, b, c, d]);
     // A single photo is no stack.
     library.stack_action(StackAction::Group, vec![a]);
@@ -4286,7 +5962,7 @@ fn auto_stack_stacks_runs_of_the_source_in_one_undoable_command() -> Result<()> 
         (c, "2024-03-02T10:05:00.000"),
         (d, "2024-03-02T10:05:30.000"),
     ];
-    for photo in &mut library.session.photos {
+    for photo in library.session.photos_mut_for_tests() {
         if let Some((_, t)) = times.iter().find(|(id, _)| *id == photo.id) {
             photo.captured = (*t).into();
         }
@@ -4320,7 +5996,7 @@ fn auto_stack_groups_camera_bursts_as_the_camera_numbered_them() -> Result<()> {
         (f, sony_raw("1", 0), "2024-03-02T10:00:05.000"),
         (x, b"fixture".to_vec(), "2024-03-02T10:00:10.000"),
     ];
-    for photo in &mut library.session.photos {
+    for photo in library.session.photos_mut_for_tests() {
         let (_, bytes, time) = files.iter().find(|(id, ..)| *id == photo.id).unwrap();
         std::fs::write(&photo.path, bytes)?;
         photo.captured = (*time).into();
@@ -4349,7 +6025,7 @@ fn auto_stack_groups_camera_bursts_as_the_camera_numbered_them() -> Result<()> {
     // and what was read of it stays for when it is back.
     let paths: std::collections::HashMap<PhotoId, std::path::PathBuf> = library
         .session
-        .photos
+        .photos()
         .iter()
         .map(|p| (p.id, p.path.clone()))
         .collect();
@@ -4360,7 +6036,7 @@ fn auto_stack_groups_camera_bursts_as_the_camera_numbered_them() -> Result<()> {
     again.bursts = true;
     finish_sequences(&mut library, &mut again, crate::exif::sequence);
     assert_eq!(library.auto_stacks_of(&again), [vec![a, b], vec![f, x]]);
-    let stored = library.session.catalog.sequences()?;
+    let stored = library.session.catalog().sequences()?;
     assert_eq!(
         stored[&e].sequence.as_ref().map(|s| &s.mark),
         Some(&crate::exif::Mark::Single)
@@ -4379,7 +6055,7 @@ fn auto_stack_groups_camera_bursts_as_the_camera_numbered_them() -> Result<()> {
             |mode| std::fs::set_permissions(path(c), std::fs::Permissions::from_mode(mode));
         library
             .session
-            .catalog
+            .catalog()
             .db_for_tests()
             .execute("DELETE FROM photo_sequences WHERE photo=?", [c.0])?;
         denied(0o000)?;
@@ -4388,14 +6064,14 @@ fn auto_stack_groups_camera_bursts_as_the_camera_numbered_them() -> Result<()> {
             let mut again = super::stacks::AutoStack::default();
             again.bursts = true;
             finish_sequences(&mut library, &mut again, crate::exif::sequence);
-            assert!(!library.session.catalog.sequences()?.contains_key(&c));
+            assert!(!library.session.catalog().sequences()?.contains_key(&c));
         }
         denied(0o644)?;
         let mut again = super::stacks::AutoStack::default();
         again.bursts = true;
         finish_sequences(&mut library, &mut again, crate::exif::sequence);
         assert_eq!(
-            library.session.catalog.sequences()?[&c]
+            library.session.catalog().sequences()?[&c]
                 .sequence
                 .as_ref()
                 .map(|s| &s.mark),
@@ -4425,7 +6101,7 @@ fn auto_stack_checks_bursts_again_under_a_new_generation_and_never_stacks_after_
 -> Result<()> {
     let (_d, mut library, ids) = stack_library(&["a.ARW", "b.ARW"])?;
     let [a, b] = ids[..] else { panic!() };
-    for photo in &mut library.session.photos {
+    for photo in library.session.photos_mut_for_tests() {
         photo.captured = "2024-03-02T10:00:00".into();
     }
     let mut dialog = super::stacks::AutoStack::default();
@@ -4445,8 +6121,8 @@ fn auto_stack_checks_bursts_again_under_a_new_generation_and_never_stacks_after_
     assert_eq!(library.auto_stacks_of(&dialog), [vec![a, b]]);
     // A new structural generation checks them again, against what the
     // catalog kept: their files are unchanged, so none is read.
+    // (The check may finish within its first poll, every file kept.)
     library.session.bump_generation();
-    assert!(library.read_sequences_by(&mut dialog, |_| panic!("read again")));
     finish_sequences(&mut library, &mut dialog, |_| panic!("read again"));
     assert!(dialog.can_stack());
     assert_eq!(library.auto_stacks_of(&dialog), [vec![a, b]]);
@@ -4470,7 +6146,7 @@ fn grouping_puts_the_active_photo_on_top_even_for_a_stack_whose_top_is_filtered_
     library.select(Some(b));
     library.selection.selected = [b, c].into();
     library.stack_action(StackAction::Group, vec![b, c]);
-    assert_eq!(library.session.catalog.stack_of(a)?, [b, a, c]);
+    assert_eq!(library.session.catalog().stack_of(a)?, [b, a, c]);
     assert_eq!(library.shown(), [b]);
     assert_eq!(library.selected(), Some(b));
     Ok(())
@@ -4494,7 +6170,7 @@ fn a_filmstrip_badge_collapses_an_open_stack_shown_whole() -> Result<()> {
                 ..Default::default()
             },
             |ui| {
-                library.filmstrip_panel(ui, Some(a), Module::Library);
+                library.filmstrip_panel(ui, Some(a), Module::Library, None);
             },
         );
         output.textures_delta.clear();
@@ -4517,5 +6193,860 @@ fn a_filmstrip_badge_collapses_an_open_stack_shown_whole() -> Result<()> {
     frame(&mut library, vec![click(false)]);
     assert_eq!(library.shown(), [a]);
     frame(&mut library, vec![]);
+    Ok(())
+}
+#[test]
+fn edited_previews_are_asked_ahead_only_at_full_pace_in_order_from_the_view() -> Result<()> {
+    let (_directory, mut library) = library_of(&["a.RAF", "b.RAF", "c.RAF", "d.RAF"])?;
+    let (queue, jobs) = previews::EditQueue::detached();
+    let (result_tx, results) = std::sync::mpsc::channel();
+    library.cache.edit_tx = queue;
+    library.cache.edit_rx = results;
+    let ctx = library.ctx.clone();
+    let photos = library.session.photos().to_vec();
+    let order: Vec<usize> = (0..photos.len()).collect();
+    let edit = |_| Some(previews::EditSource::saved(Default::default()));
+    let asked = |jobs: &previews::Sent| {
+        std::iter::from_fn(|| jobs.try_recv())
+            .map(|job| match job {
+                previews::EditJob::Render { id, ahead, .. } => {
+                    assert!(ahead);
+                    id
+                }
+                previews::EditJob::Store { .. } | previews::EditJob::Convert { .. } => {
+                    panic!("not a render")
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    // Develop in front: nothing ahead.
+    library.cache.request_ahead(&photos, (0, &order), 2, edit);
+    assert!(asked(&jobs).is_empty());
+    library.cache.set_pace(Pace::Full);
+    // Not while embedded previews asked for are still coming.
+    library.cache.pending.insert(photos[0].path.clone());
+    library.cache.request_ahead(&photos, (0, &order), 2, edit);
+    assert!(asked(&jobs).is_empty());
+    library.cache.pending.clear();
+    // Before the grid is drawn its range ends at usize::MAX: from the first.
+    library
+        .cache
+        .request_ahead(&photos, (0, &order), usize::MAX, |_| None);
+    assert!(asked(&jobs).is_empty());
+    assert_eq!(library.cache.edited_requested.len(), photos.len());
+    library.cache.edited_requested.clear();
+    // Photo b is shown, so asked already; the rest from after the view on.
+    library.cache.edited_requested.insert(photos[1].id, 99);
+    library.cache.request_ahead(&photos, (0, &order), 2, edit);
+    assert_eq!(asked(&jobs), [photos[2].id, photos[3].id, photos[0].id]);
+    assert_eq!(library.cache.ahead.len(), 3);
+    assert_eq!(library.cache.edits_pending, 0);
+    // Asked once.
+    library.cache.request_ahead(&photos, (0, &order), 2, edit);
+    assert!(asked(&jobs).is_empty());
+    // Kept: asked again only when shown, from the cache.
+    let ticket = library.cache.edited_requested[&photos[2].id];
+    result_tx.send(previews::EditResult::Kept(photos[2].id, ticket))?;
+    library.poll_previews(&ctx);
+    assert!(library.cache.kept.contains(&photos[2].id));
+    assert!(!library.cache.edited_requested.contains_key(&photos[2].id));
+    assert_eq!(library.cache.ahead.len(), 2);
+    assert!(!library.has_edited_thumbnail(photos[2].id));
+    library.cache.request_ahead(&photos, (0, &order), 2, edit);
+    assert!(asked(&jobs).is_empty());
+    // Given up for Develop: asked ahead again once back at full pace.
+    let ticket = library.cache.edited_requested[&photos[3].id];
+    result_tx.send(previews::EditResult::Skipped(photos[3].id, ticket))?;
+    library.poll_previews(&ctx);
+    library.cache.request_ahead(&photos, (0, &order), 2, edit);
+    assert_eq!(asked(&jobs), [photos[3].id]);
+    // Another list from the same position, as another folder at its top:
+    // asked over again, the first photo after the view first.
+    let other = [3, 2, 1, 0];
+    library.cache.edited_requested.remove(&photos[1].id);
+    library.cache.request_ahead(&photos, (1, &other), 2, edit);
+    assert_eq!(asked(&jobs), [photos[1].id]);
+    // Failed ahead, its file offline say: tried again once shown, not before.
+    let ticket = library.cache.edited_requested[&photos[3].id];
+    result_tx.send(previews::EditResult::Failed(photos[3].id, ticket))?;
+    library.poll_previews(&ctx);
+    library.cache.request_ahead(&photos, (1, &other), 2, edit);
+    assert!(asked(&jobs).is_empty());
+    library
+        .cache
+        .request_edited(&photos[3], || edit(photos[3].id));
+    assert!(matches!(
+        jobs.try_recv(),
+        Some(previews::EditJob::Render { ahead: false, .. })
+    ));
+    // Another list again: what was asked ahead and not started is dropped.
+    library.cache.edited_requested.remove(&photos[0].id);
+    library.cache.request_ahead(&photos, (2, &other), 2, edit);
+    assert_eq!(jobs.dropped(), 0);
+    library.cache.request_ahead(&photos, (3, &other), 2, edit);
+    assert_eq!(jobs.dropped(), 1);
+    assert_eq!(asked(&jobs), [photos[0].id]);
+    // Shown by the time it is done: shown.
+    let ticket = library.cache.edited_requested[&photos[0].id];
+    result_tx.send(previews::EditResult::Ready(
+        photos[0].id,
+        ticket,
+        image::RgbImage::new(4, 4),
+    ))?;
+    library.poll_previews(&ctx);
+    assert!(library.has_edited_thumbnail(photos[0].id));
+    Ok(())
+}
+/// Page Up and Page Down move the active photo a screen of rows, in its
+/// column, and Shift extends the selection; past the ends they stop at the
+/// first or last photo.
+#[test]
+fn page_keys_move_the_active_photo_a_screen_at_a_time() -> Result<()> {
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"].map(|n| format!("{n}.RAF"));
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (_directory, mut library) = library_of(&names)?;
+    let ids = ids_of(&library);
+    // Two columns and two rows a screen: rows ab, cd, ef, gh, i.
+    library.grid_columns = 2;
+    library.grid_page_rows = 2;
+    let ctx = egui::Context::default();
+    let press = |library: &mut Library, key, modifiers| {
+        let events = vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }];
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| library.selection_keys(ui.ctx()),
+        );
+        output.textures_delta.clear();
+    };
+    library.select(Some(ids[1]));
+    press(&mut library, egui::Key::PageDown, egui::Modifiers::NONE);
+    assert_eq!(library.selected(), Some(ids[5]));
+    assert!(library.scroll_to_active);
+    press(&mut library, egui::Key::PageDown, egui::Modifiers::NONE);
+    assert_eq!(library.selected(), Some(ids[8]));
+    press(&mut library, egui::Key::PageUp, egui::Modifiers::NONE);
+    assert_eq!(library.selected(), Some(ids[4]));
+    press(&mut library, egui::Key::PageUp, egui::Modifiers::SHIFT);
+    assert_eq!(library.selected(), Some(ids[0]));
+    assert_eq!(library.selected_ids(), ids[..5]);
+    press(&mut library, egui::Key::PageUp, egui::Modifiers::NONE);
+    assert_eq!(library.selected_ids(), [ids[0]]);
+    Ok(())
+}
+/// A page is the rows wholly in view: with the grid scrolled half a row,
+/// Page Down lands on the row cut off at the bottom, never past it.
+#[test]
+fn a_page_is_the_rows_wholly_in_view() -> Result<()> {
+    let names: Vec<String> = (0..60).map(|n| format!("{n:02}.RAF")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (_directory, mut library) = library_of(&names)?;
+    let ids = ids_of(&library);
+    let ctx = egui::Context::default();
+    let run = |library: &mut Library, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000., 700.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            library.selection_keys(ui.ctx());
+            library.grid(ui, &mut Default::default(), false, None, Default::default());
+        });
+        output.textures_delta.clear();
+    };
+    let key = |key| {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }]
+    };
+    // 1000 by 700 less 16 px margins: five columns of 193 px rows in a
+    // 668 px view, three rows and a half.
+    run(&mut library, vec![]);
+    assert_eq!(library.grid_columns, 5);
+    assert_eq!(library.grid_page_rows, 3);
+    // Scrolled half a row: rows 1 and 2 are whole, 0 and 3 cut off.
+    library.grid_offset = 96.;
+    library.keep_in_place = Some((ids[0], 0));
+    run(&mut library, vec![]);
+    assert_eq!(library.grid_offset, 96.);
+    assert_eq!(library.grid_page_rows, 2);
+    library.select(Some(ids[5]));
+    run(&mut library, key(egui::Key::PageDown));
+    assert_eq!(library.selected(), Some(ids[15]));
+    // The grid scrolls to show all of row 3, and the page is whole again.
+    run(&mut library, vec![]);
+    assert!(library.grid_offset <= 3. * 193. && 4. * 193. <= library.grid_offset + 668.);
+    assert_eq!(library.grid_page_rows, 3);
+    run(&mut library, key(egui::Key::PageUp));
+    assert_eq!(library.selected(), Some(ids[0]));
+    Ok(())
+}
+
+/// Issue 808 (M3): a virtual copy removed while the catalog cannot be read again
+/// leaves what the Library shows and selects, as its id may be given to the next
+/// new photo.
+#[test]
+fn a_copy_removed_when_the_catalog_cannot_be_read_again_leaves_the_library() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let photos = dir.path().join("photos");
+    std::fs::create_dir(&photos)?;
+    image::RgbImage::new(8, 8).save(photos.join("a.jpg"))?;
+    let db = dir.path().join("test.rawmakase");
+    crate::catalog::Catalog::create(&db)?.add_folder(&photos)?;
+    let mut library = Library::load(&db, egui::Context::default())?;
+    let a = library.session.photos()[0].id;
+    let copy = library.create_virtual_copy(a)?.value;
+    assert!(library.is_selected(copy) && library.shown().contains(&copy));
+    library
+        .session
+        .catalog()
+        .db_for_tests()
+        .execute_batch("ALTER TABLE collections RENAME TO collections_gone")?;
+    let removed = library.remove_virtual_copy(copy)?;
+    assert!(removed.listed.is_err());
+    assert!(library.photo(copy).is_none());
+    assert!(!library.shown().contains(&copy));
+    assert!(!library.is_selected(copy));
+    Ok(())
+}
+
+/// When the catalog can't be read again after a change made through another
+/// connection, the Library shows no photo, folder or root, so none can be changed
+/// under an id that may now name another; collections and overrides stay as
+/// listed, and what background readers read before is dropped.
+#[test]
+fn a_failed_reread_after_a_change_leaves_nothing_to_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let photos = dir.path().join("photos");
+    std::fs::create_dir(&photos)?;
+    image::RgbImage::new(8, 8).save(photos.join("a.jpg"))?;
+    image::RgbImage::new(8, 8).save(photos.join("b.jpg"))?;
+    let db = dir.path().join("test.rawmakase");
+    let mut catalog = crate::catalog::Catalog::create(&db)?;
+    catalog.add_folder(&photos)?;
+    let a = catalog.photos()?[0].id;
+    let quick = catalog.quick_collection()?;
+    catalog.change_collection(quick, &[a], &[])?;
+    drop(catalog);
+    let mut library = Library::load(&db, egui::Context::default())?;
+    let folder = library.session.folders()[0].id;
+    library.filters.folder_scope = Some(HashSet::from([folder]));
+    library.selected_folders = folder_selection::FolderSelection::one("all");
+    assert_eq!(library.shown().len(), 2);
+    assert!(!library.session.roots().is_empty());
+    let ids = |l: &Library| {
+        l.session
+            .collections()
+            .iter()
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    let collections = ids(&library);
+    assert!(!collections.is_empty());
+    let overrides = library.session.overrides().clone();
+    let generation = library.session.generation();
+    library
+        .session
+        .catalog()
+        .db_for_tests()
+        .execute_batch("ALTER TABLE collections RENAME TO collections_gone")?;
+
+    assert!(library.reread_after(&[], &[]).is_err());
+    assert!(library.session.photos().is_empty());
+    assert!(library.session.folders().is_empty());
+    assert!(library.session.roots().is_empty());
+    assert!(library.session.collection_photos().is_empty());
+    assert!(library.session.previous_import().is_empty());
+    assert_eq!(ids(&library), collections);
+    assert_eq!(library.session.overrides(), &overrides);
+    assert_ne!(library.session.generation(), generation);
+    assert!(library.filters.folder_scope.is_none());
+    assert!(library.selected_folders.is_empty());
+    assert!(library.shown().is_empty());
+    assert!(library.photo(a).is_none());
+    Ok(())
+}
+
+/// A Loupe on the middle of three photos, `a`, `b` and `c`.
+fn loupe_on_middle() -> Result<(tempfile::TempDir, Library, [PhotoId; 3])> {
+    let directory = tempfile::tempdir()?;
+    let photos = directory.path().join("photos");
+    std::fs::create_dir(&photos)?;
+    for f in ["a.RAF", "b.RAF", "c.RAF"] {
+        std::fs::write(photos.join(f), b"synthetic raw")?;
+    }
+    let db = directory.path().join("photos.rawmakase");
+    Catalog::create(&db)?.add_folder(&photos)?;
+    let mut library = Library::load(&db, egui::Context::default())?;
+    library.wait_for_availability();
+    let id = |l: &Library, name: &str| {
+        l.session
+            .photos()
+            .iter()
+            .find(|p| p.filename == name)
+            .unwrap()
+            .id
+    };
+    let ids = [
+        id(&library, "a.RAF"),
+        id(&library, "b.RAF"),
+        id(&library, "c.RAF"),
+    ];
+    library.select(Some(ids[1]));
+    library.open_loupe();
+    Ok((directory, library, ids))
+}
+
+#[test]
+fn the_loupe_keeps_its_photo_moved_or_renamed() -> Result<()> {
+    let (_d, mut library, [_, b, _]) = loupe_on_middle()?;
+    library.reread_after(&[], &[b])?;
+    assert!(library.loupe_open());
+    assert_eq!(library.selected(), Some(b));
+    Ok(())
+}
+
+#[test]
+fn the_loupe_keeps_its_photo_said_removed_but_still_in_the_catalog() -> Result<()> {
+    // A file operation whose outcome is unknown forgets all its photos as if
+    // they were removed; one still in the catalog stays in the Loupe.
+    let (_d, mut library, [_, b, _]) = loupe_on_middle()?;
+    library.reread_after(&[b], &[])?;
+    assert!(library.loupe_open());
+    assert_eq!(library.selected(), Some(b));
+    Ok(())
+}
+
+/// A neighbour the Loupe prepared ahead and had not taken yet when its file
+/// was saved again is of the version before: dropped, and the new version
+/// shown when it is chosen.
+#[test]
+fn a_neighbour_prepared_before_a_save_is_not_shown() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let folder = directory.path().canonicalize()?.join("photos");
+    std::fs::create_dir(&folder)?;
+    image::RgbImage::from_pixel(300, 200, image::Rgb([200, 120, 40])).save(folder.join("a.jpg"))?;
+    image::RgbImage::from_pixel(300, 200, image::Rgb([40, 120, 200])).save(folder.join("b.jpg"))?;
+    let path = directory.path().join("library.rawmakase");
+    Catalog::create(&path)?.add_folder(&folder)?;
+    let ctx = egui::Context::default();
+    let mut library = Library::load(&path, ctx.clone())?;
+    library.wait_for_availability();
+    let id = |library: &Library, name: &str| {
+        library
+            .session
+            .photos()
+            .iter()
+            .find(|p| p.filename == name)
+            .unwrap()
+            .id
+    };
+    let (a, b) = (id(&library, "a.jpg"), id(&library, "b.jpg"));
+    library.select(Some(a));
+    library.open_loupe();
+    let frame = |library: &mut Library| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1200., 800.),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            library.grid(ui, &mut Default::default(), true, None, Default::default());
+        });
+        output.textures_delta.clear();
+    };
+    frame(&mut library);
+    library.loupe.wait(&ctx);
+    // b is prepared ahead; its result comes in, not taken by a frame yet.
+    frame(&mut library);
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    // b saved again, upright now.
+    let b_path = folder.join("b.jpg");
+    image::RgbImage::from_pixel(200, 300, image::Rgb([40, 120, 200])).save(&b_path)?;
+    library.file_rewritten(&b_path);
+    library.select(Some(b));
+    frame(&mut library);
+    library.loupe.wait(&ctx);
+    frame(&mut library);
+    let [w, h] = library.loupe.texture_size().expect("shown");
+    assert!(h > w, "the version saved, upright: {w} × {h}");
+    Ok(())
+}
+/// Read Metadata from Files gives a photo without a location the one its
+/// camera's EXIF has, keeps a location the user removed, and Undo takes it
+/// back with the rest.
+#[test]
+fn read_metadata_from_files_fills_the_cameras_gps() -> Result<()> {
+    use crate::metadata::Location;
+    let (dir, mut library) = library_of(&["a.tif", "b.tif", "c.tif"])?;
+    let tiff = crate::exif::gps_fixture::tiff(&crate::exif::gps_fixture::coordinates(
+        "N",
+        [(40, 1), (42, 1), (5363, 100)],
+        "W",
+        [(73, 1), (59, 1), (5480, 100)],
+    ));
+    for name in ["a.tif", "b.tif", "c.tif"] {
+        std::fs::write(dir.path().join("photos").join(name), &tiff)?;
+    }
+    // A sidecar that can't be read may hold a location: none is guessed.
+    std::fs::write(dir.path().join("photos/c.tif.xmp"), b"<x:xmpmeta><rdf:RDF>")?;
+    let id = |library: &Library, name: &str| {
+        library
+            .session
+            .photos()
+            .iter()
+            .find(|p| p.filename == name)
+            .unwrap()
+            .id
+    };
+    let (a, b, c) = (
+        id(&library, "a.tif"),
+        id(&library, "b.tif"),
+        id(&library, "c.tif"),
+    );
+    library
+        .session
+        .catalog_mut_for_tests()
+        .clear_location(&[b])?;
+    library.read_metadata_from_files(&[a, b, c])?;
+    while library.reread.is_some() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        library.poll_reread();
+    }
+    let location =
+        |library: &Library, id| library.session.catalog().descriptive(id).unwrap().location;
+    assert!(
+        matches!(location(&library, a), Some(Location::At { lat, lon, .. })
+            if (lat - 40.7148972).abs() < 1e-6 && (lon + 73.9985556).abs() < 1e-6)
+    );
+    assert_eq!(location(&library, b), Some(Location::Cleared));
+    assert_eq!(location(&library, c), None);
+    let done = library.take_descriptive_done();
+    assert_eq!(done.len(), 1);
+    library.restore_descriptive(&done[0].before, &done[0].after, &done[0].ratings_before)?;
+    assert_eq!(location(&library, a), None);
+    Ok(())
+}
+
+/// Folders `keys` of root 42, chosen in the Folders panel as Cmd-clicks
+/// choose them.
+fn several_chosen(keys: &[&str]) -> folder_selection::FolderSelection {
+    use super::folder_selection::Click;
+    let mut selected = folder_selection::FolderSelection::default();
+    for key in keys {
+        selected.click(&format!("root:42/{key}"), Click::Toggle, &[]);
+    }
+    selected
+}
+/// A folder of several chosen, dragged, takes them all: dropped where
+/// every one can go, never where one already is, and the pointer says how
+/// many go.
+#[test]
+fn a_folder_of_several_chosen_drags_them_all() {
+    use crate::catalog::FolderId;
+    let ctx = egui::Context::default();
+    let node = |logical: &str, id: u32| FolderNode {
+        key: format!("root:42/{logical}"),
+        name: logical.rsplit('/').next().unwrap().into(),
+        in_root: RootId(42),
+        logical: logical.into(),
+        folder: Some(FolderId(id as _)),
+        ..Default::default()
+    };
+    let (day1, y2025, y2023) = (node("2024/day1", 1), node("2025", 2), node("2023", 3));
+    let selected = several_chosen(&["2024/day1", "2023/day3"]);
+    let mut expanded = HashSet::new();
+    let mut frame = |events: Vec<egui::Event>| {
+        let mut actions = Vec::new();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(360., 240.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                for n in [&day1, &y2025, &y2023] {
+                    actions.push(folder_tree_row(ui, n, 0, &mut expanded, &selected, true));
+                }
+            },
+        );
+        output.textures_delta.clear();
+        let texts: Vec<String> = output
+            .shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        (actions, texts)
+    };
+    let press = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (row1, row2, row3) = (
+        egui::pos2(120., 11.),
+        egui::pos2(120., 33.),
+        egui::pos2(120., 55.),
+    );
+    frame(vec![]);
+    frame(vec![egui::Event::PointerMoved(row1), press(row1, true)]);
+    frame(vec![egui::Event::PointerMoved(row1 + Vec2::new(0., 12.))]);
+    let (_, texts) = frame(vec![egui::Event::PointerMoved(row2)]);
+    assert!(texts.iter().any(|t| t == "2 folders"), "{texts:?}");
+    let (actions, _) = frame(vec![press(row2, false)]);
+    let dropped = actions.into_iter().flatten().find_map(|a| match a {
+        TreeAction::DropFolders {
+            folders,
+            to_root,
+            to,
+        } => Some((folders, to_root, to)),
+        _ => None,
+    });
+    assert_eq!(
+        dropped,
+        Some((
+            vec![
+                (RootId(42), "2023/day3".to_string()),
+                (RootId(42), "2024/day1".to_string())
+            ],
+            RootId(42),
+            "2025".to_string()
+        ))
+    );
+    // Onto the folder one of them is in: no drop.
+    frame(vec![egui::Event::PointerMoved(row1), press(row1, true)]);
+    frame(vec![egui::Event::PointerMoved(row1 + Vec2::new(0., 12.))]);
+    frame(vec![egui::Event::PointerMoved(row3)]);
+    let (actions, _) = frame(vec![press(row3, false)]);
+    assert!(!actions.into_iter().flatten().any(|a| matches!(
+        a,
+        TreeAction::DropFolders { .. } | TreeAction::DropFolder { .. }
+    )));
+}
+/// The menu of a folder of several chosen moves them all; of a folder not
+/// among them, that folder alone.
+#[test]
+fn a_folder_of_several_chosen_offers_to_move_them_all() {
+    use crate::catalog::FolderId;
+    let node = |logical: &str| FolderNode {
+        key: format!("root:42/{logical}"),
+        name: logical.rsplit('/').next().unwrap().into(),
+        in_root: RootId(42),
+        logical: logical.into(),
+        folder: Some(FolderId(1)),
+        ids: [FolderId(1)].into_iter().collect(),
+        ..Default::default()
+    };
+    let selected = several_chosen(&["2024/day1", "2024/day2", "2023/day3"]);
+    let (labels, action) = tree_menu_in(&node("2024/day2"), "Move 3 Folders…", true, &selected);
+    assert!(!labels.iter().any(|l| l == "Move Folder…"), "{labels:?}");
+    match action {
+        Some(TreeAction::MoveFolders { folders }) => assert_eq!(
+            folders,
+            [
+                (RootId(42), "2023/day3".to_string()),
+                (RootId(42), "2024/day1".to_string()),
+                (RootId(42), "2024/day2".to_string())
+            ]
+        ),
+        _ => panic!("not asked where they go: {labels:?}"),
+    }
+    let (labels, action) = tree_menu_in(&node("2025"), "Move Folder…", true, &selected);
+    assert!(
+        matches!(&action, Some(TreeAction::MoveFolder { logical, .. }) if logical == "2025"),
+        "{labels:?}"
+    );
+}
+/// A folder dragged onto a drive's row lights it and is dropped there, to
+/// go beside its root folders; a root folder dragged there isn't taken.
+#[test]
+fn a_folder_dragged_onto_a_drive_row_is_dropped_there() {
+    use crate::catalog::FolderId;
+    let ctx = egui::Context::default();
+    let node = |logical: &str, root: Option<RootId>| FolderNode {
+        key: match logical {
+            "" => "root:42".into(),
+            l => format!("root:42/{l}"),
+        },
+        name: logical.rsplit('/').next().unwrap_or("Lightroom").into(),
+        in_root: RootId(42),
+        root,
+        logical: logical.into(),
+        folder: Some(FolderId(1)),
+        ..Default::default()
+    };
+    let drive = crate::platform::volume::Volume {
+        name: "Images".into(),
+        mount: Some("/Volumes/Images".into()),
+        id: None,
+    };
+    let selected = folder_selection::FolderSelection::default();
+    let mut expanded = HashSet::new();
+    let mut run = |source: &FolderNode, events: Vec<egui::Event>| {
+        let mut dropped = None;
+        let mut lit = false;
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(360., 240.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let takes = |d: &DraggedFolder| d.folders.iter().all(|(_, f)| !f.is_empty());
+                let row = volumes::volume_row(ui, &drive, Some(true), None, 3, true, &takes);
+                lit = row
+                    .dnd_hover_payload::<DraggedFolder>()
+                    .is_some_and(|d| takes(&d));
+                if let Some(d) = tree::released::<DraggedFolder>(&row)
+                    && takes(&d)
+                {
+                    dropped = Some(d.folders.clone());
+                }
+                folder_tree_row(ui, source, 0, &mut expanded, &selected, true);
+            },
+        );
+        output.textures_delta.clear();
+        (dropped, lit)
+    };
+    let press = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let (drive_at, row_at) = (egui::pos2(120., 14.), egui::pos2(120., 39.));
+    let day = node("2022", None);
+    run(&day, vec![]);
+    run(
+        &day,
+        vec![egui::Event::PointerMoved(row_at), press(row_at, true)],
+    );
+    run(
+        &day,
+        vec![egui::Event::PointerMoved(row_at - Vec2::new(0., 12.))],
+    );
+    let (_, lit) = run(&day, vec![egui::Event::PointerMoved(drive_at)]);
+    assert!(lit, "the drive row is lit");
+    let (dropped, _) = run(&day, vec![press(drive_at, false)]);
+    assert_eq!(dropped, Some(vec![(RootId(42), "2022".to_string())]));
+    // A root folder isn't taken there.
+    let root = node("", Some(RootId(42)));
+    run(
+        &root,
+        vec![egui::Event::PointerMoved(row_at), press(row_at, true)],
+    );
+    run(
+        &root,
+        vec![egui::Event::PointerMoved(row_at - Vec2::new(0., 12.))],
+    );
+    let (_, lit) = run(&root, vec![egui::Event::PointerMoved(drive_at)]);
+    assert!(!lit);
+    let (dropped, _) = run(&root, vec![press(drive_at, false)]);
+    assert_eq!(dropped, None);
+}
+
+/// Where folders dropped on a drive go: the folder its root folders are in,
+/// never above the drive's top, nor inside a root.
+#[test]
+fn folders_dropped_on_a_drive_go_beside_its_root_folders() {
+    let images = crate::platform::volume::Volume {
+        name: "Images".into(),
+        mount: Some("/Volumes/Images".into()),
+        id: None,
+    };
+    let p = |s: &str| PathBuf::from(s);
+    let at = |roots: &[&str]| {
+        volumes::beside_roots(&images, &roots.iter().map(|r| p(r)).collect::<Vec<_>>())
+    };
+    assert_eq!(
+        at(&["/Volumes/Images/2023", "/Volumes/Images/Lightroom"]),
+        Some(p("/Volumes/Images"))
+    );
+    // Deeper than the drive's top: beside them, where they are.
+    assert_eq!(
+        at(&["/Volumes/Images/Photos/2023", "/Volumes/Images/Photos/2024"]),
+        Some(p("/Volumes/Images/Photos"))
+    );
+    assert_eq!(
+        at(&[
+            "/Volumes/Images/Photos/2023",
+            "/Volumes/Images/Archive/old/2019"
+        ]),
+        Some(p("/Volumes/Images"))
+    );
+    // A root that is the whole drive holds everything on it.
+    assert_eq!(at(&["/Volumes/Images"]), None);
+    assert_eq!(at(&["/Volumes/Images", "/Volumes/Images/2023"]), None);
+    let startup = crate::platform::volume::Volume {
+        name: "Macintosh HD".into(),
+        mount: None,
+        id: None,
+    };
+    assert_eq!(
+        volumes::beside_roots(&startup, &[p("/Users/me/Pictures/2023")]),
+        Some(p("/Users/me/Pictures"))
+    );
+    assert_eq!(volumes::beside_roots(&startup, &[p("/Photos")]), None);
+}
+
+/// A Windows drive's root folders, kept canonical with `\\?\`, go beside
+/// them on the drive its letter names, however each path is written.
+#[cfg(windows)]
+#[test]
+fn folders_dropped_on_a_windows_drive_go_beside_its_canonical_root_folders() {
+    let d = crate::platform::volume::Volume {
+        name: "Images (D:)".into(),
+        mount: Some(r"D:\".into()),
+        id: Some("1234-ABCD".into()),
+    };
+    let p = |s: &str| PathBuf::from(s);
+    let at =
+        |roots: &[&str]| volumes::beside_roots(&d, &roots.iter().map(|r| p(r)).collect::<Vec<_>>());
+    assert_eq!(at(&[r"\\?\D:\Photos\2023"]), Some(p(r"D:\Photos")));
+    assert_eq!(
+        at(&[r"\\?\D:\Photos\2023", r"D:\Photos\2024"]),
+        Some(p(r"D:\Photos"))
+    );
+    // Not on another drive, nor above a root that is the whole drive.
+    assert_eq!(at(&[r"\\?\E:\Photos\2023"]), None);
+    assert_eq!(at(&[r"\\?\D:\"]), None);
+}
+
+/// Windows' system drive is its startup disk: nothing goes into its top,
+/// nor into `C:\Users` beside the folders of several users.
+#[cfg(windows)]
+#[test]
+fn folders_dropped_on_the_windows_system_drive_go_two_folders_down() {
+    let c = crate::platform::volume::Volume {
+        name: "Windows (C:)".into(),
+        mount: Some(r"C:\".into()),
+        id: Some("1234-ABCD".into()),
+    };
+    let p = |s: &str| PathBuf::from(s);
+    let at =
+        |roots: &[&str]| volumes::beside_roots(&c, &roots.iter().map(|r| p(r)).collect::<Vec<_>>());
+    assert_eq!(at(&[r"\\?\C:\Photos"]), None);
+    assert_eq!(
+        at(&[r"C:\Users\a\Pictures\2023", r"C:\Users\b\Pictures\2024"]),
+        None
+    );
+    assert_eq!(
+        at(&[r"\\?\C:\Users\me\Pictures\2023"]),
+        Some(p(r"C:\Users\me\Pictures"))
+    );
+}
+
+/// A drive row lit as a folder is dragged over it, for `RAWMAKASE_UI_SHOTS`
+/// ([`crate::app::ui::shots`]): the drive "Images" with its root folders,
+/// and Lightroom's `2022` being dragged onto it.
+#[test]
+fn shots_of_a_folder_dragged_onto_a_drive() {
+    if std::env::var_os("RAWMAKASE_UI_SHOTS").is_none() {
+        return;
+    }
+    let node = |key: &str, name: &str, logical: &str, root: Option<RootId>| FolderNode {
+        key: key.into(),
+        name: name.into(),
+        in_root: RootId(1),
+        root,
+        logical: logical.into(),
+        count: 120,
+        own_count: 120,
+        ..Default::default()
+    };
+    let images = crate::platform::volume::Volume {
+        name: "Images".into(),
+        mount: Some("/Volumes/Images".into()),
+        id: None,
+    };
+    let mut lightroom = node("root:4", "Lightroom", "", Some(RootId(4)));
+    for year in ["2022", "2024", "2025", "2026"] {
+        lightroom.children.insert(
+            year.into(),
+            node(&format!("root:4/{year}"), year, year, None),
+        );
+    }
+    let roots = [
+        node("root:1", "2023", "", Some(RootId(1))),
+        node("root:2", "2024", "", Some(RootId(2))),
+        node("root:3", "2025", "", Some(RootId(3))),
+        lightroom,
+    ];
+    let selected = folder_selection::FolderSelection::default();
+    crate::app::ui::shots::shot_hovering(
+        "drive-row-folder-dropped",
+        Vec2::new(320., 260.),
+        Some(egui::pos2(150., 22.)),
+        |_, ctx| {
+            egui::DragAndDrop::set_payload(
+                ctx,
+                DraggedFolder {
+                    folders: vec![(RootId(4), "2022".into())],
+                    name: "2022".into(),
+                },
+            );
+        },
+        move |_, ctx| {
+            let mut expanded: HashSet<String> = ["root:4".to_string()].into();
+            crate::app::ui::shots::panel(ctx, 300., |ui| {
+                let takes = |_: &DraggedFolder| true;
+                volumes::volume_row(
+                    ui,
+                    &images,
+                    Some(true),
+                    Some((1_743_000_000_000, 4_000_000_000_000)),
+                    480,
+                    true,
+                    &takes,
+                );
+                for root in &roots {
+                    folder_tree_row(ui, root, 0, &mut expanded, &selected, true);
+                }
+            });
+        },
+    );
+}
+
+#[test]
+fn file_type_filter_limits_metadata_counts_to_the_photos_it_shows() -> Result<()> {
+    use super::facets::Attribute;
+    let (_directory, mut library) = library_of(&["a.RAF", "b.JPG"])?;
+    for file_type in [FileType::Raw, FileType::Jpeg] {
+        library.filters.file_type = file_type;
+        library.filter();
+        assert_eq!(library.visible.len(), 1);
+        assert_eq!(library.metadata_total(Attribute::FileType), 1);
+    }
+    library.filters.clear_bar();
+    library.filter();
+    assert_eq!(library.metadata_total(Attribute::FileType), 2);
     Ok(())
 }

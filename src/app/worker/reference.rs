@@ -13,6 +13,7 @@ use crate::{
     photo::Opened,
 };
 use eframe::egui;
+use rawmakase_cancel::Cancel;
 use std::{
     path::PathBuf,
     sync::{
@@ -51,6 +52,7 @@ pub(in crate::app) fn reference_loader(
     tx: Sender<Event>,
     ctx: egui::Context,
     cache: DecodeCache,
+    libraries: crate::libraries::Libraries,
 ) -> Latest<ReferenceJob> {
     Latest::new(move |job: ReferenceJob| {
         let ticket = job.ticket;
@@ -61,7 +63,7 @@ pub(in crate::app) fn reference_loader(
             }
         };
         let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            develop(&job, &cache, |image| reply(Ok(Box::new(image))))
+            develop(&job, &cache, &libraries, |image| reply(Ok(Box::new(image))))
         }));
         match loaded {
             Ok(Ok(())) => {}
@@ -78,25 +80,38 @@ pub(in crate::app) fn reference_loader(
 fn develop(
     job: &ReferenceJob,
     cache: &DecodeCache,
+    libraries: &crate::libraries::Libraries,
     mut ready: impl FnMut(ReferenceImage),
 ) -> anyhow::Result<()> {
-    let raw = match crate::photo::open_source(&job.path, &job.cancel)? {
-        Opened::Raw(raw) => raw,
-        // A JPEG, PNG or TIFF opens at full size: nothing to cache or refine.
-        Opened::Rendered(image) => {
-            let recipe =
-                EditSource::recipe(Some(&job.edit), &image.metadata, &job.path, &job.cancel)?;
-            if !job.cancel.load(Ordering::Relaxed) {
-                ready(ReferenceImage {
-                    image: Arc::new(image),
-                    recipe,
-                    resolution: Resolution::Full,
-                });
+    let raw =
+        match crate::photo::open_source(&job.path, &libraries.lenses, Cancel::new(&job.cancel))? {
+            Opened::Raw(raw) => raw,
+            // A JPEG, PNG or TIFF opens at full size: nothing to cache or refine.
+            Opened::Rendered(image) => {
+                let recipe = EditSource::recipe(
+                    Some(&job.edit),
+                    &image.metadata,
+                    &job.path,
+                    libraries,
+                    Cancel::new(&job.cancel),
+                )?;
+                if !job.cancel.load(Ordering::Relaxed) {
+                    ready(ReferenceImage {
+                        image: Arc::new(image),
+                        recipe,
+                        resolution: Resolution::Full,
+                    });
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-    };
-    let recipe = EditSource::recipe(Some(&job.edit), &raw.metadata, &job.path, &job.cancel)?;
+        };
+    let recipe = EditSource::recipe(
+        Some(&job.edit),
+        &raw.metadata,
+        &job.path,
+        libraries,
+        Cancel::new(&job.cancel),
+    )?;
     let full_size = FullSize::with_cache(&job.path, job.demosaic, cache.clone());
     if let Some(image) = full_size.cached(&raw.metadata) {
         // Closed before the reference is ready: Windows refuses to rename or
@@ -109,7 +124,7 @@ fn develop(
         });
         return Ok(());
     }
-    let half = raw.develop(camera_data::Decode::Half, &job.cancel)?;
+    let half = raw.develop(camera_data::Decode::Half, Cancel::new(&job.cancel))?;
     if job.cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
@@ -118,12 +133,12 @@ fn develop(
         recipe: recipe.clone(),
         resolution: Resolution::Half,
     });
-    let opened = crate::photo::open(&job.path)?;
-    let full = Arc::new(full_size.decode(opened, DecodePolicy::Show, &job.cancel)?);
+    let opened = crate::photo::open(&job.path, &libraries.lenses)?;
+    let full = Arc::new(full_size.decode(opened, DecodePolicy::Show, Cancel::new(&job.cancel))?);
     if job.cancel.load(Ordering::Relaxed) {
         return Ok(());
     }
-    full_size.store(&full, &job.cancel);
+    full_size.store(&full, Cancel::new(&job.cancel));
     ready(ReferenceImage {
         image: full,
         recipe,
@@ -143,8 +158,8 @@ mod tests {
         let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/corpus/charts/synthetic-d65.dng");
         let dir = tempfile::tempdir()?;
-        let cache = DecodeCache::new(dir.path().to_path_buf(), u64::MAX);
-        let key = |demosaic| DecodeCache::key(&chart, demosaic);
+        let cache = DecodeCache::new(dir.path().to_path_buf(), u64::MAX, "test");
+        let key = |demosaic| cache.key(&chart, demosaic);
         let job = |demosaic| ReferenceJob {
             ticket: 1,
             path: chart.clone(),
@@ -154,7 +169,12 @@ mod tests {
         };
         let develop_stages = |job: &ReferenceJob| -> anyhow::Result<Vec<Resolution>> {
             let mut stages = Vec::new();
-            develop(job, &cache, |image| stages.push(image.resolution))?;
+            develop(
+                job,
+                &cache,
+                &crate::libraries::Libraries::default(),
+                |image| stages.push(image.resolution),
+            )?;
             Ok(stages)
         };
 
@@ -180,7 +200,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("photo.dng");
         std::fs::copy(chart, &path)?;
-        let cache = DecodeCache::new(dir.path().join("cache"), u64::MAX);
+        let cache = DecodeCache::new(dir.path().join("cache"), u64::MAX, "test");
         let job = ReferenceJob {
             ticket: 1,
             path: path.clone(),
@@ -192,13 +212,19 @@ mod tests {
         // Developed, then opened from the cache.
         for _ in 0..2 {
             let mut renamed = Vec::new();
-            develop(&job, &cache, |image| {
-                if image.resolution == Resolution::Full {
-                    renamed.push(
-                        std::fs::rename(&path, &away).and_then(|()| std::fs::rename(&away, &path)),
-                    );
-                }
-            })?;
+            develop(
+                &job,
+                &cache,
+                &crate::libraries::Libraries::default(),
+                |image| {
+                    if image.resolution == Resolution::Full {
+                        renamed.push(
+                            std::fs::rename(&path, &away)
+                                .and_then(|()| std::fs::rename(&away, &path)),
+                        );
+                    }
+                },
+            )?;
             assert_eq!(renamed.len(), 1);
             renamed.pop().unwrap()?;
         }
@@ -212,7 +238,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("photo.jpg");
         image::RgbImage::from_pixel(12, 8, image::Rgb([90, 120, 150])).save(&path)?;
-        let cache = DecodeCache::new(dir.path().join("cache"), u64::MAX);
+        let cache = DecodeCache::new(dir.path().join("cache"), u64::MAX, "test");
         let job = ReferenceJob {
             ticket: 1,
             path,
@@ -221,7 +247,12 @@ mod tests {
             demosaic: Demosaic::default(),
         };
         let mut images = Vec::new();
-        develop(&job, &cache, |image| images.push(image))?;
+        develop(
+            &job,
+            &cache,
+            &crate::libraries::Libraries::default(),
+            |image| images.push(image),
+        )?;
         let [image] = &images[..] else {
             panic!("{} stages", images.len());
         };

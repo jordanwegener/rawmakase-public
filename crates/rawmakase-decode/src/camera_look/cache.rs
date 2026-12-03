@@ -1,5 +1,5 @@
 //! The fit cache: what fitting a photo's default look gave (the profile, or why
-//! none), so a photo without colour data is fitted once per file and build rather
+//! none), so a photo without color data is fitted once per file and build rather
 //! than on every open, preview and export. Beside the decode cache, in
 //! `camera-look/`; an entry is small (a carried profile, about 100 KB) and only
 //! such photos have one.
@@ -18,14 +18,13 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FitKey(String);
 impl FitKey {
-    pub fn of(path: &Path) -> anyhow::Result<Self> {
+    /// The key of the file at `path` as the build `build` fits it.
+    fn of(path: &Path, build: &str) -> anyhow::Result<Self> {
         let id = crate::storage::Identity::read(path)?;
-        Ok(Self(format!(
-            "{}-{}-{}-v{FIT_VERSION}-{}",
-            id.prefix_hash,
-            id.size,
-            id.modified_ns,
-            crate::decode_cache::build_identity()
+        Ok(Self(crate::decode_cache::source_key(
+            &id,
+            format_args!("v{FIT_VERSION}"),
+            build,
         )))
     }
     fn file(&self, dir: &Path) -> PathBuf {
@@ -47,9 +46,43 @@ struct Entry {
     refusal: Option<String>,
 }
 
-/// The cache's folder.
-pub fn dir() -> PathBuf {
-    crate::decode_cache::cache_dir().join("camera-look")
+/// Where fits are kept, and the build they are filed under: `camera-look` in
+/// the cache folder the context gives, keyed by its build id. Without a folder
+/// nothing is kept, and each photo is fitted each time it is opened.
+#[derive(Clone, Debug)]
+pub struct FitCache {
+    dir: Option<PathBuf>,
+    build: String,
+}
+impl FitCache {
+    /// Fits in `camera-look` of the cache folder `cache`, made by `build`.
+    pub fn under(cache: &Path, build: &str) -> Self {
+        Self {
+            dir: Some(cache.join("camera-look")),
+            build: build.into(),
+        }
+    }
+    /// No cache: nothing is kept.
+    pub fn none() -> Self {
+        Self {
+            dir: None,
+            build: String::new(),
+        }
+    }
+    /// The folder fits are kept in, if any.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+    /// The key of the file at `path` as this cache files its fit.
+    pub fn key(&self, path: &Path) -> anyhow::Result<FitKey> {
+        FitKey::of(path, &self.build)
+    }
+}
+impl Default for FitCache {
+    /// [`FitCache::none`].
+    fn default() -> Self {
+        Self::none()
+    }
 }
 
 /// The result stored under `key` in `dir`, checked as a carried profile is: none
@@ -95,6 +128,23 @@ pub(super) fn store(
 mod tests {
     use super::*;
 
+    /// A fit is filed under the file's identity, the fit's version and the build, in
+    /// the form the fits already on disk have.
+    #[test]
+    fn a_fit_key_keeps_its_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.raw");
+        std::fs::write(&photo, b"one").unwrap();
+        let id = crate::storage::Identity::read(&photo).unwrap();
+        assert_eq!(
+            FitKey::of(&photo, "1234-5678").unwrap().0,
+            format!(
+                "{}-{}-{}-v{FIT_VERSION}-{}",
+                id.prefix_hash, id.size, id.modified_ns, "1234-5678"
+            )
+        );
+    }
+
     #[test]
     fn a_stored_fit_is_found_only_under_its_key() {
         let dir = tempfile::tempdir().unwrap();
@@ -112,14 +162,14 @@ mod tests {
         )
         .unwrap();
         let cache = dir.path().join("cache");
-        let key = FitKey::of(&photo).unwrap();
+        let key = FitKey::of(&photo, "test").unwrap();
         assert!(load(&cache, &key, &m).is_none());
         store(&cache, &key, &Ok(p.clone())).unwrap();
         assert_eq!(load(&cache, &key, &m), Some(Ok(p)));
         // A refusal is kept too, so it isn't fitted again.
         let other = dir.path().join("b.raw");
         std::fs::write(&other, b"two").unwrap();
-        let refused = FitKey::of(&other).unwrap();
+        let refused = FitKey::of(&other, "test").unwrap();
         store(&cache, &refused, &Err("No embedded preview".into())).unwrap();
         assert_eq!(
             load(&cache, &refused, &m),
@@ -127,7 +177,7 @@ mod tests {
         );
         // The file replaced: another key, nothing found.
         std::fs::write(&photo, b"changed contents").unwrap();
-        assert!(load(&cache, &FitKey::of(&photo).unwrap(), &m).is_none());
+        assert!(load(&cache, &FitKey::of(&photo, "test").unwrap(), &m).is_none());
         // A cache that can't be written to leaves the result unstored.
         let blocked = dir.path().join("file");
         std::fs::write(&blocked, b"").unwrap();

@@ -9,7 +9,7 @@ use anyhow::Result;
 impl Catalog {
     /// Photo `id`'s edit as stored.
     pub fn edit_record(&self, id: PhotoId) -> Result<EditRecord> {
-        edit_record(&self.db, id)
+        edit_record(&self.db, id, &self.assets)
     }
     /// The records of `ids`, in order, read in one transaction: one consistent
     /// state of the catalog however many photos there are.
@@ -29,7 +29,7 @@ impl Catalog {
                         &[&id],
                     )?;
                     Ok(PhotoRecord {
-                        edit: edit_record(snapshot, id)?,
+                        edit: edit_record(snapshot, id, &self.assets)?,
                         descriptive: super::descriptive::read(snapshot, id)?,
                         keywords: super::descriptive::keywords(snapshot, id)?,
                         rating: rated.rating,
@@ -42,8 +42,12 @@ impl Catalog {
     }
 }
 
-/// Photo `id`'s edit as stored.
-fn edit_record(db: &impl Reads, id: PhotoId) -> Result<EditRecord> {
+/// Photo `id`'s edit as stored, resolving its references through `assets`.
+fn edit_record(
+    db: &impl Reads,
+    id: PhotoId,
+    assets: &crate::storage::recipe_assets::SharedSource,
+) -> Result<EditRecord> {
     row! {
         struct Columns {
             recipe: Option<String>,
@@ -62,6 +66,7 @@ fn edit_record(db: &impl Reads, id: PhotoId) -> Result<EditRecord> {
         identity: columns.identity,
         local: super::edits::local_text(db, id)?,
         lightroom: columns.lightroom,
+        assets: assets.clone(),
     })
 }
 
@@ -131,7 +136,7 @@ mod tests {
     fn a_saved_edit_comes_first_then_lightroom_then_the_defaults() -> Result<()> {
         let (_d, mut c, photos) = catalog()?;
         let metadata = chart_metadata();
-        let (profiles, _) = crate::camera_profiles::installed(&metadata);
+        let (profiles, _) = crate::camera_profiles::ProfileLibrary::none().installed(&metadata);
         let defaults = crate::raw_defaults::brighter_defaults();
         let resolve_photo = |c: &Catalog, (id, path): &(PhotoId, std::path::PathBuf)| {
             resolve(&c.edit_record(*id)?, path, &metadata, &profiles, &defaults)
@@ -157,11 +162,13 @@ mod tests {
         let export = ExportOptions {
             quality: 80,
             max_edge: 0,
+            ..Default::default()
         };
         let (a, b, unedited) = (&photos[0], &photos[1], &photos[2]);
         c.save_edit(
             a.0,
             &a.1,
+            &crate::storage::Identity::read(&a.1)?,
             &saved,
             &export,
             super::super::HistoryUpdate::Keep,
@@ -198,11 +205,187 @@ mod tests {
         Ok(())
     }
 
+    /// A source chosen once ([`crate::edits::Start`]) and resolved later gives what
+    /// [`resolve`] gives; the sources only previews and Develop use keep their own
+    /// rules.
+    #[test]
+    fn a_captured_start_resolves_as_resolve_does() -> Result<()> {
+        use crate::edits::Start;
+        use std::sync::Arc;
+        let (_d, mut c, photos) = catalog()?;
+        let metadata = chart_metadata();
+        let (profiles, _) = crate::camera_profiles::ProfileLibrary::none().installed(&metadata);
+        let defaults = Arc::new(crate::raw_defaults::brighter_defaults());
+        let (a, b, unedited) = (&photos[0], &photos[1], &photos[2]);
+        let mut saved = Recipe::with_profiles(&metadata, &profiles);
+        saved.exposure = 0.4;
+        c.save_edit(
+            a.0,
+            &a.1,
+            &crate::storage::Identity::read(&a.1)?,
+            &saved,
+            &ExportOptions::default(),
+            super::super::HistoryUpdate::Keep,
+        )?;
+        set_lightroom(&c, b.0, "s = { Exposure2012 = 0.25 }")?;
+        set_lightroom(&c, unedited.0, "")?;
+        for (photo, origin) in [
+            (a, Origin::Saved),
+            (b, Origin::Lightroom),
+            (unedited, Origin::Defaults),
+        ] {
+            let record = c.edit_record(photo.0)?;
+            let start = Start::capture(&record, &photo.1, defaults.clone())?;
+            let later = start.resolve(&metadata, &profiles)?;
+            let now = resolve(&record, &photo.1, &metadata, &profiles, &defaults)?;
+            assert_eq!(
+                (
+                    later.origin,
+                    &later.recipe,
+                    later.export.quality,
+                    &later.warnings
+                ),
+                (origin, &now.recipe, now.export.quality, &now.warnings)
+            );
+        }
+        // An unreadable Lightroom edit is an error either way; only `resolve` says
+        // whose it is.
+        set_lightroom(&c, b.0, "not Lightroom")?;
+        let record = c.edit_record(b.0)?;
+        let later = Start::capture(&record, &b.1, defaults.clone())?
+            .resolve(&metadata, &profiles)
+            .unwrap_err();
+        let now = resolve(&record, &b.1, &metadata, &profiles, &defaults).unwrap_err();
+        assert!(!format!("{later:#}").contains("Its Lightroom edit can't be read"));
+        assert!(format!("{now:#}").starts_with("Its Lightroom edit can't be read"));
+        // A preview's recipe is read as it is, not validated, and Adobe Default
+        // ignores the defaults.
+        let mut out_of_bounds = saved.clone();
+        out_of_bounds.exposure = 99.;
+        assert!(out_of_bounds.validate().is_err());
+        assert_eq!(
+            Start::Recipe(std::sync::Arc::new(out_of_bounds.clone()))
+                .resolve(&metadata, &profiles)?
+                .recipe,
+            out_of_bounds
+        );
+        let adobe = Start::AdobeDefault.resolve(&metadata, &profiles)?;
+        assert_eq!(
+            (adobe.origin, adobe.recipe),
+            (
+                Origin::Defaults,
+                Recipe::with_profiles(&metadata, &profiles)
+            )
+        );
+        Ok(())
+    }
+
+    /// Issue #870: a file whose modification time alone changed, as a cloud
+    /// mount or `touch` can leave it, keeps its edit and takes saves; one whose
+    /// bytes changed stays protected.
+    #[test]
+    fn a_new_modification_time_alone_keeps_the_edit_and_its_saves() -> Result<()> {
+        use crate::storage::Identity;
+        let (_d, mut c, photos) = catalog()?;
+        let (id, path) = &photos[0];
+        let opened = Identity::read(path)?;
+        let mut edit = Recipe {
+            exposure: 0.1,
+            ..Default::default()
+        };
+        let save = |c: &mut Catalog, source: &Identity, edit: &Recipe| {
+            c.save_edit(
+                *id,
+                path,
+                source,
+                edit,
+                &ExportOptions::default(),
+                super::super::HistoryUpdate::Keep,
+            )
+        };
+        save(&mut c, &opened, &edit)?;
+
+        let file = std::fs::File::options().write(true).open(path)?;
+        let modified = file.metadata()?.modified()?;
+        file.set_modified(modified + std::time::Duration::from_secs(2))?;
+        drop(file);
+        let touched = Identity::read(path)?;
+        assert_ne!(touched, opened);
+        assert_eq!(c.load_edit(*id, path)?.unwrap().recipe, edit);
+        // The editor still holds the identity read when the photo was opened.
+        edit.exposure = 0.2;
+        save(&mut c, &opened, &edit)?;
+        assert_eq!(c.load_edit(*id, path)?.unwrap().recipe, edit);
+        // The saved edit now names the file as it is.
+        let stored: Identity = serde_json::from_str(&c.edit_record(*id)?.identity.expect("saved"))?;
+        assert_eq!(stored, touched);
+
+        // Same size, other bytes: another photo, never given this edit.
+        let mut bytes = std::fs::read(path)?;
+        bytes[16] ^= 0xff;
+        std::fs::write(path, bytes)?;
+        let error = format!("{:#}", c.load_edit(*id, path).unwrap_err());
+        assert!(error.contains("protected"), "{error}");
+        assert!(save(&mut c, &opened, &edit).is_err());
+        assert!(save(&mut c, &Identity::read(path)?, &edit).is_err());
+        Ok(())
+    }
+
+    /// Issue #1426: an edit row whose Point Color swatches include ones Camera Raw
+    /// would drop (ranges out of order, or a value that was not a number, stored as
+    /// `null`) opens without them, keeps everything else, and saves again.
+    #[test]
+    fn an_edit_row_with_swatches_camera_raw_would_drop_opens_without_them() -> Result<()> {
+        use crate::model::point_color::PointColor;
+        let (_d, mut c, photos) = catalog()?;
+        let (id, path) = &photos[0];
+        let identity = crate::storage::Identity::read(path)?;
+        let valid = PointColor {
+            shift: [0.25, 0., -0.5],
+            ..PointColor::sampled([1., 0.5, 0.5])
+        };
+        let edit = Recipe {
+            exposure: 0.5,
+            point_colors: vec![valid],
+            ..Default::default()
+        };
+        let save = |c: &mut Catalog, edit: &Recipe| {
+            c.save_edit(
+                *id,
+                path,
+                &identity,
+                edit,
+                &ExportOptions::default(),
+                super::super::HistoryUpdate::Keep,
+            )
+        };
+        save(&mut c, &edit)?;
+
+        let text = c.edit_record(*id)?.recipe.expect("saved");
+        let mut stored: serde_json::Value = serde_json::from_str(&text)?;
+        let swatch = stored["point_colors"][0].clone();
+        let mut out_of_order = swatch.clone();
+        out_of_order["luminance_range"] = serde_json::json!([0.9, 0.1, 0.2, 0.3]);
+        let mut not_a_number = swatch.clone();
+        not_a_number["source"][1] = serde_json::Value::Null;
+        stored["point_colors"] = serde_json::json!([not_a_number, swatch, out_of_order]);
+        c.db_for_tests().execute(
+            "UPDATE photos SET recipe=? WHERE id=?",
+            rusqlite::params![stored.to_string(), id.0],
+        )?;
+
+        let read = c.load_edit(*id, path)?.expect("saved").recipe;
+        assert_eq!(read, edit);
+        save(&mut c, &read)?;
+        assert_eq!(c.load_edit(*id, path)?.expect("saved").recipe, edit);
+        Ok(())
+    }
+
     #[test]
     fn an_edit_that_cant_be_used_is_an_error_never_the_defaults() -> Result<()> {
         let (_d, mut c, photos) = catalog()?;
         let metadata = chart_metadata();
-        let (profiles, _) = crate::camera_profiles::installed(&metadata);
+        let (profiles, _) = crate::camera_profiles::ProfileLibrary::none().installed(&metadata);
         let defaults = DevelopDefaults::default();
         let resolve_photo = |c: &Catalog, (id, path): &(PhotoId, std::path::PathBuf)| {
             c.edit_record(*id)
@@ -215,6 +398,7 @@ mod tests {
         c.save_edit(
             changed.0,
             &changed.1,
+            &crate::storage::Identity::read(&changed.1)?,
             &edit,
             &ExportOptions::default(),
             super::super::HistoryUpdate::Keep,
@@ -229,6 +413,7 @@ mod tests {
         c.save_edit(
             unreadable.0,
             &unreadable.1,
+            &crate::storage::Identity::read(&unreadable.1)?,
             &edit,
             &ExportOptions::default(),
             super::super::HistoryUpdate::Keep,

@@ -31,7 +31,10 @@ fn imported_profiles(im: &CameraImage) -> Vec<Arc<CameraProfile>> {
     files.sort_by_key(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xmp")));
     let mut profiles = embedded_profiles(im);
     for f in files {
-        if let Ok(p) = rawmakase::camera_profiles::load(&f, &im.metadata)
+        if let Ok(p) = rawmakase::camera_profiles::ProfileLibrary::in_data_dirs(
+            &rawmakase::environment::asset_dirs(),
+        )
+        .load(&f, &im.metadata)
             && p.ensure_camera(&im.metadata).is_ok()
         {
             profiles.push(p);
@@ -69,19 +72,28 @@ fn adobe_profile_parity_does_not_regress() {
         })
         .collect();
     assert!(!references.is_empty(), "No references in {}", dir.display());
+    let (layout, cases) = (Layout::new(), cases());
     check_parity(
         "Adobe Standard",
         &references,
         &dir.join("baseline.json"),
-        &[("CameraProfile", "Adobe Standard")],
-        imported_profiles,
+        |chart, only| {
+            render_chart(
+                chart,
+                &layout,
+                &cases,
+                &[("CameraProfile", "Adobe Standard")],
+                imported_profiles,
+                Some(only),
+            )
+        },
     );
 }
 
-pub const COLUMNS: u32 = 48;
+pub(crate) const COLUMNS: u32 = 48;
 
 /// The block grid for an image: `COLUMNS` across, square-ish blocks.
-pub fn blocks(width: u32, height: u32) -> Vec<Patch> {
+pub(crate) fn blocks(width: u32, height: u32) -> Vec<Patch> {
     let rows = ((COLUMNS as f64 * height as f64 / width as f64).round() as u32).max(1);
     let edge = |i: u32, n: u32, size: u32| (i as u64 * size as u64 / n as u64) as u32;
     (0..rows)
@@ -242,12 +254,13 @@ fn photos_match_accepted_renders() {
             outcome(raw, "kept", None, BTreeMap::new());
             return;
         }
-        let im = match rawmakase::photo::open(raw).and_then(|r| {
-            r.develop(
-                rawmakase::camera_data::Decode::full(Default::default()),
-                &AtomicBool::new(false),
-            )
-        }) {
+        let im = match rawmakase::photo::open(raw, &rawmakase::photo::LensProfiles::none())
+            .and_then(|r| {
+                r.develop(
+                    rawmakase::camera_data::Decode::full(Default::default()),
+                    Cancel::NEVER,
+                )
+            }) {
             Ok(im) => im,
             Err(e) if accepted.is_none() => {
                 skipped
@@ -436,10 +449,14 @@ fn photos_camera_raw_parity_does_not_regress() {
     let results: Vec<(String, Result<Comparison, String>, String)> = by_raw
         .iter()
         .flat_map(|(raw, references)| {
-            let im = match rawmakase::photo::open(&corpus.join("raws").join(raw)).and_then(|r| {
+            let im = match rawmakase::photo::open(
+                &corpus.join("raws").join(raw),
+                &rawmakase::photo::LensProfiles::none(),
+            )
+            .and_then(|r| {
                 r.develop(
                     rawmakase::camera_data::Decode::full(Default::default()),
-                    &AtomicBool::new(false),
+                    Cancel::NEVER,
                 )
             }) {
                 Ok(im) => im,

@@ -2,17 +2,50 @@
 //! through [`own`]), reading their metadata, development into linear
 //! camera-space pixels and the embedded preview. The values they produce are
 //! [`crate::camera_data`]'s.
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use rawmakase_cancel::Cancel;
 use rayon::prelude::*;
-use std::{
-    path::Path,
-    sync::atomic::{AtomicBool, Ordering},
-};
+use std::path::Path;
+mod frame;
+pub(crate) mod lens;
 mod own;
+pub use frame::Frame;
 mod priority;
 use crate::camera_data::{
     CameraImage, Decode, HighlightTonePriority, Metadata, Source, WhiteBalancePresets,
 };
+#[doc(hidden)]
+pub use own::whole_file_reads;
+
+/// A file RAWmakase's decoders don't read: not a RAW file they recognise, or
+/// a variant of one (an encoding, a layout, a sensor) they don't decode, or
+/// sensor data they read but RAWmakase can't develop. It says what the
+/// decoders say, or that.
+#[derive(Debug)]
+pub struct Unsupported(Why);
+#[derive(Debug)]
+enum Why {
+    Decoders(rawmakase_raw::Error),
+    Develop(&'static str),
+}
+impl Unsupported {
+    fn decoders(error: rawmakase_raw::Error) -> Self {
+        Self(Why::Decoders(error))
+    }
+    /// Sensor data the decoders gave, which no development of RAWmakase's takes.
+    fn sensor_data() -> anyhow::Error {
+        anyhow::Error::new(Self(Why::Develop("Sensor data RAWmakase cannot develop")))
+    }
+}
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Why::Decoders(error) => std::fmt::Display::fmt(error, f),
+            Why::Develop(message) => f.write_str(message),
+        }
+    }
+}
+impl std::error::Error for Unsupported {}
 /// The version of the decoder photos open with.
 pub fn version() -> String {
     rawmakase_raw::VERSION.to_string()
@@ -22,14 +55,19 @@ pub fn version() -> String {
 /// demosaic and associated lens sampling, bumped when these change the output.
 /// 2: Directional X-Trans blending, stripe chromaticity reconstruction and
 /// matching lens-CA sampling protection (#547).
+/// 3: A DNG's transparency mask renders white (a panorama's empty corners).
+/// 4: Full-size Bayer pixels below black keep their own color (#802).
+/// 5: Full-size Bayer and X-Trans demosaics keep samples below black signed into the camera matrix (#1133).
 pub fn developed() -> String {
-    "rawmakase-raw 2".into()
+    "rawmakase-raw 5".into()
 }
 /// Runs `work` on a thread of its own at background priority: a lower
 /// scheduling priority, and parallel work (RAWmakase's decoders) on two
 /// background threads, never the shared pool.
 /// Every worker that reads or decodes photos behind the user's back starts
-/// here or in [`background_pool`], so none competes with Develop for the CPU.
+/// here or in [`background_pool`], so none competes with Develop for the CPU;
+/// one that takes a wider pool of its own does so only while Develop is not
+/// in front (the Library's edited previews and Build Editable Previews).
 pub fn spawn_background(work: impl FnOnce() + Send + 'static) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // `work` runs on the pool's threads, which lower their own priority
@@ -64,7 +102,7 @@ fn background_thread() {
 pub use rawmakase_raw::FileNames;
 /// The make and model the RAW file at `path` writes, before RAWmakase names
 /// its camera (Lightroom's Make and Model file-name tokens): read from its
-/// header, nothing decoded. For files whose EXIF `crate::exif` can't read,
+/// header, nothing decoded. For files whose EXIF `rawmakase_interop::exif` can't read,
 /// such as a CR3.
 pub fn file_camera_names(path: &Path) -> Result<FileNames> {
     if let Some(undecoded) = undecoded(path) {
@@ -77,6 +115,12 @@ pub fn file_camera_names(path: &Path) -> Result<FileNames> {
 /// ("SONY" is "Sony").
 pub fn maker_name(file_make: &str) -> String {
     rawmakase_raw::maker_name(file_make)
+}
+/// Curated in-camera picture style names for `make`, drawn from the RAW
+/// decoder's vendor tables so UI suggestions match emitted
+/// `Metadata::camera_look` keys.
+pub fn known_camera_looks(make: &str) -> &'static [&'static str] {
+    rawmakase_raw::known_camera_looks(make)
 }
 /// When the CR3, CRW, MRW or X3F at `path` was taken, in the form and by
 /// the fallbacks of `exif::capture_time`, which can't read these files'
@@ -103,6 +147,39 @@ pub(crate) fn camera_exif(path: &Path) -> Option<rawmakase_interop::exif::Camera
 /// `rawmakase_raw::embedded_xmp`; nothing decoded. `None` for other files.
 pub(crate) fn embedded_xmp(path: &Path) -> Option<Vec<u8>> {
     rawmakase_raw::embedded_xmp(&mut std::fs::File::open(path).ok()?)
+}
+/// Whether the file at `path` starts as a TIFF does, or as the RAWs whose
+/// container is a TIFF with a header of its own (Olympus's ORF and ORI,
+/// Panasonic's RW2), as the TIFF reader knows them; `false` when it can't be
+/// read. Reads its first eight bytes.
+pub(crate) fn starts_as_tiff(path: &Path) -> bool {
+    std::fs::File::open(path).is_ok_and(|file| rawmakase_model::tiff::Tiff::open(file, 0).is_some())
+}
+/// RAWs saved under a rendered file's name, for tests here and in other
+/// crates.
+#[cfg(any(test, feature = "test-support"))]
+pub use rawmakase_raw::saved_as_rendered_test_support;
+/// Whether the TIFF at `path` has a mark of a RAW saved as a TIFF, so that the
+/// RAW decoders are asked ([`rawmakase_raw::may_be_raw_tiff`]); `false` when it
+/// can't be read.
+pub(crate) fn may_be_raw_tiff(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .is_ok_and(|file| rawmakase_raw::may_be_raw_tiff(std::io::BufReader::new(file)))
+}
+/// Whether the file at `path` is a Raspberry Pi's RAW, a JPEG with
+/// Broadcom's raw block after it ([`rawmakase_raw::is_raspberry_pi_raw`]);
+/// `false` when it can't be read.
+pub(crate) fn is_raspberry_pi_raw(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .and_then(|mut file| rawmakase_raw::is_raspberry_pi_raw(&mut file))
+        .unwrap_or(false)
+}
+/// Whether the file at `path` is a JPEG or a PNG and not a RAW, whatever its
+/// name says ([`rawmakase_raw::is_rendered`]). `false` when it can't be read.
+pub(crate) fn is_rendered(path: &Path) -> bool {
+    std::fs::File::open(path)
+        .and_then(|mut file| rawmakase_raw::is_rendered(&mut file))
+        .unwrap_or(false)
 }
 /// What RAWmakase reads of a RAW whose sensor data it doesn't decode, an
 /// X3F: its photo info and its make and model as the file writes them.
@@ -211,7 +288,7 @@ pub struct Facts {
 pub(crate) struct Cfa {
     pub width: u32,
     pub height: u32,
-    /// The colour pattern as a `PATTERN × PATTERN` tile: 0 red, 1 green, 2 blue.
+    /// The color pattern as a `PATTERN × PATTERN` tile: 0 red, 1 green, 2 blue.
     pub pattern: [u8; crate::demosaic::PATTERN * crate::demosaic::PATTERN],
     /// `width × height` values, (raw − black) / (white − black), not white balanced.
     pub data: Vec<f32>,
@@ -227,15 +304,15 @@ pub(crate) struct Sensor {
     pub area: [u32; 2],
     /// SHA-256 of the values development reads (the visible area; the stored
     /// rotated area of a Super CCD), `channels` per pixel, row by row,
-    /// little-endian. Not the borders: LibRaw leaves rows and columns past some
-    /// decoders' data unwritten, so they hold whatever the memory held.
+    /// little-endian. Not the borders: LibRaw, the earlier decoder, left rows and
+    /// columns past some formats' data unwritten, so they were never hashed.
     pub data_sha256: [u8; 32],
     pub black: [u32; 4],
     /// The black pattern added to `black`: rows, columns and every value.
     pub black_pattern: (u32, u32, Vec<u32>),
     pub white: u32,
     pub linear_white: [u32; 4],
-    /// The colour of each visible pixel over one period of the mosaic; empty
+    /// The color of each visible pixel over one period of the mosaic; empty
     /// without one.
     pub pattern: Vec<Vec<u8>>,
 }
@@ -271,6 +348,8 @@ pub(crate) struct Header {
     pub aperture: f32,
     pub focal: f32,
     pub focal_35mm: f32,
+    /// Focus distance in metres, 0 when unknown.
+    pub focus_distance: f32,
     /// As shot and daylight, relative to green.
     pub wb: [f32; 3],
     pub daylight_wb: [f32; 3],
@@ -282,6 +361,7 @@ pub(crate) struct Header {
     pub camera_look: Option<String>,
     pub lens: String,
     pub lens_id: u32,
+    pub lens_info: Option<[f32; 4]>,
     pub dng_version: u32,
     /// Black and white known on opening; see `Metadata::levels`.
     pub levels: Option<[u32; 3]>,
@@ -295,6 +375,18 @@ impl Raw {
     /// lens profiles are `crate::photo::open`'s.
     pub fn open_file(path: &Path) -> Result<Self> {
         let (own, h) = own::Own::open(path)?;
+        let mut raw = Self::of(own, h)?;
+        raw.metadata.coverage = raw.own.coverage().map(std::sync::Arc::new);
+        Ok(raw)
+    }
+    /// The photo's facts from its header alone, read in pieces without its
+    /// sensor data, for its metadata only: crate-private, as such a `Raw` must
+    /// never be developed (see `photo::header_metadata`).
+    pub(crate) fn open_header(path: &Path) -> Result<Self> {
+        let (own, h) = own::Own::open_header(path)?;
+        Self::of(own, h)
+    }
+    fn of(own: own::Own, h: Header) -> Result<Self> {
         let adobe_names = rawmakase_model::cameras::adobe_names(
             &h.make,
             &h.model,
@@ -335,6 +427,7 @@ impl Raw {
             aperture: h.aperture,
             focal: h.focal,
             focal_35mm: h.focal_35mm,
+            focus_distance: h.focus_distance,
             wb: h.wb,
             daylight_wb: h.daylight_wb,
             wb_presets: WhiteBalancePresets {
@@ -352,16 +445,18 @@ impl Raw {
             lens_stand_in: None,
             lens_model: h.lens.trim().to_string(),
             lens_id: h.lens_id,
+            lens_info: h.lens_info,
             adobe_names,
             baseline_exposure: None,
             dng_neutral_calibration: None,
             dng_analog_balance: (h.analog_balance != [1.; 3]).then_some(h.analog_balance),
             dng_matrix_profile_signature: None,
             source: Source::Raw,
+            hdr_source: None,
             lens_profiles: Default::default(),
-            lensfun: Default::default(),
             lateral_ca: Default::default(),
             embedded_dcp: None,
+            coverage: None,
             levels: h.levels,
             make: h.make,
             model: h.model,
@@ -375,8 +470,9 @@ impl Raw {
             facts,
         })
     }
-    /// The colour space the camera's maker notes give its JPEGs (Nikon's and
-    /// Olympus's ColorSpace), for a preview whose EXIF does not say it.
+    /// The color space the camera's maker notes give its JPEGs (Nikon's and
+    /// Olympus's ColorSpace), or the file's writer does (Google's HDR+ DNGs,
+    /// sRGB), for a preview whose EXIF does not say it.
     pub fn maker_preview_space(&self) -> Option<MakerPreviewSpace> {
         self.own.preview_space()
     }
@@ -384,30 +480,102 @@ impl Raw {
     pub fn thumbnail(&mut self) -> Result<Vec<u8>> {
         self.own.thumbnail()
     }
+    /// The embedded preview a thumbnail `edge` pixels on its long side is
+    /// best made from, as stored: the smallest that reaches `edge` and has
+    /// the largest one's shape, else the largest.
+    pub fn thumbnail_reaching(&mut self, edge: u32) -> Result<Vec<u8>> {
+        self.own.thumbnail_reaching(edge)
+    }
+    /// [`Self::thumbnail_reaching`]'s preview, as stored, when it isn't the
+    /// largest ([`rawmakase_raw::smaller_preview_reaching`]).
+    pub(crate) fn smaller_thumbnail_reaching(&mut self, edge: u32) -> Option<Vec<u8>> {
+        self.own.smaller_thumbnail_reaching(edge)
+    }
     /// The unpacked sensor data as development reads it, without developing.
     pub(crate) fn sensor(&self) -> Result<Sensor> {
         self.own.sensor()
     }
-    pub fn develop(self, decode: Decode, cancel: &AtomicBool) -> Result<CameraImage> {
-        // Small RAWs develop at full size in either mode, as they always have.
-        if let Some((width, height, pixels)) = self.own.rgb(self.metadata.wb, cancel)? {
-            ensure!(!cancel.load(Ordering::Relaxed), "Development cancelled");
+    /// The visible mosaic in AI Denoise's model domain ([`crate::ai::denoise::PackedBayer`]),
+    /// or why this file cannot have it ([`crate::ai::denoise::Unsupported`]). An X-Trans
+    /// mosaic is demosaiced as development does it, its white balance taken off, and
+    /// sampled again as an RGGB mosaic of the same size
+    /// (docs/rendering-quality.md#ai-denoise).
+    pub fn packed_bayer(self, cancel: Cancel<'_>) -> Result<crate::ai::denoise::PackedBayer> {
+        let red = match self.own.bayer_red() {
+            Ok(red) => red,
+            Err(own::XTRANS) => return self.packed_xtrans(cancel),
+            Err(why) => {
+                return Err(anyhow::Error::new(crate::ai::denoise::Unsupported(why)));
+            }
+        };
+        let cfa = self.own.cfa(cancel)?.ok_or_else(Unsupported::sensor_data)?;
+        cancel.check("Development cancelled")?;
+        Ok(crate::ai::denoise::PackedBayer::pack(
+            cfa.width as usize,
+            cfa.height as usize,
+            &cfa.data,
+            red,
+        ))
+    }
+    /// An X-Trans photo's [`Self::packed_bayer`].
+    fn packed_xtrans(self, cancel: Cancel<'_>) -> Result<crate::ai::denoise::PackedBayer> {
+        let wb = self.metadata.wb;
+        let image = self.develop(Decode::Full(Default::default()), cancel)?;
+        let (w, h) = (image.width as usize, image.height as usize);
+        let data: Vec<f32> = image
+            .pixels
+            .par_iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let (x, y) = (i % w, i / w);
+                let c = match (y % 2, x % 2) {
+                    (0, 0) => 0,
+                    (1, 1) => 2,
+                    _ => 1,
+                };
+                p[c] / wb[c].max(f32::MIN_POSITIVE)
+            })
+            .collect();
+        cancel.check("Development cancelled")?;
+        Ok(crate::ai::denoise::PackedBayer::pack(w, h, &data, [0, 0]))
+    }
+    pub fn develop(self, decode: Decode, cancel: Cancel<'_>) -> Result<CameraImage> {
+        self.develop_halving(decode, HALF_BEYOND_PIXELS, cancel)
+    }
+    /// [`Raw::develop`], an image that is not a mosaic halving in the reduced mode
+    /// beyond `beyond` pixels rather than [`HALF_BEYOND_PIXELS`]: for tests, which
+    /// can't make a file of that size.
+    pub(crate) fn develop_halving(
+        mut self,
+        decode: Decode,
+        beyond: u64,
+        cancel: Cancel<'_>,
+    ) -> Result<CameraImage> {
+        // An image that is not a mosaic develops at full size in either mode,
+        // unless it is larger than `beyond`.
+        let beyond = (decode == Decode::Half).then_some(beyond);
+        if let Some((width, height, pixels)) = self.own.rgb(self.metadata.wb, beyond, cancel)? {
+            cancel.check("Development cancelled")?;
             return Ok(CameraImage {
                 recovered: Default::default(),
                 width,
                 height,
-                pixels,
+                pixels: pixels.into(),
                 metadata: self.metadata,
                 fast: decode == Decode::Half,
                 // Developed in floating point: nothing is scaled down to
                 // integers, so nothing saturates.
                 scale_factor: 1.,
                 scale_clipped: 0,
+                hdr: Default::default(),
             });
         }
         let cfa = self.own.cfa(cancel)?;
+        // Nothing reads the file again, so its bytes go before the demosaic
+        // allocates its planes, not after: 130 MB of a 61-megapixel ARW.
+        self.own.release_file();
         self.develop_mosaic(cfa, decode == Decode::Half, cancel)?
-            .ok_or_else(|| anyhow::anyhow!("Sensor data RAWmakase cannot develop"))
+            .ok_or_else(Unsupported::sensor_data)
     }
     /// The mosaic white balanced and demosaiced, or at half size (`half`,
     /// `demosaic::half`); `None` without a mosaic.
@@ -415,7 +583,7 @@ impl Raw {
         &self,
         cfa: Option<Cfa>,
         half: bool,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Option<CameraImage>> {
         let Some(Cfa {
             width: w,
@@ -426,7 +594,7 @@ impl Raw {
         else {
             return Ok(None);
         };
-        ensure!(!cancel.load(Ordering::Relaxed), "Development cancelled");
+        cancel.check("Development cancelled")?;
         let wb = self.metadata.wb;
         let (width, height) = (w as usize, h as usize);
         let clipped = data
@@ -455,25 +623,26 @@ impl Raw {
         } else {
             (w, h, crate::demosaic::demosaic(&cfa))
         };
-        ensure!(!cancel.load(Ordering::Relaxed), "Development cancelled");
+        cancel.check("Development cancelled")?;
         Ok(Some(CameraImage {
             recovered: Default::default(),
             width: w,
             height: h,
-            pixels,
+            pixels: pixels.into(),
             metadata: self.metadata.clone(),
             fast: half,
             scale_factor: 1.,
             scale_clipped: clipped,
+            hdr: Default::default(),
         }))
     }
 }
 /// Sensor data that is not a mosaic developed: `rows` of `channels` samples
-/// per pixel (red, green, blue first), each channel (raw − black) / (white −
-/// black), white balanced by `wb`; what LibRaw's development made of small
-/// RAWs, to within its 16-bit rounding.
-pub(crate) fn develop_rgb(
-    rows: &[&[u16]],
+/// per pixel (red, green, blue first; whole numbers or floats), each channel
+/// (raw − black) / (white − black), white balanced by `wb`; what LibRaw's
+/// development made of small RAWs, to within its 16-bit rounding.
+pub(crate) fn develop_rgb<T: Copy + Into<f32> + Sync>(
+    rows: &[&[T]],
     channels: usize,
     black: [u32; 4],
     white: u32,
@@ -483,11 +652,44 @@ pub(crate) fn develop_rgb(
     rows.par_iter()
         .flat_map_iter(|row| {
             row.chunks_exact(channels).map(move |p| {
-                std::array::from_fn(|c| ((f32::from(p[c]) - black[c] as f32) * scale[c]).max(0.))
+                std::array::from_fn(|c| ((p[c].into() - black[c] as f32) * scale[c]).max(0.))
             })
         })
         .collect()
 }
+/// An image that is not a mosaic (small RAWs' RGB, linear raw DNGs, a
+/// monochrome DNG's grey) beyond this many pixels develops at half size in the
+/// reduced mode ([`Decode::Half`]), as a mosaic always does: 100 megapixels,
+/// 1.2 GB of developed floats. Merged panoramas pass it, as an HDR merge of a
+/// 100-megapixel camera does, whose draft then halves as its frames' would.
+/// Smaller ones develop at full size in both modes, as they always have.
+pub(crate) const HALF_BEYOND_PIXELS: u64 = 100_000_000;
+
+/// Whether an image of `width` x `height` that is not a mosaic develops at
+/// half size: in the reduced mode, when it is larger than `beyond` pixels
+/// ([`HALF_BEYOND_PIXELS`]); `beyond` is `None` in the full mode.
+pub(crate) fn halves(width: usize, height: usize, beyond: Option<u64>) -> bool {
+    beyond.is_some_and(|beyond| width as u64 * height as u64 > beyond)
+}
+
+/// [`develop_rgb`] at half size ([`crate::demosaic::halve`]): each pixel the mean
+/// of its block's developed pixels, as the half-size check reduces the full
+/// development.
+pub(crate) fn develop_rgb_half<T: Copy + Into<f32> + Sync>(
+    rows: &[&[T]],
+    channels: usize,
+    black: [u32; 4],
+    white: u32,
+    wb: [f32; 3],
+) -> (usize, usize, Vec<[f32; 3]>) {
+    let scale: [f32; 3] = std::array::from_fn(|c| wb[c] / (white as f32 - black[c] as f32).max(1.));
+    let width = rows.first().map_or(0, |row| row.len() / channels.max(1));
+    crate::demosaic::halve(width, rows.len(), |x, y| {
+        let p = &rows[y][x * channels..];
+        std::array::from_fn(|c| ((p[c].into() - black[c] as f32) * scale[c]).max(0.))
+    })
+}
+
 /// The frame of a header: its default crop in the decoded image
 /// (`[left, top, width, height]`, as [`Metadata`]'s `crop_*`, before a RAF
 /// header's recommended crop) and the camera's aspect-ratio crop in it.
@@ -505,16 +707,16 @@ fn crops(h: &Header) -> ([u32; 4], Option<[f32; 4]>) {
         camera_crop(frame, aspect, [h.width, h.height], h.margins),
     )
 }
-/// LibRaw's crop `[left, top, width, height]` in raw coordinates, in the decoded
+/// The decoder's crop `[left, top, width, height]` in raw coordinates, in the decoded
 /// image's, which start `margin` into the raw data. A crop without a position
-/// (LibRaw's 0xffff) or starting in the margin keeps its size and is centred.
+/// ([`UNSET`]) or starting in the margin keeps its size and is centred.
 fn visible([left, top, width, height]: [u32; 4], [x, y]: [u32; 2]) -> [u32; 4] {
     let at = |v: u32, m: u32| {
         if v < UNSET && v >= m { v - m } else { UNSET }
     };
     [at(left, x), at(top, y), width, height]
 }
-/// LibRaw's mark for a crop position it does not know.
+/// The decoder's mark for a crop position it does not know (LibRaw's convention).
 const UNSET: u32 = 0xffff;
 /// The in-camera aspect-ratio crop `aspect` as `[left, top, right, bottom]`
 /// fractions of the default crop `frame`, both raw-coordinate rectangles; `None`
@@ -549,11 +751,11 @@ fn camera_crop(
     (w >= 0.01 && h >= 0.01 && w.min(h) < 0.99).then_some(crop)
 }
 /// The frame and the in-camera aspect-ratio crop, both raw-coordinate rectangles,
-/// for files where LibRaw's default crop `frame` already is the aspect crop and
+/// for files where the decoder's default crop `frame` already is the aspect crop and
 /// `aspect` is unset: Panasonic and Leica's RW2 crop tags replace the sensor
 /// borders `sensor`, and a Sony ARW's default crop (`sony`, not a DNG's, which is
 /// the frame) is the aspect ratio's. Camera Raw's frame is then the sensor's, and
-/// the aspect ratio its starting crop. Other files keep LibRaw's rectangles.
+/// the aspect ratio its starting crop. Other files keep the decoder's rectangles.
 fn sensor_frame(
     sony: bool,
     sensor: Option<[u32; 4]>,
@@ -571,7 +773,7 @@ fn sensor_frame(
         None => None,
     };
     // Only a frame the crop is a camera crop of: otherwise (the same rectangle, a
-    // pixel's rounding, borders outside the decoded image) LibRaw's is kept.
+    // pixel's rounding, borders outside the decoded image) the decoder's is kept.
     widened
         .filter(|&(full, crop)| camera_crop(full, crop, size, margin).is_some())
         .unwrap_or((frame, aspect))
@@ -579,7 +781,7 @@ fn sensor_frame(
 /// A Sony default crop `frame` at another ratio than the sensor's (3:2, or 4:3 on
 /// the small-sensor compacts, whichever is nearer the decoded image of `size`),
 /// widened along the side the ratio cuts to the sensor's ratio, as the frame and
-/// the crop placed in raw coordinates (centred when LibRaw has no position).
+/// the crop placed in raw coordinates (centred when the decoder has no position).
 /// `None` when the crop is at the sensor's ratio (within 1%) or the frame would
 /// leave the decoded image.
 fn sony_frame(
@@ -634,7 +836,30 @@ pub fn thumbnail(raw: &mut Raw) -> anyhow::Result<image::RgbImage> {
     let bytes = raw.thumbnail()?;
     preview_image(bytes, raw.metadata.flip)
 }
-/// A camera JPEG's colour space as its maker notes give it.
+/// [`thumbnail`]'s preview within `edge` pixels on its long side, for
+/// Develop's placeholder: shrunk before it is turned upright, as turning costs
+/// by the pixel. Turning an EOS R5's 8192 × 5464 JPEG took 200 ms, three
+/// times its decoding, against 4 ms once it was shrunk to 2560 (M4 Pro).
+pub fn thumbnail_within(raw: &mut Raw, edge: u32) -> anyhow::Result<image::RgbImage> {
+    let bytes = raw.thumbnail()?;
+    preview_image_within(bytes, raw.metadata.flip, Some(edge))
+}
+/// A smaller preview than [`thumbnail_within`]'s, for Develop's placeholder to
+/// show first: the smallest that reaches `reaching` pixels on its long side,
+/// within `edge` and upright as [`thumbnail_within`]'s. `None` when the
+/// largest is the only one that reaches `reaching`, or the file has none.
+/// An EOS R5's 1620 × 1080 preview is ready in 2–5 ms, its 8192 × 5464 JPEG
+/// decoded and shrunk to 2560 pixels in 230–260 (M4 Pro, under load).
+pub fn smaller_thumbnail_within(
+    raw: &mut Raw,
+    reaching: u32,
+    edge: u32,
+) -> Option<anyhow::Result<image::RgbImage>> {
+    let bytes = raw.smaller_thumbnail_reaching(reaching)?;
+    Some(preview_image_within(bytes, raw.metadata.flip, Some(edge)))
+}
+/// A camera JPEG's color space as its maker notes, or the writer of its file,
+/// give it ([`rawmakase_raw::PreviewSpace`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MakerPreviewSpace {
     Srgb,
@@ -645,6 +870,94 @@ pub enum MakerPreviewSpace {
 pub fn is_jpeg_xl(bytes: &[u8]) -> bool {
     rawmakase_raw::is_jpeg_xl(bytes, 0)
 }
+/// A thumbnail `edge` pixels on its long side (never enlarged), upright as
+/// [`thumbnail`]'s: from the smallest preview that reaches `edge` (see
+/// [`Raw::thumbnail_reaching`]), so a full-size JPEG is decoded only when
+/// nothing smaller will do, and shrunk before it is turned.
+pub fn thumbnail_reaching(raw: &mut Raw, edge: u32) -> anyhow::Result<image::RgbImage> {
+    let bytes = raw.thumbnail_reaching(edge)?;
+    preview_image_within(bytes, raw.metadata.flip, Some(edge))
+}
+/// The name of the variant of the RAW at `path`, as its header read in pieces
+/// gives it; `None` when it isn't read that way. For tests that tally by
+/// format.
+#[cfg(test)]
+pub(crate) fn header_variant(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let header = rawmakase_raw::header_from_file(&mut file)?;
+    Some(format!("{:?}", header.info.variant))
+}
+/// [`thumbnail_reaching`]'s thumbnail of the RAW at `path`, within `edge`,
+/// read without its sensor data (see [`rawmakase_raw::preview_from_file`]).
+/// An error when the file can't be read that way; the caller then opens it
+/// whole.
+pub fn thumbnail_reaching_from_file(path: &Path, edge: u32) -> anyhow::Result<image::RgbImage> {
+    // Unbuffered: each piece is read whole, and a buffer would read past it.
+    let mut file = std::fs::File::open(path)?;
+    let partial = rawmakase_raw::preview_from_file(&mut file, edge).ok_or_else(|| {
+        anyhow::anyhow!("No embedded preview found without reading the whole file")
+    })?;
+    preview_image_within(partial.preview, partial.info.flip, Some(edge))
+}
+/// [`thumbnail`]'s preview of the RAW at `path`, its largest, read without
+/// its sensor data (see [`rawmakase_raw::largest_preview_from_file`]). An
+/// error when the file can't be read that way.
+pub fn largest_thumbnail_from_file(path: &Path) -> anyhow::Result<image::RgbImage> {
+    largest_from_file(path, None)
+}
+/// [`largest_thumbnail_from_file`]'s preview within `edge` pixels, shrunk
+/// before it is turned as [`thumbnail_within`]'s: for a thumbnail no smaller
+/// preview reaches.
+pub fn largest_thumbnail_within_from_file(
+    path: &Path,
+    edge: u32,
+) -> anyhow::Result<image::RgbImage> {
+    largest_from_file(path, Some(edge))
+}
+fn largest_from_file(path: &Path, edge: Option<u32>) -> anyhow::Result<image::RgbImage> {
+    // Unbuffered: each piece is read whole, and a buffer would read past it.
+    let mut file = std::fs::File::open(path)?;
+    let partial = rawmakase_raw::largest_preview_from_file(&mut file).ok_or_else(|| {
+        anyhow::anyhow!("No embedded preview found without reading the whole file")
+    })?;
+    preview_image_within(partial.preview, partial.info.flip, edge)
+}
+/// Develop's placeholder previews of the RAW at `path` on a network volume,
+/// read without its sensor data and from one read of its header (see
+/// [`rawmakase_raw::PlaceholderPreviews`]): [`smaller_thumbnail_within`]'s,
+/// then [`thumbnail_within`]'s.
+pub struct PlaceholderPreviews(rawmakase_raw::PlaceholderPreviews<std::fs::File>);
+
+impl PlaceholderPreviews {
+    /// The header of the RAW at `path`, read in pieces; an error when the file
+    /// can't be read that way.
+    pub fn open(path: &Path) -> anyhow::Result<Self> {
+        // Unbuffered: each piece is read whole, and a buffer would read past it.
+        let file = std::fs::File::open(path)?;
+        let previews = rawmakase_raw::placeholder_previews_from_file(file)
+            .ok_or_else(|| anyhow::anyhow!("No header found without reading the whole file"))?;
+        Ok(Self(previews))
+    }
+    /// [`smaller_thumbnail_within`]'s preview: `None` as its, and when it
+    /// can't be read this way.
+    pub fn smaller_within(
+        &mut self,
+        reaching: u32,
+        edge: u32,
+    ) -> Option<anyhow::Result<image::RgbImage>> {
+        let bytes = self.0.smaller(reaching)?;
+        Some(preview_image_within(bytes, self.0.info.flip, Some(edge)))
+    }
+    /// [`thumbnail_within`]'s preview, the largest; an error when it can't be
+    /// read this way. Last: the file and its buffer, the file's size, are let
+    /// go before the preview is decoded.
+    pub fn largest_within(self, edge: u32) -> anyhow::Result<image::RgbImage> {
+        let largest = self.0.largest().ok_or_else(|| {
+            anyhow::anyhow!("No embedded preview found without reading the whole file")
+        })?;
+        preview_image_within(largest.preview, largest.info.flip, Some(edge))
+    }
+}
 /// The most pixels a JPEG XL preview may claim: a 100-megapixel camera's.
 /// Its header is read before any pixel, so a hostile one is refused before
 /// the image is allocated.
@@ -652,6 +965,15 @@ const PREVIEW_PIXELS: u64 = 120_000_000;
 /// An embedded preview's `bytes` decoded upright (see [`thumbnail`]); `flip`
 /// is the RAW's orientation.
 fn preview_image(bytes: Vec<u8>, flip: i32) -> anyhow::Result<image::RgbImage> {
+    preview_image_within(bytes, flip, None)
+}
+/// As [`preview_image`], shrunk within `edge` pixels on its long side when
+/// given, before it is turned (see [`thumbnail_within`]).
+fn preview_image_within(
+    bytes: Vec<u8>,
+    flip: i32,
+    edge: Option<u32>,
+) -> anyhow::Result<image::RgbImage> {
     use image::{ImageDecoder, metadata::Orientation};
     let by_raw = match flip {
         3 => Orientation::Rotate180,
@@ -659,7 +981,7 @@ fn preview_image(bytes: Vec<u8>, flip: i32) -> anyhow::Result<image::RgbImage> {
         6 => Orientation::Rotate90,
         _ => Orientation::NoTransforms,
     };
-    let (mut im, orientation) = if rawmakase_raw::is_jpeg_xl(&bytes, 0) {
+    let (im, orientation) = if rawmakase_raw::is_jpeg_xl(&bytes, 0) {
         // jxl-oxide renders the codestream's own orientation; the RAW's only
         // applies to one without.
         let header = jxl_oxide::JxlImage::builder()
@@ -686,12 +1008,158 @@ fn preview_image(bytes: Vec<u8>, flip: i32) -> anyhow::Result<image::RgbImage> {
         };
         (image::DynamicImage::from_decoder(decoder)?, orientation)
     };
+    let im = match edge {
+        Some(edge) => shrunk(im.into_rgb8(), edge),
+        None => im.into_rgb8(),
+    };
+    let mut im = image::DynamicImage::ImageRgb8(im);
     im.apply_orientation(orientation);
-    Ok(im.to_rgb8())
+    Ok(im.into_rgb8())
+}
+/// `im` within `edge` pixels on its long side; never enlarged. Rounded, so
+/// the long side is `edge`: truncated, a 7952 × 5304 preview asked for 256
+/// came out 255 × 170.
+fn shrunk(im: image::RgbImage, edge: u32) -> image::RgbImage {
+    let long = im.width().max(im.height());
+    if long <= edge {
+        return im;
+    }
+    let k = edge as f32 / long as f32;
+    shrink(
+        &im,
+        ((im.width() as f32 * k).round() as u32).max(1),
+        ((im.height() as f32 * k).round() as u32).max(1),
+    )
+}
+
+/// `image` shrunk to `width` × `height`, each pixel the rounded mean of the
+/// whole source pixels its area starts in: `imageops::thumbnail`'s boxes
+/// and rounding, sample for sample, summed a row of bytes at a time instead
+/// of a pixel at a time. A 1616 × 1080 preview took 2.0 ms to 256 pixels,
+/// against `imageops::thumbnail`'s 6.6 ms, and 7.3 ms to 1024, against 26.
+/// Never enlarges: a size larger than `image`'s is taken as its own.
+pub fn shrink(image: &image::RgbImage, width: u32, height: u32) -> image::RgbImage {
+    let (w, h) = image.dimensions();
+    let (width, height) = (width.clamp(1, w.max(1)), height.clamp(1, h.max(1)));
+    if (width, height) == (w, h) || w == 0 || h == 0 {
+        return image.clone();
+    }
+    // As `imageops::thumbnail` places them, in f32, so the boxes are its.
+    let boxes = |from: u32, to: u32| -> Vec<(usize, usize)> {
+        let ratio = from as f32 / to as f32;
+        (0..to)
+            .map(|i| {
+                let low = i as f32 * ratio;
+                let start = (low.ceil() as u32).min(from - 1);
+                let end = ((low + ratio).ceil() as u32).clamp(start, from);
+                (start as usize, end as usize)
+            })
+            .collect()
+    };
+    // Neighbouring boxes can share a pixel: f32 rounds one's end and the
+    // next one's start apart.
+    let (columns, rows) = (boxes(w, width), boxes(h, height));
+    let source = image.as_raw();
+    let stride = w as usize * 3;
+    let mut out = Vec::with_capacity(width as usize * height as usize * 3);
+    let mut sums = vec![[0u32; 3]; width as usize];
+    for &(top, bottom) in &rows {
+        sums.fill([0; 3]);
+        for row in source[top * stride..bottom * stride].chunks_exact(stride) {
+            let (row, _) = row.as_chunks::<3>();
+            for (sum, &(left, right)) in sums.iter_mut().zip(&columns) {
+                for pixel in &row[left..right] {
+                    for c in 0..3 {
+                        sum[c] += u32::from(pixel[c]);
+                    }
+                }
+            }
+        }
+        for (sum, &(left, right)) in sums.iter().zip(&columns) {
+            let n = ((right - left) * (bottom - top)) as u32;
+            for &v in sum {
+                // A box is never empty when shrinking: its end is past its start.
+                out.push(((v + n / 2) / n.max(1)) as u8);
+            }
+        }
+    }
+    image::RgbImage::from_raw(width, height, out).expect("the size it was made for")
 }
 
 #[cfg(test)]
 mod tests {
+    use rawmakase_cancel::Cancel;
+
+    /// `shrink` gives `imageops::thumbnail`'s pixels, sample for sample, for
+    /// every shape of image and shrink.
+    #[test]
+    fn shrink_is_imageops_thumbnail() {
+        let mut seed = 7u32;
+        let mut noise = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 24) as u8
+        };
+        for (w, h) in [
+            (1616, 1080),
+            (1080, 1616),
+            (720, 480),
+            (31, 17),
+            (5, 3),
+            (1, 9),
+        ] {
+            let im = image::RgbImage::from_fn(w, h, |_, _| image::Rgb([noise(), noise(), noise()]));
+            for (to_w, to_h) in [
+                (256, 171),
+                (171, 256),
+                (640, 427),
+                (1023, 683),
+                (16, 11),
+                (3, 2),
+                (1, 1),
+                (w, h / 2 + 1),
+            ] {
+                let (to_w, to_h) = (to_w.min(w).max(1), to_h.min(h).max(1));
+                assert_eq!(
+                    super::shrink(&im, to_w, to_h),
+                    image::imageops::thumbnail(&im, to_w, to_h),
+                    "{w}×{h} to {to_w}×{to_h}"
+                );
+            }
+        }
+    }
+
+    /// A preview shrunk to an edge has that edge on its long side, its other
+    /// side rounded.
+    #[test]
+    fn a_shrunk_preview_reaches_the_edge() {
+        let im = image::RgbImage::new(7952, 5304);
+        for (edge, size) in [(256, (256, 171)), (512, (512, 342)), (1024, (1024, 683))] {
+            assert_eq!(super::shrunk(im.clone(), edge).dimensions(), size, "{edge}");
+        }
+        let tall = image::RgbImage::new(5304, 7952);
+        assert_eq!(super::shrunk(tall, 256).dimensions(), (171, 256));
+    }
+
+    /// A file the decoders don't recognise is refused as unsupported, with
+    /// their wording, so the library can tell it from a damaged RAW.
+    #[test]
+    fn a_file_the_decoders_do_not_read_is_unsupported() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.CR2");
+        std::fs::write(&path, b"not a raw file at all, only text").unwrap();
+        let error = super::Raw::open_file(&path).err().unwrap();
+        let typed = error.downcast_ref::<super::Unsupported>().unwrap();
+        assert_eq!(typed.to_string(), rawmakase_raw::Error::NotRaw.to_string());
+        assert_eq!(error.to_string(), "Unsupported file format or not RAW file");
+    }
+    /// Sensor data the decoders read and RAWmakase can't develop is refused
+    /// as unsupported too, in its own words.
+    #[test]
+    fn sensor_data_that_cannot_be_developed_is_unsupported() {
+        let error = super::Unsupported::sensor_data();
+        assert!(error.is::<super::Unsupported>());
+        assert_eq!(error.to_string(), "Sensor data RAWmakase cannot develop");
+    }
     /// A JPEG XL preview (Lightroom's DNGs embed one, of 1024 pixels, beside
     /// a 256-pixel JPEG) decodes, turned by the RAW's orientation:
     /// `rawmakase-raw`'s 8 × 4 lossless test codestream, whose pixel (x, y)
@@ -710,6 +1178,44 @@ mod tests {
         let turned = super::preview_image(jxl.to_vec(), 6).unwrap();
         assert_eq!(turned.dimensions(), (4, 8));
         assert_eq!(turned.get_pixel(3, 0), im.get_pixel(0, 0));
+    }
+
+    /// A preview shrunk for Develop's placeholder is shrunk before it is turned,
+    /// and comes out as turning it first made it: upright, of the same size, its
+    /// colours where they were. A 64 × 32 JPEG, red on the left and blue on the
+    /// right, of a RAW turned a quarter clockwise.
+    #[test]
+    fn a_preview_shrunk_before_it_is_turned_is_upright() {
+        let source = image::RgbImage::from_fn(64, 32, |x, _| {
+            image::Rgb(if x < 32 { [255, 0, 0] } else { [0, 0, 255] })
+        });
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .encode_image(&source)
+            .unwrap();
+        let shrunk = super::preview_image_within(jpeg.clone(), 6, Some(16)).unwrap();
+        let turned_first = super::shrunk(super::preview_image(jpeg.clone(), 6).unwrap(), 16);
+        assert_eq!(shrunk.dimensions(), (8, 16));
+        assert_eq!(shrunk.dimensions(), turned_first.dimensions());
+        // The left half is now on top.
+        let near = |p: &image::Rgb<u8>, want: [u8; 3]| {
+            p.0.iter().zip(want).all(|(&a, b)| a.abs_diff(b) <= 24)
+        };
+        assert!(
+            near(shrunk.get_pixel(4, 2), [255, 0, 0]),
+            "{:?}",
+            shrunk.get_pixel(4, 2)
+        );
+        assert!(
+            near(shrunk.get_pixel(4, 13), [0, 0, 255]),
+            "{:?}",
+            shrunk.get_pixel(4, 13)
+        );
+        // A preview within the edge already is only turned.
+        assert_eq!(
+            super::preview_image_within(jpeg.clone(), 6, Some(64)).unwrap(),
+            super::preview_image(jpeg, 6).unwrap()
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -747,6 +1253,73 @@ mod tests {
             "{names:?}"
         );
     }
+    /// An image that is not a mosaic halves as a mosaic's draft is laid out and
+    /// as the half-size check reduces the full development: ⌈W/2⌉ × ⌈H/2⌉, each
+    /// pixel the mean of its 2 × 2 block of developed pixels, the last block of an
+    /// odd side reaching one pixel back. Leon Bergmann's example among them: the
+    /// one whole block of a 3 × 3 image averages pixels 0, 1, 3 and 4.
+    #[test]
+    fn an_image_not_a_mosaic_halves_as_the_half_check_reduces_it() {
+        for (w, h) in [(3usize, 3usize), (4, 2), (5, 3), (1, 1), (6, 1)] {
+            // Three channels: black 0, white 1000, red rising across the image,
+            // green negative where a level would be below black.
+            let rows: Vec<Vec<u16>> = (0..h)
+                .map(|y| {
+                    (0..w)
+                        .flat_map(|x| [(100 * (x + w * y)) as u16, 0, 1000])
+                        .collect()
+                })
+                .collect();
+            let rows: Vec<&[u16]> = rows.iter().map(Vec::as_slice).collect();
+            let full = super::develop_rgb(&rows, 3, [0, 10, 0, 0], 1000, [1.; 3]);
+            let (hw, hh, half) = super::develop_rgb_half(&rows, 3, [0, 10, 0, 0], 1000, [1.; 3]);
+            assert_eq!((hw, hh), (w.div_ceil(2), h.div_ceil(2)), "{w}x{h}");
+            for j in 0..hh {
+                for i in 0..hw {
+                    let corner = |k: usize, n: usize| (2 * k).min(n.saturating_sub(2));
+                    let (x0, y0) = (corner(i, w), corner(j, h));
+                    let (x1, y1) = ((x0 + 2).min(w), (y0 + 2).min(h));
+                    let n = ((x1 - x0) * (y1 - y0)) as f32;
+                    for c in 0..3 {
+                        let mean = (y0..y1)
+                            .flat_map(|y| (x0..x1).map(move |x| (x, y)))
+                            .map(|(x, y)| full[y * w + x][c])
+                            .sum::<f32>()
+                            / n;
+                        let got = half[j * hw + i][c];
+                        assert!(
+                            (got - mean).abs() < 1e-6,
+                            "{w}x{h} ({i}, {j}) {c}: {got} {mean}"
+                        );
+                    }
+                }
+            }
+        }
+        let rows: Vec<Vec<u16>> = (0..3u16)
+            .map(|y| {
+                (0..3u16)
+                    .flat_map(|x| [100 * (x + 3 * y), 0, 1000])
+                    .collect()
+            })
+            .collect();
+        let rows: Vec<&[u16]> = rows.iter().map(Vec::as_slice).collect();
+        let (_, _, half) = super::develop_rgb_half(&rows, 3, [0; 4], 1000, [1.; 3]);
+        assert!((half[0][0] - (0. + 100. + 300. + 400.) / 4. / 1000.).abs() < 1e-6);
+    }
+
+    /// Only the reduced mode halves, and only an image beyond 100 megapixels: a
+    /// merged panorama, not a 61-megapixel camera's RAW.
+    #[test]
+    fn only_a_reduced_image_beyond_100_megapixels_halves() {
+        let reduced = Some(super::HALF_BEYOND_PIXELS);
+        assert!(!super::halves(10_000, 10_000, reduced));
+        assert!(super::halves(10_001, 10_000, reduced));
+        assert!(!super::halves(30_000, 10_000, None));
+        // A 61-megapixel camera's RAW and a 271-megapixel panorama.
+        assert!(!super::halves(9_504, 6_336, reduced));
+        assert!(super::halves(23_000, 11_800, reduced));
+    }
+
     #[test]
     fn small_raws_develop_by_their_levels_and_white_balance() {
         let row: &[u16] = &[100, 1100, 2100, 0, 16383, 16383, 16383, 0];
@@ -761,8 +1334,10 @@ mod tests {
         }
         assert!((pixels[1][0] - 2.).abs() < 1e-6 && (pixels[1][1] - 1.).abs() < 1e-6);
     }
+    /// Canon's Highlight Tone Priority maker-note value: 0 off, 1 on, 2 enhanced, and
+    /// anything else off. Read wrong, an HTP photo renders a stop dark.
     #[test]
-    fn reads_highlight_tone_priority_from_libraw() {
+    fn reads_highlight_tone_priority_from_the_maker_note_value() {
         use super::HighlightTonePriority as H;
         assert_eq!(H::from_libraw(0), H::Off);
         assert_eq!(H::from_libraw(1), H::On);
@@ -923,12 +1498,6 @@ mod tests {
         );
         assert_eq!(got, olympus);
     }
-    #[test]
-    fn corrupt_raw_is_an_error() {
-        let f = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(f.path(), b"not a raw file").unwrap();
-        assert!(super::Raw::open_file(f.path()).is_err());
-    }
     /// A 64×64 NEF from `model` whose raw data, tagged Nikon-compressed, starts with `data`.
     fn nef(model: &str, data: &[u8]) -> (tempfile::TempDir, std::path::PathBuf) {
         fn dir(f: &mut Vec<u8>, entries: &[(u16, u16, u32, Vec<u8>)]) {
@@ -967,8 +1536,8 @@ mod tests {
         dir(
             &mut f,
             &[
-                (0x10f, 2, make.len() as u32, make.clone()),
-                (0x110, 2, model.len() as u32, model.clone()),
+                (0x10f, 2, make.len() as u32, make),
+                (0x110, 2, model.len() as u32, model),
                 (0x14a, 4, 1, long(sub as u32)),
             ],
         );
@@ -998,7 +1567,7 @@ mod tests {
     #[test]
     fn nikon_high_efficiency_raws_are_decoded_on_every_body() {
         use crate::camera_data::{Decode, Demosaic};
-        use std::sync::atomic::AtomicBool;
+
         // Zeros after it, inside this small file's raw data.
         let stream = [
             rawmakase_raw::nikon_high_efficiency_test_support::blank_codestream(64, 64),
@@ -1017,7 +1586,7 @@ mod tests {
             for decode in [Decode::Half, Decode::Full(Demosaic::Rawmakase)] {
                 let raw = super::Raw::open_file(&path).unwrap();
                 let image = raw
-                    .develop(decode, &AtomicBool::new(false))
+                    .develop(decode, Cancel::NEVER)
                     .unwrap_or_else(|e| panic!("{model}, {decode:?}: {e}"));
                 // The blank codestream is one value throughout.
                 let first = image.pixels[0];
@@ -1033,7 +1602,7 @@ mod tests {
     #[test]
     fn broken_nikon_high_efficiency_raws_are_errors() {
         use crate::camera_data::{Decode, Demosaic};
-        use std::sync::atomic::AtomicBool;
+
         // JPEG XS's start of codestream and capabilities marker, then noise.
         const JPEG_XS: [u8; 4] = [0xff, 0x10, 0xff, 0x50];
         for model in ["NIKON Z5_2", "NIKON Z 8"] {
@@ -1047,7 +1616,7 @@ mod tests {
                     assert!(error.to_string().contains("JPEG XS"), "{error}");
                 }
                 let error = raw
-                    .develop(decode, &AtomicBool::new(false))
+                    .develop(decode, Cancel::NEVER)
                     .err()
                     .unwrap_or_else(|| panic!("{model} developed with {decode:?}"));
                 assert!(
@@ -1058,6 +1627,6 @@ mod tests {
         }
         let (_dir, path) = nef("NIKON Z5_2", &[0; 4]);
         let raw = super::Raw::open_file(&path).unwrap();
-        assert!(raw.develop(Decode::Half, &AtomicBool::new(false)).is_ok());
+        assert!(raw.develop(Decode::Half, Cancel::NEVER).is_ok());
     }
 }

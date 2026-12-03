@@ -14,8 +14,8 @@ gates a change to it must pass. Tracking issue: #374 (from #354).
 | S1 | White balance (a rendered file's: a clip and a matrix), the profile's matrix and HueSatMap, Camera Calibration | linear, sRGB primaries |
 | S2 | Exposure and the DNG exposure ramp (black point) | linear Rec.2020 |
 | S3 | **Scene tone**: Highlights, Shadows, Clarity, Dehaze, the white point and Whites, Blacks | linear ProPhoto, unclamped |
-| S4 | Profile LookTable, enhanced look's HSV table, ProfileToneCurve, look curve | as before |
-| S5 | Contrast, Levels, parametric and point curves, colour mixer, Point Color, RGB-table looks, grading, gamut, output | as before |
+| S4 | RAW SDR Saturation (linear ProPhoto, before look tables), Profile LookTable, enhanced look's HSV table, RAW SDR Vibrance (linear ProPhoto HSV, before tone curve), ProfileToneCurve, look curve | linear ProPhoto → linear display RGB |
+| S5 | Contrast, Levels, parametric and point curves, color mixer (HSL on RAW SDR; HSL, Saturation and Vibrance on rendered SDR and HDR masters), Point Color, RGB-table looks, grading, gamut, output | as before |
 
 Each stage boundary has a `PixelOutput` tap, so tests can read a render between
 stages through the same sampling, masks and caches as the display.
@@ -55,17 +55,17 @@ that the control's curve measured on the linear probe predicts it when applied a
 the profile curve. Look order: the same with a DCP LookTable, an XMP HSV look and an
 XMP RGB-table look.
 
-| Control | Stage | vs LookTable / HSV look | vs RGB-table look | Colour handling |
+| Control | Stage | vs LookTable / HSV look | vs RGB-table look | Color handling |
 |---|---|---|---|---|
 | Exposure | S2 (scale), then S3's white point | before | before | RGBTone (white-point rolloff) |
 | White point (default) | S3 | before | before | RGBTone |
-| Whites | S3, with the white point | before | before | RGBTone |
-| Blacks | S3, after Whites (exact composition) | before | before | per channel (negative) |
+| Whites | S3, with the white point | before | before | RGBTone (+), `L255` gain (−, SDR RAW) |
+| Blacks | S3, after Whites (exact composition) | before | before | per channel (−, Auto ≤+25, rendered), `L255` gain (SDR RAW: Auto >+25, None >0) |
 | Highlights, Shadows | S3 | before | before | luminance gain |
 | Clarity | S3 | before | before | luminance gain |
-| Dehaze | S3 | before | before | per channel (positive: from the airlight) |
+| Dehaze | S3 | before | before | per channel (from/toward the airlight) |
 | Texture | before the profile curve (full-resolution detail) | before | before | per channel |
-| Contrast | S5, after the profile curve and looks | after | — | RGBTone |
+| Contrast | S5, after the profile curve and looks | after | — | PV2012 C1-smooth secant (SDR), RGBTone (HDR) |
 
 ### What the default render does in S3
 
@@ -83,72 +83,210 @@ alone (identity when W* = 1), with the toe of its black point below about 0.02:
 - The photo's maximum is that of its brightest channel on a reduced copy (128 pixels
   on the long edge): on a 920-pixel probe a bright spot counts fully from about 8 pixels
   across and not at 2, and twice as large on a probe twice the size. A red highlight
-  counts like a white one.
+  counts like a white one. Global `Highlights` moves this maximum (and therefore both
+  `W*` and `white3.bin`'s top) to the post-`Highlights` 128-pixel maximum, capped at
+  the sensor's white (`pipeline/tone.rs`, 2026-11-25): Camera Raw keys its highlight
+  rolloff on the photo as global `Highlights` leaves it, not as it finds it (the
+  highlight-side counterpart to `default_black` following post-`Shadows` `dark_key`).
+  Masked `Highlights`, HDR masters and rendered files leave the global white point
+  unchanged, and so does a converted negative, whose print has no default white point
+  (below).
 - The black point's toe does not follow the camera's baseline exposure. Engine 4 scaled
   it with the baseline (0.0015 × 2^(baseline + Exposure)), which crushed the deep
   shadows of files with a large baseline.
 - The curve family is measured on neutral ramps at quarter stops of W*; above W* = 4
   it repeats in two-stop steps. Predicted from the table and this rule, 60 probes with
   different sensor whites, image maxima, sizes of bright areas and Exposure settings
-  are within 0.00026 mean (0.0015 worst) encoded.
+  are within 0.00026 mean (0.0015 worst) encoded. For negative sensor whites
+  (`sensor < 0`, `W* ∈ [−1, 0)`), `GlobalTone::new` interpolates bracketing quarter-stop
+  `white.bin` rows geometrically at fixed `u = log2(x) − W*` (`y0^(1 − t) · y1^t`, for
+  `Whites ≤ 0` and the `tail` curve) rather than linearly blending half-stop `white3.bin`
+  rows at fixed `log`, keeping `y(2^W*) = 1` and exact identity in the linear region
+  between grid points (cutting neutral-ramp 24-patch max encoded error at `sensor = −0.62`
+  from `0.0749` to `0.0025` and `scene4/default` max error from `0.0157` to `0.0043`).
+- Before applying the white curve or masked Whites in RGBTone, `scene_tone::rgb_tone`
+  (and the GPU `scene_global`/`scene_mask` paths) clamps negative linear ProPhoto
+  channels to `0` for both RAW and rendered files, matching Camera Raw 18.7 so a
+  negative channel cannot lift the middle channel when `curve(0) == 0` (fixing both
+  deep cool-magenta rendered patches and wide-gamut / Camera Calibration RAW patches).
 
 Engine 4 clipped at 1 instead: a probe whose sensor white is at scene 4 rendered
 scene 1.0 at 1.0, where Camera Raw renders 0.69.
 
+A converted film negative renders as a print and gets neither the default white
+point nor the default black (`scene_tone/print.rs`,
+[negative conversion](negative-conversion.md#how-the-positive-renders)): the stage
+runs as for a photo whose sensor white is 1 and whose profile's DefaultBlackRender is
+None, so its default curve is the identity up to white, and before it a shoulder from
+0.8 brings the frame's measured maximum to 1 and takes colours above white towards
+neutral white (`GlobalTone`'s `shoulder`, `print::Shoulder::render`, on the CPU
+and the GPU's `scene_global`). Whites, Blacks and the masks' curves apply after it as
+on any photo; the shoulder follows the maximum as measured, not as global Highlights
+leaves it.
+
 ### Rendered files
 
 A JPEG, PNG or TIFF is treated as Lightroom treats it: as Camera Raw's default rendering
-of a scene. `develop::rendered` inverts that rendering — the white curve at keys 0 (sensor
-white, maximum, Whites level and white point all 1; no black point) followed by the ACR3
-default tone curve, both DNG RGBTone — once, when `photo::open_source` opens the file. The
-resulting pseudo-scene renders through the raw path with the Embedded profile, whose tone
-curve is ACR3. `photo_measures` pins a rendered file's sensor white and maximum to 1, so at
-default settings the render is the file (±1/255; finer in 16 bits). S0 highlight recovery
-is skipped (`quality::samples::recovered`): a rendered file's bright colours are its
-rendering, not clipping.
+of a scene. `develop::rendered` inverts that rendering — the S3 white curve at keys 0
+(sensor white, maximum, Whites level and white point all 1; no black point) applied DNG
+RGBTone fashion, followed by the S4 ACR3 default tone curve applied with Camera Raw's
+PV2012 hue-ratio-preserving tone operator (`camera_profiles::pv2012_tone`) — once, when
+`photo::open_source` opens an SDR rendered file. The resulting pseudo-scene renders
+through the raw path with the Embedded profile, whose S4 tone curve uses
+`CameraProfile::finish_rendered` (`pv2012_tone` on CPU and `P_RENDERED_TONE` in
+`develop.wgsl`). HDR masters (`hdr.is_some()`, including HDR rendered files whose master
+renders from `HdrLight` via `scene_from_light`) stay untouched.
+`photo_measures` pins a rendered file's sensor white and maximum to 1, so at default
+settings the render is the file (±1/255; finer in 16 bits) across every physical color
+gamut (sRGB, Adobe RGB, Display P3, Rec.2020); extreme out-of-Rec.2020 ProPhoto corners
+(brightest encoded channel ≥ 0.94 with darkest near 0) lie outside PV2012 ACR3's `[0, 1]³`
+range and clamp identically to Camera Raw 18.7 (e.g. linear ProPhoto `[1, 0.2811, 0]`
+renders as `[0.9991, 0.3077, 0.0374]`). S0 highlight recovery is skipped
+(`quality::samples::recovered`): a rendered file's bright colors are its rendering, not
+clipping.
 
-Measured against Lightroom Classic 15.6 (Camera Raw 18.7) on synthetic charts and 32
-photos: Exposure, Whites, Blacks and their combinations within about 1–2/255 on greys;
-Contrast with `basic_tone::RENDERED_PIVOT_OFFSET`. White balance is a matrix and a clip
-in S1 (`model::white_balance::rendered_white_balance`, see
-[colour pipeline](color-pipeline.md)). Known gaps: Highlights/Shadows on very dark or
-bright files, Saturation, Vibrance, Clarity, Dehaze, fully saturated colours at large
-Exposure, and parts of the cool magenta corner of Temp and Tint.
+Measured against Lightroom Classic 15.6 (Camera Raw 18.7) on synthetic charts (sRGB,
+Display P3, 16-bit TIFF) and real colorful CC0 JPEGs: Exposure (−1 to +4 EV) matches
+within about 1–2/255 on greys and saturated primaries alike (cutting synthetic chart
+Exposure +2/+3 max ΔE00 from 9.28/13.32 to 0.93/1.27 in sRGB and 11.90/20.07 to
+0.72/1.13 in Display P3, and real-photo saturated `C* > 40` Exposure +2/+3 mean ΔE00 by
+31–35%); Whites, Blacks and their combinations within about 1–2/255 on greys; Contrast
+with `basic_tone::RENDERED_PIVOT_OFFSET`. White balance is a matrix and a clip in S1
+(`model::white_balance::rendered_white_balance`, see [color pipeline](color-pipeline.md)).
+Saturation and Vibrance use rendered-file tables in `ColorMixer` (`rendered_sat_vib.bin`,
+see [color mixer](color-mixer.md#rendered-files)).
+
+For SDR rendered files (`is_rendered() && hdr_source.is_none()`; HDR rendered masters
+stay on the RAW/HDR path), S3 scene tone applies rendered-specific adjustments to account
+for the `F⁻¹`-inverted pseudo-scene (no sensor headroom above 1.0 and no `default_black`
+toe):
+
+- **Dehaze (`scene_tone/haze.rs`, `pipeline/tone.rs`, `gpu/develop.wgsl`):** estimates
+  optical depth with a Fast Guided Filter on linear relative luminance
+  `clamp(Y / Y_A, 0, 2)` (`r = 0.06 × long_edge`, `eps = 0.02`), storing `[mean_a, mean_b]`
+  and reconstructing per-pixel depth against full-resolution `clamp(Y / Y_A, 0, 2)` so
+  horizon and sky edges stay sharp and Exposure-invariant; uses `omega_rendered` (below
+  RAW at +25: `0.26` vs. `0.27`, higher at +50/+75: `0.50`/`0.72` vs. `0.46`/`0.67`, same
+  +100 endpoint `0.88`) and rational negative transmission `t = 1 / (1 + κ(|s|) · d)`
+  with `neg_strength_rendered` and `Ycap`.
+- **Clarity (`clarity_rule.rs`, `local_tone.rs`):** positive Clarity applies a
+  shift-invariant slope (`+0.06 × clamp(x − q90(base), −3.5, 1.0)`) to `G_flat` and
+  `1.08×` detail gain to `G_pix` before monotone projection so rendered midtones and
+  shadows do not over-lift; negative Clarity tapers `ClarityField` and `ClarityDetail`
+  in deep shadows (`smoothstep(−7.5, −5.0, log2(Y))`) where there is no `default_black`
+  toe.
+- **Shadows and Highlights (`local_tone_rule.rs`):** anchored to pre-Exposure file levels
+  (`x_pre = x − exposure`), `Shadows +` tapers in deep shadows
+  (`0.65 + 0.35 · smoothstep(−11, −7, x_pre)`) and `Highlights +` tapers near the 1.0
+  ceiling (`1 − 0.20 · smoothstep(−2.5, 0, x_pre)`) before monotone projection; `Shadows −`
+  and `Highlights −` stay unchanged.
+
+Remaining known gaps on rendered files: Dehaze (reduced across positive and negative
+amounts, though positive Dehaze still averages ~2.0–2.6 ΔE00 on held-out JPEGs), Clarity
+(reduced, ~1.8 ΔE00 mean at +100 on held-out JPEGs), Highlights/Shadows on very dark or
+bright files (reduced at `Shadows +` / `Highlights +` extremes), and bright-grey
+highlight roll-off under strong cooling / cool-magenta Temp and Tint (e.g.
+`Temp −50, Tint +50`, where Camera Raw rolls off boosted blue along an S3 white curve
+near `W* ≈ 8` while its pseudo-scene rises above 1 near white; see
+[color pipeline](color-pipeline.md)).
 
 ### Whites and Blacks
 
-- **Whites** is a curve family over scene values, applied RGBTone. Negative Whites
-  depends on the white point only; positive Whites stretches toward the photo's own
-  maximum: a photo 4 stops below its sensor's white gets most of those stops back at
-  +100 (a probe whose maximum is 0.25 maps 0.0625 to white). Two probes with the same
-  white point and maximum but different sensor whites differ too, so the table is
-  measured over sensor white × the photo's maximum below it × Whites (`white3.bin`).
-  On photos the level it stretches toward is not their maximum: a specular highlight
-  at the sensor's white does not stop it. For each of 22 training photos the level
-  that best reproduces Camera Raw's Whites +100 through the table is, within 0.1 stops
-  on average (median 0.06), twice the 99th percentile of the photo's luminance, at most
-  its sensor's white; its maximum misses by 1.0 stops on average, the 99.9th
-  percentile by 0.6. RAWmakase stretches toward that level; the white point keeps the
-  maximum.
+- **Whites** is a curve family over scene values. Positive Whites applies RGBTone and
+  stretches toward the photo's own bright bulk level: a photo 4 stops below its
+  sensor's white gets most of those stops back at +100 (a probe whose maximum is 0.25
+  maps 0.0625 to white). Two probes with the same white point and maximum but
+  different sensor whites differ too, so the table is measured over sensor white × the
+  photo's maximum below it × Whites (`white3.bin`).
+  On photos the level positive Whites stretches toward is not their maximum: a specular
+  highlight at the sensor's white does not stop it. For each of 22 training photos the
+  level that best reproduces Camera Raw's Whites +100 through the table is, within 0.1
+  stops on average (median 0.06), twice the 99th percentile of the photo's luminance
+  (capped at the sensor's white on rendered files, or `sensor.max(sensor.clamp(-1, 0) + 1)`
+  on RAW files, below); its maximum misses by 1.0 stops on average, the 99.9th
+  percentile by 0.6. For SDR positive Whites (`PhotoMeasures::whites_p99`, `whites_p01`),
+  a 3×3 median on the measurement copy removes isolated point-source highlights (such as
+  night streetlamps) before box-reduction to 128 px (`MAX_EDGE`); flat cells (where
+  as-shot luminance range `hi - lo <= 1e-4 * max(mean, 1e-6)`, e.g. blown-out skies or
+  uniform backgrounds, tested at as-shot white balance so Temp/Tint drags never flip a
+  cell) are excluded from `whites_p99`, while `whites_p01` is taken over all 128 px
+  cells. Plain `p99` stays untouched for HDR positive Whites. When the scene's dynamic
+  range `dr = whites_p99 - whites_p01` is below 5 stops, Camera Raw lifts the stretch
+  target by `0.2 * (5 - dr)` stops, capped at `sensor.max(sensor.clamp(-1, 0) + 1)` so
+  high-stratum negative-Exposure scenes (`sensor <= 0`) do not over-stretch. In
+  `GlobalTone::new`, positive Whites evaluates in `w_neg = sensor.clamp(-1, 0)`-normalized
+  coordinates (`m_norm = (stretch - w_neg).min(sensor.max(1))`, composed through
+  `white.bin(w_neg)` when `w_neg < 0`) and continues seamlessly beyond `below > 5` stops
+  (`m_norm < -5`) by shifting the converged `below = 5` curve horizontally by
+  `POS_WHITES_EXTRAP_ALPHA` per extra stop (`alpha = 1` at Whites +100, scale-invariant
+  in `log2(x) - stretch`). Rendered files (`rendered = true`) keep their legacy
+  `sensor_white` cap and 5-stop `white3.bin` clamp; the white point keeps the 128 px
+  maximum. Negative SDR Whites on RAW files (both `DefaultBlackRender::Auto` and `None`)
+  composes after the default white curve as a 129-sample uniform-linear `[0, 1]` LUT
+  applied as a scalar gain on `L255 = 0.25 R + 0.50 G + 0.25 B` (preserving channel
+  ratios and resolving the steep highlight shoulder near `y = 1`, uploaded to GPU as
+  `P_SCENE_NEG_WHITES`); rendered files keep RGBTone negative Whites. An HDR render's
+  positive Whites follows plain `p99` without the limit at the sensor's white
+  ([HDR](hdr.md#what-the-master-renders)).
 - **Blacks** composes after the white point and Whites exactly (encoded error 0.0000:
   Blacks maps their output). Negative Blacks maps the photo's darkest level to black
   when it lies above a fixed black point (about 0.016 scene); even a 4-pixel dark spot
-  counts, so the minimum is measured at higher resolution than the maximum. Positive
-  Blacks does not depend on it. Negative Blacks works on each channel.
+  counts, so the minimum is measured at higher resolution than the maximum. Negative
+  Blacks, the Auto `+0..+25` default-black fade, and rendered files work per channel;
+  SDR RAW positive Blacks above `+25` with Auto default black (remapped `[+25, +100] ->
+  [0, 1]`) and above `0` on `DefaultBlackRender::None` RAW profiles (`t = blacks`) apply
+  `blacks_none.bin` as a scalar gain on `L255 = 0.25 R + 0.50 G + 0.25 B` (keeping gain
+  `1.0` at `l >= 1.0` so SDR positive-Whites overshoot stays untouched).
 - **The default black** follows the photo's dark scene level, including camera
   baseline exposure and the user's Exposure. Its key is the 0.1th percentile of
   the measurement copy's luminance before red-eye correction and spot removal.
-  Positive global Shadows moves this key by its median log-luminance gain on the
-  measurement copy. This is a robust approximation to Camera Raw's moving black
-  response; using the unchanged key overstated the gain at negative Exposure.
-  A mask selects the response at its combined Shadows value locally, interpolating
-  prepared curves at steps of 0.1; pixels outside it keep the global response.
+  Global Shadows moves this key by its log-luminance gain: Camera Raw keys its default
+  black on the photo's levels as Shadows leaves them, not as it finds them (with and
+  without the profile's automatic black, the black's curve at Dehaze ±100 is a curve of
+  the rendered image, not the default render's; 2026-11-16). Both positive and negative
+  Shadows move it by the change in the 0.1th percentile of log luminance over the
+  measurement copy's active crop (`q0.001(post) − q0.001(pre)`): on 228 training photos at
+  Shadows −100, with the key left alone the tones four to eight stops under the top render
+  0.3 to 0.6 stop too dark, with the median gain 0.2 to 0.5, and with the darkest levels'
+  gain 0.04 to 0.14 (lighter tones within 0.02). Unifying positive Shadows to the same
+  `q0.001` shift (2026-11-24, with the local-Laplacian `G_base + G_pix` rule refitted on
+  targets extracted with that shift) also removes the systematic deep-shadow chroma
+  under-saturation on warm/green hues at Shadows +100 (`orange` 0.97 → 0.99, `yellow`
+  0.96 → 0.99, `green` 0.95 → 0.98 across 44 validation and stress photos). Highlights does
+  not move the key: moving it by Highlights' gain on the darkest levels changed Highlights
+  +100 on the training photos by 0.0002 (0.0118 against 0.0120 in the measure of
+  [the global rule](#the-global-rule)).
+  A mask selects the response at its combined Shadows value locally, from −100 to
+  +100, interpolating prepared curves at steps of 0.1; pixels outside it keep the
+  global response.
   Full-frame masked Shadows matches the global adjustment in Camera Raw probes
   with both Auto and None default-black rendering. Blacks retains its separate
   minimum-based key. On photos that key is almost always below `BLACK_KEYS`'s first
   row (−8 stops), so Blacks renders photos through that row; keying it on the 0.1th
   percentile changes nothing, and a key relative to the median gains under 0.1 ΔE00
-  on the train photos ([parity gaps](parity-gaps.md), 2026-10-20).
+  on the train photos ([parity gaps](records/parity-gaps.md), 2026-10-20).
+
+  **Positive Blacks works on the scene value, not on the default render.** On neutral
+  ramps with dark keys from −14 to −8, Camera Raw's Blacks +25 with the default black
+  equals the render without one (DefaultBlackRender None) to six digits, and +100
+  equals None's +100: the first 25 points remove the default black and the rest of
+  the slider is None's Blacks from 0 to +100, at any dark key and white point
+  (2026-11-12). `blacks_none.bin` holds None's curves (`scene-tone-tables.py
+  render-blacks-none`, `blacks-none-table`), and `positive_blacks` reads them on the
+  value without the default black from +25 up: within 0.011 EV RMS of Camera Raw on
+  those ramps. Before, `blacks.bin` was read after the photo's own default black,
+  though it was measured after the default black of a ramp whose key is −8, and photos
+  with darker keys came out 0.3 to 1.0 EV too light two to four stops above their key
+  (#474). Below +25 the default black fades out unevenly and by key (at +12.5, 0.90 of
+  it is left at a key of −8 and 0.69 at −12); the output goes from the photo's default
+  black alone to the value without it by the share of the way `blacks.bin`'s first
+  row, measured at a key of −8, has gone at the same scene value (exact at that key,
+  0.03 to 0.09 EV RMS at a key of −12), so a higher Blacks is never darker. Non-rendered
+  RAW profiles with `DefaultBlackRender::None` (e.g. Adobe camera-matching and linear
+  profiles) apply `blacks_none.bin` directly at `t = blacks` as an `L255` scalar gain
+  for `blacks > 0`, matching Camera Raw 18.7 on both neutral ramps and saturated colors;
+  rendered files (JPEG/PNG/TIFF, `rendered = true`) keep `blacks.bin` per channel as
+  calibrated against Lightroom.
 
   Camera Raw 18.7 neutral ramps with the same scene values and different camera
   baselines produce the same dark outputs; raising Exposure moves the response.
@@ -180,9 +318,11 @@ Exposure, and parts of the cool magenta corner of Temp and Tint.
 
 ### The global rule
 
-Positive Shadows and negative Highlights read a curve computed per photo from the
-photo's histogram of base levels (`local_tone_rule.rs`; measured and fitted by
-`scripts/corpus/scene-tone-rule.py`, 2026-10-27). The measurement: 1024-pixel
+Shadows and Highlights read a curve computed per photo from the photo's histogram of
+base levels (`local_tone_rule.rs`; measured and fitted by
+`scripts/corpus/scene-tone-rule.py`): positive Shadows and negative Highlights since
+2026-10-27, negative Shadows and positive Highlights since 2026-11-17 (below). The
+measurement: 1024-pixel
 mosaics of flat square patches whose log levels form a chosen histogram, patch
 positions permuted so level is uncorrelated with position, rendered with a linear
 profile at Shadows +100 and Highlights −100. On them Camera Raw's gain is a function
@@ -213,40 +353,62 @@ histogram lifts the same mid levels 0.9 to 1.4 EV. Highlights −100 pulls a pat
 clipped in every channel, one clipped in green only and one just under white all
 alike, −0.8 to −1.3 EV depending on the histogram: clipping as such does not hold
 whites, so a clipped sky that renders darker than Camera Raw's is a reconstruction
-difference ([parity gaps](parity-gaps.md#the-global-rule-2026-10-28)).
+difference ([parity gaps](records/parity-gaps.md#the-global-rule-2026-10-28)).
 
 A perfectly flat maximum is a degenerate case for Camera Raw. Texture of 0.03 stop on
 the brightest patch alone adds about 0.4 EV of Shadows lift to every dark patch and
 removes the two-valued Highlights collapse; texture elsewhere, or a brighter spot,
 does nothing. Flat charts and two-valued probes therefore never predicted photos; the
-training mosaics carry a faint blob texture, and the rule's two texture inputs are
-clamped so it cannot extrapolate on amplitude.
+unclipped training mosaics (including `sky-00..05` with `a = 0.01`), synthetic scenes
+and gap probes carry non-zero variation below ceiling so they do not collapse at a flat
+3-channel maximum, and the rule's two texture inputs are clamped so it cannot
+extrapolate on amplitude. Those unclipped mosaics, scenes and gap probes are also
+written with realistic camera white-balance headroom (`AsShotNeutral = (0.5, 1.0, 0.7)`):
+neutral `(1, 1, 1)` DNGs pull Camera Raw's `Highlights −100` `0.25–1.4 EV` deeper near
+sensor white than real cameras (whose channel ratios saturate on the
+`min(AsShotNeutral) ≤ 0.5` plateau), while `Shadows +100` is invariant. The dedicated clipped-patch mosaic families keep constant squares as designed (`clip-00..17`
+at neutral `(1, 1, 1)` because its `all` (`1.3`), `green` (`[0.6, 1.3, 0.6]`) and `near`
+(`0.95`) patches assume `sensor_white = 1.0` — `pks[0] >= WHITE` censors the `all` and
+`green` top patches, while the 6 `near` mosaics stay uncensored around `0.95` and pull
+`−0.99` to `−1.18 EV` rather than collapsing; `clipwb`, `clipwb2` and `partial` cover
+clipped and near-white patches under non-neutral white balance).
 
-The rule is an ensemble of four small networks (22 inputs, two hidden layers of 64,
+The rule is an ensemble of four small networks (24 inputs, two hidden layers of 64,
 two outputs; fitted from different seeds and averaged, since one fit's gain at a level
 varies by 0.1 to 0.3 EV with the seed on real photos and the average lowers held-out
 error in every depth band) from level-relative descriptors of the histogram: the
 level's distance below the top (the maximum of the base) and above the bottom (0.1th
 percentile), from the mean and five quantiles, the cumulative fraction at the level,
 the range, the mass in eight bands of stops around the level, two global texture
-measures, and the fine and coarse texture of the pixels at the level itself. That last
-pair is what a histogram cannot see: Camera Raw lifts a smooth dark region far less
+measures, the fine and coarse texture of the pixels at the level itself, and the
+fraction of the frame within one and within two stops of the top. The texture pair
+is what a histogram cannot see: Camera Raw lifts a smooth dark region far less
 than a rough one at the same depth (on dark regions under a fixed sky, 1.95 against
 3.21 EV seven stops down and 2.71 against 4.11 ten stops down; broad shapes count as
 texture too), and a rule without it over-lifted a dusk freeway's smooth sky and road
 by 0.4 EV. The measure is the median absolute residual of a 2-pixel and a 12-pixel
 box mean over the pixels within half a stop of the level, since an RMS is dominated by
-the few edge pixels whose residual spans stops. It is trained on 438 mosaics (random
+the few edge pixels whose residual spans stops. The last pair tells the rule how
+sparse the top is: the top is the maximum, so a clipped spot of a fraction of a
+percent of the frame sets it, and on mosaics a square of 0.2 to 12% of the frame one
+or two stops over the rest adds only 0.05 to 0.09 EV to Camera Raw's lift of the dark
+patches, whether the square is unclipped, clipped in one channel or in all three
+(2026-10-30). Without the pair every deep level of such a photo read as farther below
+the top than Camera Raw lifts it, by up to 2 EV on a sunlit field under a clipped sky.
+It is trained on 496 mosaics (random
 histograms at fixed and random texture, histograms sampled from the training photos'
 base levels, small bright and small dark minorities above or below a gap, a few tiny
 bright spots in a dark field, deep ranges, bimodal deep-and-mid histograms, clipped
 top patches, smooth skies of varying texture and extent over textured ground, dark
-regions of varying texture under a fixed sky, and coloured patches of equal
-luminance) and on 221 training photos of all three families
+regions of varying texture under a fixed sky, colored patches of equal
+luminance, and clipped squares and patches under a non-neutral white balance, so that
+they reconstruct above the white as a photo's do) and on 283 training photos: the
+221 of all three families' training sets and 62 more CC0 raw.pixls.us photos chosen
+for small clipped spots, skies over deep ground, large bright areas and heavy clipping,
 rendered with the linear profile, with targets counted down to 13 stops under white:
 a first fit that stopped at 9 stops had never seen the deepest tones and lifted a
 sunlit cabin's floor 2 EV where Camera Raw lifts it 3.7. The inputs come from the engine's own
-measurement map of each probe and photo (`RAWMAKASE_RULE_DUMP`, the `taps` step): a
+measurement map of each probe and photo (`render --rule-dump`, the `taps` step): a
 re-implementation of the map differed in its dark tail, since the engine averages
 signed camera values before the matrix, and a rule fitted on the re-implementation
 over-lifted bright-keyed photos by half a stop. Evaluated once per photo at 48 base
@@ -265,9 +427,9 @@ mean square, median over photos): held out by photo the ensemble sits at 0.17 (S
 on the train sets against main before the rule, median ΔE00: Shadows +100 2.12 → 1.53
 (7 of 14 photos better, 0 worse), +50 1.19 → 0.97, Highlights −100 1.53 → 1.27 (6
 better, 0 worse), −50 1.12 → 1.01. The validation gate's figures are in [parity
-gaps](parity-gaps.md#per-level-texture-and-the-ensemble-2026-10-28).
+gaps](records/parity-gaps.md#per-level-texture-and-the-ensemble-2026-10-28).
 
-Measured and not in the rule: the pull and the lift are colour-blind (at equal
+Measured and not in the rule: the pull and the lift are color-blind (at equal
 luminance Camera Raw pulls neutral, blue, orange, green and cyan patches alike at
 Highlights −100 and keeps their saturation), a sky's pull grows only mildly with its
 cloud texture (0.3 EV from faint to strong, saturating) and strongly with how small
@@ -282,6 +444,242 @@ scene-probe test). Textured dark squares in a bright field, by contrast, are lif
 by their level alone (depth 5: 1.8 to 2.4 EV from 16 to 512 pixels). The rule reads
 such scenes through the histogram alone: the shadow-gap probe lifts 0.4 EV against
 Camera Raw's 0.6.
+
+**Negative Shadows and positive Highlights (2026-11-17).** Until then both rendered
+from tables of the base level relative to a key (the photo's mean luminance for
+Shadows, halfway between two percentiles for Highlights), and those were the two
+settings where the engine followed Camera Raw's differences from photo to photo
+least. On 108 training photos, the lift of the 32-pixel level by stops under the
+photo's top (root mean square over photos of the engine's less Camera Raw's): at
+Shadows −100 0.10, 0.15, 0.21, 0.29, 0.38 and 0.52 EV from the first to the sixth
+stop, where Camera Raw's own lift varies by 0.09 to 0.69 from photo to photo; at
+Highlights +100 0.34, 0.38, 0.31 and 0.27 in the top four stops against a spread of
+0.55 to 0.44. Positive Shadows' and negative Highlights' rule left 0.05 to 0.27 and
+0.23 to 0.10 against spreads of 0.09 to 0.59 and 1.39 to 0.59.
+
+Camera Raw's Highlights +100 follows how dark the photo is: its lift of a photo's top
+stop is 0.35 to 1.69 EV (10th to 90th percentile of 134 training photos) and
+correlates −0.86 with the photo's median level; the bright areas of low-key photos (a
+window in a dark room, a street at night) are lifted 1.3 to 3.3 EV where the table
+lifted 0.5 to 1.9, and a daylight scene near white 0.1 where the table lifted 0.5.
+A level's place in the histogram does not tell these apart, so the second ensemble
+also reads the level and the photo's top, median and mean themselves
+(`local_tone_rule_ext_data.rs`, 28 inputs; with the histogram's 24 alone the
+held-out error at Highlights +100 was 0.130 EV against 0.112). It is fitted on 436 of
+the mosaics above and 213 training photos at Shadows −100 and Highlights +100. Held out
+by photo in four folds, its curve is 0.20 to 0.24 EV (Shadows −100) and 0.13 to 0.14 EV
+(Highlights +100) from the target on the median photo, where the same fit gives 0.17
+to 0.20 and 0.13 to 0.15 for the first ensemble's two settings.
+
+The slider scales the curve linearly. On 243 training photos Camera Raw's lift in
+stops at Shadows −50 is 0.49 to 0.50 of that at −100 at every level, and at Highlights
++50 0.50 of that at +100 from two stops under the photo's top down, rising to 0.56 in
+the last half-stop.
+
+The second ensemble's targets are not the gains read off Camera Raw's renders. The
+stage applies the rule's gain and then its white curve, which is fitted per photo and
+compresses everything near the photo's top (the default render above); Camera Raw's
+renders show its gain after its own curve. Three rules follow, each found by a build
+that failed without it ([the record](records/parity-gaps.md#negative-shadows-and-positive-highlights-by-the-global-rule-2026-11-17)):
+
+- A target is the gain that gives Camera Raw's result through the engine's white curve
+  of that photo, which the engine writes out with the measurement map
+  (`render --rule-dump`), also above the photo's top: three quarters of the training
+  photos top out under 0.9 of white, and Highlights +100 takes their bright areas above
+  their own top. Predicting Camera Raw's Highlights +50 render from its default and
+  +100 renders as this gain, linear in the slider, is off by 0.00 to 0.02 stop in the
+  top two stops; as a gain on the output, by 0.02 to 0.04.
+- A clipped result is a bound. At the black floor the gain was at most what the render
+  shows. At white it was at least what takes the pixel's brightest channel to the level
+  the engine renders white, and a quarter stop more, so that the fit's own scatter does
+  not leave half of those pixels just under white. The brightest channel decides, not
+  luminance: more than half of the pixels Camera Raw newly clips at Highlights +50 are
+  colored highlights with a luminance under 0.97.
+- Where the full slider clipped, a photo's render at half the slider gives twice its
+  own gain.
+
+The second ensemble reads a bottom that a few black pixels cannot set. The histogram's
+bottom is the 0.1th percentile of the base levels, and a hole, a black object's core or
+a black sensor border the render crops away puts it stops under everything else; the
+rule then read every mid-tone as far above the bottom and darkened it. The four training
+photos whose bottom sat more than four stops under their 10th percentile were the four
+worst at Shadows −100, their mid-tones 0.3 to 0.9 stop too dark, while the eight between
+three and four stops were as good as the rest. Its bottom is therefore held within 3.5
+stops of the 10th percentile, and darker levels read as that bottom (`BOTTOM_GAP`; the
+worst of the four, 0.0545 → 0.0221 at Shadows −100 and 0.0921 → 0.0519 at Highlights
++100; a validation photo of this kind, which the constant was not chosen on, 6.29 →
+0.62 ΔE00 at Shadows −100 against the table's 2.21). The first ensemble reads the bottom it was
+fitted with, and has the same weakness: that photo's darkest tones are 9 ΔE00 off at
+Shadows +100.
+
+On 228 training photos (the engine's change against Camera Raw's on the same default
+render, root mean square of the difference of cube roots of linear values, where 0.01
+is about 1.2 L\*; main → the rule, median and 90th percentile):
+
+| Setting | Median | 90th percentile | Photos better / worse | Pixels at white: Camera Raw, main, the rule |
+| --- | --- | --- | --- | --- |
+| Shadows −100 | 0.0118 → 0.0068 | 0.0195 → 0.0107 | 202 / 11 | |
+| Highlights +100 | 0.0159 → 0.0106 | 0.0376 → 0.0177 | 197 / 20 | 0.89%, 0.94%, 1.00% |
+| Highlights +50 | 0.0083 → 0.0059 | 0.0184 → 0.0112 | 171 / 21 | 0.57%, 0.48%, 0.48% |
+
+About half of the gain at negative Shadows is the default black's key (see the default
+render above); its disagreement with Camera Raw on which pixels are black falls from
+1.82 to 0.81 points per photo, and the lift's error four to eight stops under the top
+from 0.37, 0.52 and 0.62 EV (RMS over photos) to 0.16, 0.25 and 0.30. At Highlights
++100 the lift's error in the photo's top stop falls from 0.29 to 0.10 EV and its mean
+from −0.14 to 0.00; the disagreement on which pixels are white from 0.44 to 0.26 points
+per photo (at +50 0.12 and 0.11).
+
+On the validation sets (the median ΔE00 of each photo; median and mean over the three
+main families' 29 Shadows and 32 Highlights photos): Shadows −100 0.78 → 0.54 and 1.04 →
+0.66, −50 0.74 → 0.50 and 0.78 → 0.60, −25 0.57 → 0.50; Highlights +100 0.95 → 0.81 and
+1.27 → 1.02, +50 0.75 → 0.67 and 0.89 → 0.79, +25 0.61 → 0.50. On the stress families'
+24 photos the means fall alike (Shadows −100 0.84 → 0.70, Highlights +100 1.55 → 1.13,
++50 1.08 → 0.88) and two medians do not (Shadows −100 0.60 → 0.62, Highlights +50 0.78
+→ 0.79). The gate's regression rule, which fails a stratum when any window of any photo
+is 2 ΔE00 further from Camera Raw or a photo's clipping disagreement grows by half a
+point, fails 42 of 432 setting and stratum pairs: at Highlights +100, 585 windows on 18
+photos are that much worse and 3,132 on 32 photos that much better; at Shadows −100, 32
+on 4 against 1,306 on 19. The band of L\* ≥ 90 goes from 3.02 to 2.18 at Highlights
++100 and from 2.13 to 2.05 at +50, but from 1.55 to 1.67 at +25; the band of L\* ≤ 10
+from 0.93 to 0.67 at Shadows −100.
+
+Still wrong after it: photos shot with an in-camera aspect crop, whose measurement copy
+covers the whole sensor area where Camera Raw renders and measures the crop (of the 243
+training photos, 15 have no linear profile to render with and 15 more do not align with
+their renders, most of them for such a crop; none of the 30 is in the fit); a tail of daylight photos whose sky and mid-tones the rule lifts
+less than Camera Raw does (20 of the 228 are worse than with the table at Highlights
++100); and the synthetic scenes the tables were fitted on, where the tables stay closer
+at Highlights +50 (the error of the setting's effect on the three test scenes 0.023,
+0.036 and 0.012 EV with the tables, 0.043, 0.077 and 0.019 with the rule; at Shadows
+−50 0.019, 0.067 and 0.066 against 0.013, 0.014 and 0.075, the third scene further
+with the rule). The synthetic chart's flat
+patches are a degenerate case for both controls: its Highlights +100 is 7.0 ΔE00 from
+Camera Raw's on average where the table's was 6.2 and its Highlights +60 4.9 where the
+table's was 4.2, its Shadows −100 4.9 where the table's was 6.2 and its Shadows −60 3.0
+where the table's was 3.7.
+
+The earlier fitted tables (`local_tone_data.rs`, `shadow_context.rs`, the
+regional level and the Highlights tail's fine mean) were removed once every
+Shadows/Highlights render and mask used the global rule's curves.
+
+**Shadows and Highlights together (2026-11-17).** Camera Raw's render of the two
+sliders is not the product of their single gains, which is what the stage rendered until
+then. On 60 training photos (scene values through a linear profile), the lift of the
+32-pixel level at a combined setting less the sum of the two single-slider lifts, by
+stops under the photo's top:
+
+| Setting | 0–1 | 1–2 | 2–3 | 3–4 | 4–5 | 5–6 | 6–8 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Shadows +100, Highlights +100 | +0.25 | +0.36 | +0.43 | +0.45 | +0.47 | +0.48 | +0.47 |
+| Shadows −100, Highlights −100 | −0.44 | −0.47 | −0.48 | −0.49 | −0.53 | −0.52 | −0.45 |
+| Shadows +100, Highlights −100 | +0.23 | +0.13 | +0.04 | −0.03 | −0.10 | −0.16 | −0.21 |
+| Shadows −100, Highlights +100 | −0.13 | −0.09 | −0.02 | +0.05 | +0.13 | +0.19 | +0.22 |
+
+Moved the same way the two brighten or darken every level by nearly half a stop more
+than their sum; moved opposite ways each does less at its own end. Exposure does not
+enter (Exposure ±1 with either slider is the sum of the single renders below the top
+stop), Whites with Highlights is the sum within 0.08 stop, and Blacks reads what
+Shadows leaves, as the stage already applies it.
+
+What fits Camera Raw's combined renders to 0.01–0.05 stop per photo is a blend: with
+both sliders set, each one's curve gives up a fraction of its shape for a uniform gain
+at the curve's extreme,
+
+`gain(level) = s · ((1 − fs) · S(level) + fs · S_ext) + h · ((1 − fh) · H(level) + fh · H_ext)`,
+
+with `S` and `H` the photo's unit curves of the sliders' signs (the global rule's) and
+`S_ext`, `H_ext` their gains at the 1st and the 99th percentile of the photo's base
+levels: the level its pixels reach, not the end of the curve's table, which runs a stop
+past them (a build that read the table's end overshot by half a stop). Each slider
+then protects the other end of the tonal range less than it does alone
+(`local_tone_rule::Pair`). Two other readings were tried on the same renders and
+rejected: one slider's curve read at the level the other leaves, and one slider's rule
+reading the photo as the other left it; each helps one sign combination and worsens
+others ([the record](records/parity-gaps.md#shadows-and-highlights-together-are-not-the-sum-of-each-alone-2026-11-17)).
+
+The fractions do not depend on the sliders' size, only on their ratio and signs. At
+half of both sliders they are what they are at ±100, and a slider's fraction grows with
+the other slider up to equal amounts and stays there beyond, with no jump at zero (16
+training photos, one slider at +100 and the other at a tenth, a quarter and a half of
+it; median fraction as a share of that at equal sliders): 0.00–0.03, 0.08–0.11 and 0.31
+for two sliders of one sign, and 0.17–0.20, 0.42–0.50 and 0.75–0.83 for opposite signs.
+The stage ramps a fraction in as the ratio's power 1.7 for one sign and as
+1 − e^(−2.4 × ratio), scaled to reach 1 at equal sliders, for opposite signs
+(`local_tone_rule::ramp`).
+
+The fractions at equal sliders differ by photo (Highlights' between 0.15 and 0.5 on
+half of the photos) and by the sliders' signs, and a photo's own agree from one sign
+combination to another (correlation 0.5 to 0.99). Since 2026-11-24 `Pair` also predicts
+a uniform log2 shift `c0` (scaled by `min(|s|, |h|) · ramp(min/max, same)` and clamped to
+`±1.5 EV`) alongside the two blend fractions, from 14 photo inputs: the six curve
+descriptors above (reach, extreme magnitude and reciprocal extreme for both sliders) plus
+eight histogram brightness descriptors (`top`, `q50`, `mean`, `bot`, `top − q50`,
+`q50 − bot`, `q90 − q10`, `lin_mean − mean`), z-scored and clamped to `±4σ`
+(`local_tone_rule_pair_data.rs`, fitted by `scene-tone-rule.py pair`). Each sign
+combination is fitted to Camera Raw's own pair interaction `I = gp − gs − gh` (rather than
+the single-curve-polluted residual `−E`) with each pair's own `dark_key` shift undone, over
+per-pair unclipped pixels of 212 training photos. In `pipeline/tone.rs`, `default_black`'s
+dark-key shift divides out the Highlights-only gain,
+`log2(gain([s, h, 0]) / gain([0, h, 0]))`, so it stays bit-identical for single sliders,
+continuous at `s → 0`, and captures the full pair interaction when both sliders are set.
+Held-out five-fold CV gain error (EV RMS over pixels, median (mean) over 212 photos;
+plain sum → 14-feature `Pair` fitted on `I`): `S+100/H+100` `0.324 (0.432) → 0.155 (0.212)`
+(`187/14` closer/further by 0.02 EV), `S−100/H−100` `0.325 (0.439) → 0.169 (0.230)`
+(`171/23`), `S+100/H−100` `0.160 (0.191) → 0.143 (0.174)` (`84/29`), `S−100/H+100`
+`0.179 (0.210) → 0.152 (0.183)` (`110/26`).
+
+On the four `pairs-validation` sets (33 photos) and six `mixed-validation` sets (56 photos)
+against the 2026-11-24 Laplacian build (`v6.1-metric2`, pooled median / mean ΔE00):
+`shadows-100+highlights-100` `1.25/1.17 → 0.86/1.05` (`18/5` better/worse),
+`shadows+100+highlights+100` `2.76/3.20 → 2.62/3.07` (`21/11`),
+`shadows+60+highlights-60+whites+30+blacks-30` `1.16/1.48 → 1.09/1.48`,
+`shadows+100+highlights-100` `1.42/1.85 → 1.39/1.81` (`14/10`),
+`shadows-100+highlights+100` `0.98/1.11 → 0.95/1.11` (`8/5`),
+`shadows+80+highlights-30` `1.26/1.65 → 1.24/1.65` (`9/7`), and
+`shadows+50+highlights-50` `0.71/1.03 → 0.70/1.02` (`8/1`, all six `mixed-validation` sets
+passing). Single-slider renders and `mask-exposure+shadows` (`0.68/1.02`, `0/0`) stay
+bit-identical. Masks carry the same blend and shift on both CPU and GPU (`P_PAIR: 16`). An
+HDR master keeps the sum of the two curves, which is what its renders were judged with.
+
+**Local Laplacian base and additive pixel-contrast curve `G_pix(l)` (2026-11-24).**
+Replacing the guided-filter base with a local Laplacian base level (`local_tone.rs`,
+`LAPLACIAN_SIGMA = 1.5`) and decomposing all four Shadows/Highlights directions into an
+additive pair `G_base(base(x, y)) + G_pix(l(x, y))` removes the detail flattening of a
+base-only gain without introducing edge halos. At render resolution, Shadows and
+Highlights upsample the 512 px local Laplacian map via per-corner 3×3 local linear
+guided upsampling (`UPSAMPLE_RADIUS = 1`, `UPSAMPLE_EPSILON = 0.05`, clamping `lap`'s
+linear slope `a` to `[0, 1]` and using the self-guided slope `a_g = var / (var + ε)` for
+`g_hat` in the per-corner `LAPLACIAN_SIGMA` remapping before spatial bilinear blending)
+so multi-stop silhouettes do not bleed a map-cell halo into smooth backgrounds while
+soft bokeh transitions keep `∂base/∂l` near the bilinear remap's bound and free of
+solarization bands, whereas positive Clarity
+keeps the bilinear-remapped full-depth base (`LocalToneMap::clarity_base`) it was fitted
+on. Both ensembles take the same 32 features (the 28 histogram/texture descriptors plus
+`[top, q50, mean, x]`), trained as 4-member dual-head MLPs (`H = 64`, `local_tone_rule_data.rs` and `local_tone_rule_ext_data.rs`,
+fitted by `scripts/corpus/scene-tone-rule.py`); `G_pix(l)` spans `[bot, top]` and holds
+flat outside, projected together with `G_base` so both `l + G_pix(l)` and
+`l + G_base(l) + G_pix(l)` stay nondecreasing. `Pair` (`local_tone_rule_pair_data.rs`) is
+refitted with `G_pix(l)` included, and `RuleStats` tallies only the active default crop
+(`active_crop_rect`) on cropped sensors while `measurement_source` clamps optical-black
+default-crop margins and dark built-in barrel-distortion corners. Across all 23 affected
+validation sets (all six Camera Raw 18.7 families plus Sony A7R VI, against
+`main-6ef32ab87-metric2`, pooled medians): Shadows +100 `1.74 → 1.19`, Adobe Color
+Shadows +100 `1.36 → 0.95`, Shadows +50 `0.88 → 0.81`, Shadows −100 `0.54 → 0.51`,
+Highlights +100 `0.86 → 0.68`, Highlights +50 `0.70 → 0.58`, Highlights −100 `0.72 → 0.64`,
+Highlights −50 `0.58 → 0.52`, Shadows +100 / Highlights +100 `3.73 → 2.76`, Shadows +100 /
+Highlights −100 `1.82 → 1.42`, Shadows +50 / Highlights −50 `0.84 → 0.70`, and masked
+Exposure + Shadows `0.76 → 0.68` (22,349 regional windows >2 ΔE00 better vs 5,229 worse,
+4.3×). On the synthetic chart, `shadows+100` improves `3.63 → 1.51`, `shadows+60`
+`1.96 → 0.94`, and `highlights-100` `10.85 → 7.17`; only `amount-look-150` (mean
+`1.29 → 1.24`, p95 `3.25 → 3.60`), `amount-look-200` (mean `1.51 → 1.58`, p95
+`4.07 → 5.34`), `scene1/H-100` (mae `0.0092 → 0.0072`, effect `0.056 → 0.038 EV`,
+`max 0.0551 → 0.0799`), and `scene3/S-50` (`mae 0.0013 → 0.0019`) update their
+accepted-distance baselines, alongside the 17 Shadows/Highlights engine snapshots on
+`synthetic-d65`. Remaining gaps outside S3 tone mapping: 7–10% lower chroma in
+sensor-clipped bright highlights recovered under Highlights −100 (S0 highlight
+reconstruction; unclipped highlights sit at 0.99–1.00 across all six hue bands) and
+extreme night/specular-light outliers under same-sign `Pair` (`Shadows +100 / Highlights +100`).
 
 ### Local operators
 
@@ -363,6 +761,8 @@ training photos have no such scene. Highlights −100 on bright photos is short 
 rule's material improvement (1.53 against engine 4's 1.67). A median key for Highlights
 fitted the photos' scene gain better in cross-validation at every position but rendered
 the training photos worse (+100 1.37 → 1.44, −100 1.30 → 1.41), so the key is unchanged.
+Since 2026-11-17 positive Highlights follows the global rule, which reads the base level
+itself; these tables are what a map without the rule evaluates.
 
 **Negative Highlights past the table.** The table spans base levels up to 7 stops over
 the key, and past it each row used to hold its last column, so Highlights −100 stopped at
@@ -388,11 +788,12 @@ and up −6.4. In one photo (a window with blinds in a dark kitchen) Camera Raw 
 the bright slats nearly untouched: its mask of reference pixels at L* ≥ 90 averaged
 L* 92 where the main branch rendered 60 and the first tail 53, flattening the slats to
 one grey (that mask's ΔE00 went from 23.1 to 29.5). A guided base follows contrasty fine
-structure pixel by pixel, so a steep tail turns its detail into a plateau. The tail now
-reads the base capped at 0.5 stops over the mean of log luminance in a 5 × 5 window of
-the map, taken as the largest such mean within the same reach (`TAIL_RADIUS`,
-`TAIL_MARGIN`; the `LOCAL_FINE` grid on the GPU): unchanged on a block or a lamp,
-lower on stripes and specks. Without the largest-mean step the block's first two map
+structure pixel by pixel, so a steep tail turns its detail into a plateau. Under the
+earlier guided-base tables (since removed in favor of the global rule over the local
+Laplacian base), the tail read the base capped at 0.5 stops over the mean of log
+luminance in a 5 × 5 window of the map, taken as the largest such mean within the same
+reach (`TAIL_RADIUS`, `TAIL_MARGIN`; the former `LOCAL_FINE` grid on the GPU): unchanged
+on a block or a lamp, lower on stripes and specks. Without the largest-mean step the block's first two map
 pixels, whose window includes the dark frame, were pulled up to 3 stops less than its
 inside, a bright rim. A larger window (9 × 9 and up), or no
 margin, gave back some of the gain of the lamp and ceiling-light photos. This follows
@@ -400,20 +801,22 @@ Camera Raw's size dependence only where it mattered in the photos: squares of 4 
 16 pixels are pulled −0.3 and −2.3 EV against Camera Raw's −1.1 and −2.9, and a large
 block −3.6 against −6.4.
 
-**Positive Shadows: the two-scale lift.** On the training photos Shadows +100 left the
+**Positive Shadows: the two-scale lift (historical, superseded by the global rule).** On the training photos Shadows +100 left the
 darkest display tones (L* below 15) 5–7 L* too light, almost all of it from small dark
 areas (0.2–3.5% of the frame) inside brighter surroundings, which Camera Raw lifts less
-than large dark areas at the same base level. A second level fixes most of it: the
+than large dark areas at the same base level. A second level fixed most of it under the
+fitted-table engine: the
 *regional level* K, a bilateral blur of the map's log luminance much wider than the base
 (σ 25% of the long edge, range σ 4 stops; `clarity.rs`'s bilateral grid at one scale).
-Positive Shadows' gain is a table of the base level less K plus a table of K less the
-Shadows key (`SHADOWS_DETAIL`, `SHADOWS_REGION`), fitted together by least squares on the
+Positive Shadows' gain was a table of the base level less K plus a table of K less the
+Shadows key (the former `SHADOWS_DETAIL`, `SHADOWS_REGION`), fitted together by least squares on the
 training photos at the renders' size (1024 pixels), with the region table held at 0 at
-the key (a constant could otherwise move between the tables). K is read from the map like
-the base level, so region and preview size do not change it. Negative Shadows keeps the
-base-level table: an earlier two-scale fit made Shadows −100 worse on validation (bands
-20–40 L* about 3.5 too light on bright photos). Masks read the same three tables at their own
-slider value.
+the key (a constant could otherwise move between the tables). K was read from the map like
+the base level, so region and preview size did not change it. Negative Shadows kept the
+base-level table (an earlier two-scale fit made Shadows −100 worse on validation, bands
+20–40 L* about 3.5 too light on bright photos) until it took the global rule's curve on
+2026-11-17. Masks read the same three tables at their own
+slider value before the global rule replaced them.
 
 Chosen on the training photos alone (cross-validated by photo, 2 and 4 folds, EV of scene
 gain): at Shadows +100 the error falls from 0.248 to 0.163 and in the deep shadows (base
@@ -432,22 +835,22 @@ to −0.2–6.1 L*. Still failing: Shadows +100 with Adobe Color on bright photo
 within 1.3), where Camera Raw's Highlights darkens bright areas less when Shadows is raised
 than the sum of the two gains does.
 
-**Sparse highlights in dark scenes.** The mean-only Shadows key under-lifts
-large dark areas when small bright gaps are scattered through the image. The same
+**Sparse highlights in dark scenes (historical, superseded by the global rule).** The mean-only Shadows key under-lifted
+large dark areas when small bright gaps were scattered through the image. The same
 input histogram arranged as a bright strip needs a different correction in Camera
-Raw. Positive Shadows now adds a calibrated scene-context offset to its regional
-key; negative Shadows and Highlights keep their keys. Ten log-luminance percentiles
-and luminance/texture distributions at four spatial scales distinguish these cases.
-All statistics are relative to mean luminance, so increasing Exposure does not
-activate the correction. The existing measurement copy defines the spatial scale;
-CPU, GPU and masks share the corrected key.
+Raw. Under the fitted-table engine, positive Shadows added a calibrated scene-context
+offset to its regional key (`shadow_context.rs`); negative Shadows and Highlights kept
+their keys. Ten log-luminance percentiles
+and luminance/texture distributions at four spatial scales distinguished these cases.
+All statistics were relative to mean luminance, so increasing Exposure did not
+activate the correction. The existing measurement copy defined the spatial scale;
+CPU, GPU and masks shared the corrected key.
 
-The calibration contains 137 anonymous contexts (22 photos, 115 synthetic scenes).
-`data/shadow-context.json` keeps their 34 statistics and squared gain-error curves
-for offsets −2..2 EV, without pixels, profiles or private paths. Regenerate the
-runtime table with `python3 scripts/corpus/shadow-context.py`; `--check` checks it
-without rewriting it. The minimum includes a weak 0.002·offset² penalty. Smooth
-inverse-distance weighting, with bandwidth set by the third neighbour, interpolates
+The calibration contained 137 anonymous contexts (22 photos, 115 synthetic scenes),
+originally stored in `data/shadow-context.json` and generated by
+`scripts/corpus/shadow-context.py` (both removed along with `shadow_context.rs` once the
+global rule replaced the fitted tables). The minimum included a weak 0.002·offset² penalty. Smooth
+inverse-distance weighting, with bandwidth set by the third neighbour, interpolated
 these bounded offsets without switching abruptly between reference scenes.
 
 The reported tree photo is explicitly a calibration case. Independent checks include
@@ -500,56 +903,100 @@ were fitted with.
 
 ### Dehaze
 
-On synthetic scenes Dehaze works on each channel by its level relative to the photo's
-bright end (the 99th percentile of luminance): no change at the top and about −0.5 EV a
-few stops below at +40. A curve per amount explains ±40 to 0.10 (doing nothing:
-0.36–0.64) and +100 to 0.46 (1.22) in cross-validation; the rest is spatial. On the 22
-training photos the same curves fitted on the photos themselves do better at every
-amount (cross-validated by photo, per-channel gain in EV): +100 0.54 against 0.69 for
-the synthetic curves and 0.90 for doing nothing, +40 0.16 (0.18, 0.30), −40 0.14 (0.16,
-0.57), −100 0.34 (0.39, 1.45). **Negative Dehaze** uses these photo-fitted curves. In Camera
-Raw's renders of the train photos it is rather a veil: sized by the photo's median luminance,
-coloured like the airlight, fading toward black, with a contrast change per photo (display
-slope 0.34–1.33) that follows the airlight's brightness. A veil model without that per-photo
-contrast term improved the median but made 11 of 26 photos worse ([parity
-gaps](parity-gaps.md), 2026-10-20).
+Both positive and negative Dehaze use a single dark-channel atmospheric haze model
+(`scene_tone/haze.rs`, GPU port in `gpu/develop.wgsl`), applied in scene-linear
+ProPhoto RGB in S3 before `GlobalTone` (`white_curve` and `default_black`). On 99
+linear-profile Camera Raw 18.7 training photos, the implied optical depths of Dehaze
++100 and Dehaze −100 correlate 0.996 (median), and both signs mix linearly with the
+same chromatic airlight `A`.
 
-**Positive Dehaze** is a dark-channel haze removal model (`scene_tone/haze.rs`), on the
-scene tone stage's input (linear ProPhoto), measured on the photo's measurement copy (512
-pixels on the long edge) at Exposure 0:
+The haze is measured once per photo on its measurement copy (512 pixels on the long
+edge) at Exposure 0, the first time a render has non-zero Dehaze globally or in an
+active mask (`needs_haze`), and kept in the stage cache alongside the photo's measures:
 
-1. The dark channel: the minimum of the darkest channel over a (2r+1)² window, clamped
-   at the borders, with r = max(1, round(0.005 × the copy's long edge)) (3 at 512). The
-   airlight A, per channel, is the mean of the pixels at or above the dark channel's 99th
-   percentile (sorted index ⌊(n−1)·0.99⌋).
-2. The haze's density: the same window minimum of min_c(I_c / A_c), smoothed by a guided
-   filter with itself as the guide (box radius 2r, ε = 0.01).
-3. A pixel p at Dehaze s > 0 (the slider plus the masks' Dehaze there) becomes
-   J = (p − g·A) / t + g·A, with t = max(1 − ω(s)·density, 0.3), the density read
-   bilinearly at the pixel's position. The gain g includes 2^Exposure, mask Exposure,
-   and the Shadows/Highlights/Clarity gain already applied to p. Transforming the
-   airlight consistently prevents negative Highlights from turning the sky black
-   when combined with positive Dehaze (#600). The density measurement and
-   interpolation stay independent of those tone edits. ω is linear between (0, 0),
-   (+20, 0.3), (+40, 0.45) and (+100, 0.9). No channel falls below half of p scaled by
-   the luminance's change, so weak channels of bright saturated colours are not driven
-   to black (on the training photos: +100 3.06 → 3.04; a floor of 0.7 costs 3.18, 1.0
-   costs 4.53). The transmission floor 0.3 costs nothing there (3.06 at 0.1 to 0.3).
+1. **Airlight `A`**: the dark channel `min_c` over a `(2r + 1)²` window with
+   `r = max(1, round(0.005 × long_edge))` (3 px at 512) is ranked in camera
+   white-balanced space (`ranked`, clamped at `camera.clip` and multiplied by `r.wb`,
+   where saturated lights retain more of their weakest channel than in ProPhoto). `A`
+   is the per-channel median of the haziest 0.17% of pixels (`HAZIEST_PER_TEN_THOUSAND
+   = 17`) in scene-linear ProPhoto, with unit-luminance channels pulled toward neutral
+   if outside `[0.1, 4.0]` while preserving luminance (`clamp_airlight`).
+2. **Optical-depth density `density`**: the same `(2r + 1)²` window minimum of
+   `min_c(I_c / A_c)`, smoothed by a Durand–Dorsey joint bilateral filter
+   (`sigma_s = 0.047 × long_edge`, `sigma_r = 2.0` stops) guided by unblurred
+   `log2(Y / Y_A)` clamped to `[-10.0, 2.0]` stops, then clamped to `[0, 1]`. Using
+   `log2(Y / Y_A)` instead of a narrow guided filter or cube-root guide stays
+   scale-invariant across deep shadow/sky boundaries and removes the bright silhouette
+   halos of #600.
+3. **Dark luminance floor**: both signs multiply `density` by
+   `smoothstep(0.0005, 0.003, Y)` (`dark_weight`), matching Camera Raw's dark turn-on
+   near 2⁻¹⁰ while remaining exact under Exposure scaling for `Y ≥ 0.003`.
+4. **Positive Dehaze (`s > 0`)**: `J = (p − g·A) / t + g·A` with
+   `d = min(density, min_c(p_c / (g·A_c))) · dark_weight(Y)` and
+   `t = max(1 − ω(s)·d, 0.28)`. Capping `d` by the pixel's own relative dark channel
+   prevents sub-cell bilinear interpolation across sharp full-resolution edges from
+   driving dark pixels below zero (#600) and prevents sky density from bleeding onto
+   saturated foliage. `ω` is piecewise linear through `(0, 0)`, `(0.2, 0.23)`,
+   `(0.5, 0.46)` and `(1.0, 0.88)` (continuing the last segment for HDR masks past
+   +100 via `omega_hdr`). No channel falls below `0.5` of `p` scaled by the
+   luminance ratio (`CHANNEL_FLOOR = 0.5`).
+5. **Negative Dehaze (`s < 0`)**: `I = t·p + (1 − t)·(g·A)` with
+   `d = min(density, Y / Y_{g·A}) · dark_weight(Y)` and `t = exp(−κ(|s|)·d)`, where
+   `κ(|s|)` is piecewise linear through `(0, 0)`, `(0.25, 0.50)`, `(0.50, 1.25)`,
+   `(0.75, 2.30)` and `(1.00, 4.30)`. Capping `d` at `Y / Y_{g·A}` keeps dark edges
+   and silhouettes from picking up bright-neighbour fog.
 
-The model's few parameters (the window, ε, the transmission floor and ω) were chosen by
-grid search on the 22 training photos against Camera Raw 18.7, by display ΔE00. Median
-over the photos, against the curves above: +100 5.97 → 3.06, +40 2.73 → 1.68, +20 1.42.
-A and the density read exactly what the photo's measures read (white balance, the
-profile, calibration, the camera's exposure), so they are kept with them in the stage
-cache, measured the first time a render has positive Dehaze somewhere; Exposure scales A
-with the scene.
+The gain `g` combines `2^Exposure`, mask Exposure, and the Shadows/Highlights/Clarity
+gain already applied to `p`, preventing negative Highlights from turning a sky black
+when combined with positive Dehaze (#600).
 
-The model is fitted to photos; on synthetic inputs it does less well than the curves.
-On the stage probes at +40 the error of the effect grows on all three scenes (0.048 →
-0.110, 0.069 → 0.152 and 0.036 → 0.044 EV), and on the synthetic chart it darkens Dehaze
-+100 more than Camera Raw (p95 ΔE00 11.3 → 17.1, while the mean improves 6.9 → 5.9):
-its wide-gamut cyan patches lose their red, which Camera Raw only reduces, and its dark
-gray field darkens strongly.
+On the 12 Dehaze-affected validation sets (all six Camera Raw 18.7 families: 53
+`dehaze-validation` photos and 56 `mixed-validation` photos, against
+`sh-laplacian-c57b4d1fb-metric2`, pooled medians): `dehaze-100` 6.83 → 1.29 (main 3
+families 5.87 → 0.95, stress 7.51 → 1.98), `dehaze-50` 3.39 → 1.32, `dehaze-25`
+1.58 → 0.89, `dehaze+25` 1.27 → 0.83, `dehaze+50` 1.65 → 1.21, `dehaze+100`
+2.38 → 1.93, `color-dehaze+40` 1.46 → 1.05, and `dehaze+40+clarity+40` 1.93 → 1.73
+(54,690 regional windows >2 ΔE00 better vs. 3,118 worse, 17.5×; all non-Dehaze
+settings unchanged). On the one-shot `dehaze-holdout` sets (all six families, 52
+scored photos with `holdout-excluded.txt`, against `main-6ef32ab87`, pooled medians):
+`dehaze-100` 5.62 → 1.47 (main 3 families 5.22 → 0.64, 22/0; stress 6.49 → 2.34,
+28/2), `dehaze-50` 2.89 → 1.39, `dehaze-25` 1.57 → 1.01, `dehaze+25` 1.20 → 0.98
+(18/0), `dehaze+50` 1.60 → 1.44 (18/1), and `dehaze+100` 2.95 → 2.25 (30/0; 45,723
+regional windows >2 ΔE00 better vs. 3,262 worse, 14.0×; clipping disagreement falls on
+every setting, e.g. `dehaze-100` 3.74% → 1.19%). On the synthetic chart, every Dehaze
+case improves 2×–4.6× (`dehaze-100` 7.42 → 1.62, `dehaze-50` 3.61 → 1.70, `dehaze+100`
+5.87 → 1.69, `dehaze+50` 2.57 → 0.71, `pair-dehaze+50-saturation-30` 2.78 → 1.31). On
+the Tier 1 stage probes, five of six Dehaze probes improve 1.4×–3.4× on every metric;
+`scene3/D-40` improves MAE 0.00645 → 0.00232 and max 0.01357 → 0.00780 while its
+log-EV effect error rises slightly (0.09194 → 0.10184 EV) due to `dark_weight` on its
+deepest blocks. On the HDR family (`baselines/hdr/family`, `split=validation`, stops as
+median/p95 and ΔE_ITP as HDR/SDR, main → unified model), all four supported global HDR
+Dehaze settings improve below white and in ΔE_ITP: `Dehaze +30` (`n=4`) below white
+0.095/0.336 → 0.040/0.238 stop (SDR 0.040/0.238), above white 0.112/0.245 → 0.086/0.280
+(median improves, p95 rises slightly and both stay above SDR's below-white error;
+positive Dehaze predates the 2026-11-11 HDR-vs-SDR rule), ΔE_ITP 6.17/5.32 → 4.14/3.30;
+`Dehaze +100` (`n=6`) below white 0.358/1.609 → 0.247/1.403 (SDR 0.245/1.393), above
+white 0.195/0.447 → 0.067/0.288, ΔE_ITP 19.07/18.68 → 13.78/13.75; `Dehaze −30` (`n=4`)
+below white 0.190/0.347 → 0.111/0.267 (SDR 0.109/0.267), ΔE_ITP 7.45/7.18 → 5.46/4.99,
+with a small above-white rise (0.065/0.098 → 0.077/0.116, still well below SDR); and
+`Dehaze −50` (`n=6`) below white 0.278/0.666 → 0.170/0.477 vs. SDR 0.166/0.476, above
+white 0.086/0.259 → 0.073/0.166, ΔE_ITP 14.20/13.66 → 7.62/7.07 (meeting the HDR-vs-SDR
+rule with wider margin than `main`). HDR holdout (`split=holdout`, 14 jobs) confirms
+these gains (`D+100-hdr` `n=6` below 0.388/1.788 → 0.295/1.378, above 0.270/0.515 →
+0.127/0.303, ΔE_ITP 22.33/21.17 → 17.83/16.94; `D-50-hdr` `n=6` below 0.244/0.677 →
+0.166/0.524 vs. SDR 0.163/0.520, above 0.064/0.129 → 0.088/0.131, ΔE_ITP 14.49/12.81 →
+8.19/7.82; `Dehaze +30` `n=1` above 0.093/0.151 → 0.024/0.063; `Dehaze −30` `n=1` below
+0.068/0.236 → 0.017/0.125, ΔE_ITP 5.80/5.61 → 2.36/2.63). HDR mask Dehaze improves at
+`+30`/`+80`/`+100` (`mask-dhz +100` above white 0.217 → 0.070 stop, ΔE_ITP 32.71 →
+23.25) while `+60` moves slightly (0.215 → 0.258 stop below white, ΔE_ITP 13.71 →
+14.90); `DEHAZE_MEASURED = -0.5` and `HDR_MASK_DEHAZE_GAIN = 0.1` remain unchanged.
+Remaining outliers are extreme low-key scenes with a small bright light source and
+sunsets/clouds where a small warm highlight shifts the 0.17% airlight estimate away from
+the sky.
+
+### Clarity
+
+Positive Clarity (`clarity > 0`) runs on a lazily built full-depth (`1×1`) symmetric local Laplacian base (`MapBase::clarity_laplacian`, σ = 1.5 EV, using `Plane::down_sym` / `Plane::up_sym` for exact 90°/180° rotation invariance while Shadows and Highlights stay on `MapBase::laplacian`) via an additive curve pair, `g(x, y) = G_base(cbase(x, y)) + G_pix(l(x, y))`, scaled linearly by the slider (`clarity_rule.rs`, `clarity_rule_data.rs`). A 6-member SiLU ensemble (`H = 64`) evaluates 72 shift-invariant descriptors of the measurement copy's active crop (clamping dead-black optical borders at `q01(logs) − 1.0 EV` via `DARK_TAIL_GAP` and returning exact zero curves on flat frames), projects both `G_flat` and `G_pix` onto monotone curves (`monotone`), and folds them into `G_base = G_flat − G_pix` and `G_pix` over a shared 48-knot `[lo, hi]` domain. Positive Clarity bypasses the four bilateral blurs and shares one model across CPU, GPU (`P_CLARITY_BASE`, `P_CLARITY_PIX`, `P_CLARITY_MAP`), HDR (unboosted, without negative Clarity's `HDR_CLARITY_NEAR_GAIN`) and masks. Negative Clarity (`clarity < 0`) keeps the four-scale bilateral `ClarityField`/`ClarityDetail` path in `clarity.rs`.
 
 ### Masks
 
@@ -608,6 +1055,9 @@ Texture, Clarity, Dehaze) at ±25, ±50, ±100; Exposure at −2, −1, +1, +2 E
 with Whites +100, Shadows +50 with Highlights −50, Contrast +50 with Blacks −50,
 Dehaze +40 with Clarity +40, a gradient mask with Exposure +2 EV and Shadows +50 (0.5 and 0.5 in Lightroom's normalised local units); and,
 with Adobe Color, the default render, Shadows +100, Dehaze +40 and Whites +100 (#354).
+The `pairs` sets hold Shadows with Highlights, whose render in Camera Raw is not the sum
+of each alone: ±100 with ±100 in the four sign combinations, Shadows +80 with Highlights
+−30, and Shadows +60 with Highlights −60, Whites +30 and Blacks −30.
 
 **Metric.** Both renders reduced by area to 1024 pixels on the long edge. Per-photo
 score: median ΔE00 over pixels (secondary: mean). A setting's score over a set: the
@@ -623,8 +1073,8 @@ window (edge 1/16 of the valid frame's long edge, half-window steps, including
 the far edges). Corresponding windows are compared individually: a bad region
 elsewhere cannot hide a new defect. Reference-defined highlights (L* ≥ 90) and
 shadows (L* ≤ 10) are also scored separately whenever they contain at least 16
-pixels, even below 1% of the frame. These use unsigned colour distance, so
-light/dark or colour errors cannot cancel. Any non-finite pixel invalidates a
+pixels, even below 1% of the frame. These use unsigned color distance, so
+light/dark or color errors cannot cancel. Any non-finite pixel invalidates a
 photo rather than being silently discarded.
 
 All acceptance modes require three scored photos in **every** brightness

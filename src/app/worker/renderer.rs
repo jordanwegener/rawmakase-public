@@ -1,5 +1,6 @@
 use super::{
-    Event, Latest, Pane, Preview, RenderJob, RenderStage, RetiredTextures, TaskKind, send,
+    Event, Latest, Pane, Preview, RenderJob, RenderStage, RetiredTextures, ScopeFrame, TaskKind,
+    send,
 };
 use crate::model::recipe::Recipe;
 use crate::{
@@ -7,6 +8,7 @@ use crate::{
     develop::{self, gpu, quality::Output},
 };
 use eframe::{egui, egui_wgpu};
+use rawmakase_cancel::Cancel;
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -25,29 +27,63 @@ pub(in crate::app) enum RenderBackend {
 /// Long edges of the minimap's and the library thumbnail's copies.
 const NAVIGATOR: u32 = 360;
 const THUMBNAIL: u32 = 640;
-/// A full render presented within this needs no reduced preview first.
-const QUICK: std::time::Duration = std::time::Duration::from_millis(40);
-/// A reduced whole-photo preview halves the render's long edge until it has at most
-/// this many pixels.
-const DRAFT_PIXELS: f32 = 1_000_000.;
+use crate::develop::draft::{Drafts, draft_edge};
+/// The long edge of the vectorscope's copy ([`ScopeFrame`]).
+const SCOPE: u32 = crate::app::develop::vectorscope::EDGE;
 
-/// The long edge of a reduced preview of a `width` by `height` render (after crop,
-/// as `max_edge` applies to it), or None when the render is small enough already.
-fn draft_edge(width: u32, height: u32) -> Option<u32> {
-    let aspect = width.min(height) as f32 / width.max(height).max(1) as f32;
-    let mut edge = width.max(height) as f32;
-    let mut halved = 0;
-    while edge * edge * aspect > DRAFT_PIXELS && halved < 4 {
-        edge /= 2.;
-        halved += 1;
+/// CPU pixels of the whole photo as the vectorscope measures them ([`ScopeFrame`]).
+fn scope_frame(out: &crate::rendered::Rendered) -> ScopeFrame {
+    Arc::new(develop::quality::reduced(out, SCOPE))
+}
+/// A presented frame's copy for the vectorscope, read back as 8-bit RGB.
+fn scope_bytes((width, height, rgb): (u32, u32, Vec<u8>)) -> ScopeFrame {
+    Arc::new(crate::rendered::Rendered {
+        width,
+        height,
+        pixels: rgb
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|p| p.map(|v| f32::from(v) / 255.))
+            .collect(),
+    })
+}
+
+/// Which image a kept frame or histogram was rendered from, without keeping it
+/// alive: its address, which stays its own while this exists (the allocation
+/// outlives the last strong reference), though its pixels are freed with the
+/// document. Held strongly, each pane's last Fit and 100% frame kept the photo
+/// it showed (its decode and recovered copy, 1.4 GB of a 61-megapixel photo)
+/// until that pane rendered that view again, whatever was opened since.
+#[derive(Clone)]
+struct Origin(std::sync::Weak<crate::camera_data::CameraImage>);
+impl Origin {
+    fn of(image: &Arc<crate::camera_data::CameraImage>) -> Self {
+        Self(Arc::downgrade(image))
     }
-    (halved > 0).then_some(edge.round() as u32)
+    fn is(&self, image: &Arc<crate::camera_data::CameraImage>) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(image))
+    }
+    /// A photo's AI Denoise source, if it renders with one.
+    fn of_ai(ai: &Option<develop::AiSource>) -> Option<Self> {
+        ai.as_ref().map(|ai| Self::of(ai.image()))
+    }
+    /// Whether `kept` names `ai`: the same source, or none either way.
+    fn is_ai(kept: &Option<Self>, ai: &Option<develop::AiSource>) -> bool {
+        match (kept, ai) {
+            (Some(kept), Some(ai)) => kept.is(ai.image()),
+            (None, None) => true,
+            _ => false,
+        }
+    }
 }
 
 /// A finished render and the view it shows.
 struct Shown {
-    image: Arc<crate::camera_data::CameraImage>,
+    image: Origin,
+    ai: Option<Origin>,
     recipe: Recipe,
+    measure_crop: Option<develop::MeasureCrop>,
     max_edge: u32,
     region: Option<[u32; 4]>,
     clipping: crate::rendered::ClipOverlay,
@@ -58,19 +94,31 @@ struct Shown {
 }
 enum Shot {
     Pixels(crate::rendered::Rendered),
-    /// A presented frame, valid while its texture still holds `generation`.
+    /// A presented frame, valid while its texture still holds `generation`, and its
+    /// HDR master's, valid likewise.
     Frame {
         texture: wgpu::Texture,
         generation: u64,
         preview: Presented,
         histogram: Box<crate::rendered::Histogram>,
+        /// The vectorscope's copy, when the job that rendered it asked.
+        scope: Option<ScopeFrame>,
+        hdr: Option<Box<(wgpu::Texture, u64)>>,
     },
 }
+/// Renders an HDR master's preview for a display headroom, onto a display.
+type HdrRender<'a> = &'a dyn Fn(
+    &mut develop::PreviewRenderer,
+    f32,
+    &gpu::Display,
+) -> anyhow::Result<Option<gpu::HdrFrame>>;
 impl Shown {
     fn new(job: &RenderJob, out: Shot) -> Self {
         Self {
-            image: job.image.clone(),
+            image: Origin::of(&job.image),
+            ai: Origin::of_ai(&job.ai),
             recipe: job.recipe.clone(),
+            measure_crop: job.measure_crop,
             max_edge: job.max_edge,
             region: job.region,
             clipping: job.clipping,
@@ -82,24 +130,39 @@ impl Shown {
     }
     /// The same photo, view and edit, with pixels that are still there.
     fn matches(&self, job: &RenderJob, gpu: Option<&gpu::Processor>) -> bool {
-        let same = Arc::ptr_eq(&self.image, &job.image)
+        let same = self.image.is(&job.image)
+            && Origin::is_ai(&self.ai, &job.ai)
             && self.max_edge == job.max_edge
             && self.region == job.region
             && self.recipe == job.recipe
+            && self.measure_crop == job.measure_crop
             && self.overlay == job.overlay;
         match &self.out {
             Shot::Pixels(_) => same,
             Shot::Frame {
                 texture,
                 generation,
+                preview,
+                scope,
+                hdr,
                 ..
             } => {
+                let held = |texture, generation| {
+                    gpu.and_then(|g| g.generation(texture)) == Some(generation)
+                };
                 // A cached frame kept no loupe samples.
                 same && !job.samples
+                    // Its vectorscope copy, when one is asked for: none is read
+                    // back from a kept frame. A region has none: the whole
+                    // photo's comes with its histogram.
+                    && (scope.is_some() || !job.scope || self.region.is_some())
                     && self.clipping == job.clipping
                     && self.monitor == job.monitor
                     && self.navigator == job.navigator
-                    && gpu.and_then(|g| g.generation(texture)) == Some(*generation)
+                    && held(texture, *generation)
+                    // The HDR master's preview at the headroom asked for, or none.
+                    && preview.hdr.map(|h| h.headroom) == job.hdr
+                    && hdr.as_deref().is_none_or(|(t, g)| held(t, *g))
             }
         }
     }
@@ -110,6 +173,7 @@ struct Presented {
     id: egui::TextureId,
     size: [usize; 2],
     navigator: Option<(egui::TextureId, [usize; 2])>,
+    hdr: Option<super::HdrTexture>,
 }
 impl Presented {
     fn preview(self) -> Preview {
@@ -117,7 +181,17 @@ impl Presented {
             id: self.id,
             size: self.size,
             navigator: self.navigator,
+            hdr: self.hdr,
         }
+    }
+}
+/// The status line's name for where a presented frame rendered: with its HDR
+/// master's preview when one came with it.
+fn gpu_label(presented: &Presented) -> &'static str {
+    if presented.hdr.is_some() {
+        "GPU HDR"
+    } else {
+        "GPU"
     }
 }
 /// egui's names for the textures frames are presented into.
@@ -147,9 +221,12 @@ impl Textures {
     }
 }
 
-/// The preview renderer: one thread, with a lane for the edit, one for Before and one
-/// for the magnifier, so each keeps its latest job and the edit's goes first.
+/// The preview renderer: one thread, with a lane for the edit, one for Before, one
+/// for the reference photo and one for the magnifier, so each keeps its latest job
+/// and the edit's goes first.
 pub(crate) struct Renderer(Latest<RenderJob>);
+/// The renderer's lanes: one per [`Pane`].
+const LANES: usize = 4;
 impl Renderer {
     /// Stops rendering once the current job is done.
     pub(in crate::app) fn stop(&mut self) -> crate::app::task::Stopping {
@@ -161,7 +238,8 @@ impl Renderer {
         let lane = match job.pane {
             Pane::After => 0,
             Pane::Before => 1,
-            Pane::Magnifier => 2,
+            Pane::Reference => 2,
+            Pane::Magnifier => 3,
         };
         self.0.submit_to(lane, job).map(|replaced| replaced.id)
     }
@@ -174,7 +252,7 @@ pub(in crate::app) fn holding(
     taken: Sender<u64>,
     release: std::sync::mpsc::Receiver<()>,
 ) -> Renderer {
-    Renderer(Latest::with_lanes(3, move |job: RenderJob| {
+    Renderer(Latest::with_lanes(LANES, move |job: RenderJob| {
         let _ = taken.send(job.id);
         let _ = release.recv();
     }))
@@ -191,7 +269,7 @@ pub(in crate::app) fn renderer_with_backend(
     backend: RenderBackend,
 ) -> Renderer {
     let mut state = RendererState::default();
-    Renderer(Latest::with_lanes(3, move |job: RenderJob| {
+    Renderer(Latest::with_lanes(LANES, move |job: RenderJob| {
         let pane = job.pane;
         let id = job.id;
         let rendered = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -231,9 +309,11 @@ struct RendererState {
     textures: Option<Textures>,
     /// The monitor profile as the GPU applies it, per profile path.
     lut: Option<(PathBuf, Result<Arc<gpu::MonitorLut>, String>)>,
-    /// What each pane last showed: the edit's, Before's and the magnifier's.
+    /// What each pane last showed: the edit's, Before's, the reference's and
+    /// the magnifier's.
     after: PaneState,
     before: PaneState,
+    reference: PaneState,
     magnifier: PaneState,
 }
 /// What the renderer keeps between one pane's jobs.
@@ -246,11 +326,12 @@ struct PaneState {
     /// Whether the last finished image was a 100% region: then the region is being
     /// edited or panned, and a reduced preview comes first.
     showing_region: bool,
-    /// Whether the last full 100% region was presented on the GPU quickly enough that a
-    /// reduced preview before it would only add work and a blurry frame.
-    quick_region: bool,
-    /// The same for the last full whole-photo render.
-    quick_fit: bool,
+    /// Whether a reduced preview comes before the next 100% region: not when
+    /// the last one was presented on the GPU quickly enough that it would only
+    /// add work and a blurry frame.
+    region_drafts: Drafts,
+    /// The same for the whole photo.
+    fit_drafts: Drafts,
     /// The whole photo's histogram for the last edit shown at 100%, so panning
     /// there does not render the whole photo again.
     whole_shown: Option<WholeHistogram>,
@@ -261,38 +342,93 @@ fn render(
     backend: &RenderBackend,
     tx: &Sender<Event>,
     ctx: &egui::Context,
-    job: RenderJob,
+    mut job: RenderJob,
 ) {
+    // A sharpening view is drawn from the photo before sharpening, grain and
+    // the post-crop vignette, with the edit's own Sharpening settings. The
+    // render leaves every Sharpening setting (and masks' Sharpness) at its
+    // default, so moving one finds the render made already and only draws the
+    // view again, at full resolution: a reduced preview would be sharpened at
+    // another scale and flash a different view while the slider moves. Because
+    // it is not the edit, it makes no thumbnail, minimap, samples, vectorscope
+    // frame or whole-photo histogram. A 100% region is rendered with a margin
+    // for the view's blur and cropped back once the view is drawn (`inner`), so
+    // its edges are as in the whole photo's view.
+    let mut inner = None;
+    if matches!(job.overlay, super::Overlay::Film(_)) {
+        job.thumbnail = false;
+    }
+    let sharpened = matches!(job.overlay, super::Overlay::Sharpening(_)).then(|| {
+        job.thumbnail = false;
+        job.navigator = false;
+        job.samples = false;
+        job.scope = false;
+        if let Some([x, y, w, h]) = job.region {
+            let g = develop::Geometry::new(&job.image, &job.recipe, 0);
+            if w > 0
+                && h > 0
+                && x.checked_add(w).is_some_and(|v| v <= g.width)
+                && y.checked_add(h).is_some_and(|v| v <= g.height)
+            {
+                let m = develop::sharpening::margin(job.image.photo_scale());
+                let (left, top) = (x.saturating_sub(m), y.saturating_sub(m));
+                let right = (x + w).saturating_add(m).min(g.width);
+                let bottom = (y + h).saturating_add(m).min(g.height);
+                job.region = Some([left, top, right - left, bottom - top]);
+                inner = Some([x - left, y - top, w, h]);
+            }
+        }
+        let edit = job.recipe.clone();
+        let plain = Recipe::default();
+        let r = &mut job.recipe;
+        r.sharpening = 0.;
+        r.sharpening_radius = plain.sharpening_radius;
+        r.sharpening_detail = plain.sharpening_detail;
+        r.sharpening_masking = plain.sharpening_masking;
+        r.effects.grain = 0.;
+        r.effects.vignette = 0.;
+        r.effects.film.enabled = false;
+        for mask in &mut r.masks {
+            mask.adjust.sharpness = 0.;
+        }
+        edit
+    });
+    let drafts = sharpened.is_none();
     let RendererState {
         processor,
         textures,
         lut,
         after,
         before,
+        reference,
         magnifier,
     } = state;
     let PaneState {
         fit,
         zoomed,
         showing_region,
-        quick_region,
-        quick_fit,
+        region_drafts,
+        fit_drafts,
         whole_shown,
     } = match job.pane {
         Pane::After => after,
         Pane::Before => before,
+        Pane::Reference => reference,
         Pane::Magnifier => magnifier,
     };
     let (whole_slot, region_slot) = match job.pane {
         Pane::After => (gpu::Slot::Whole, gpu::Slot::Region),
         Pane::Before => (gpu::Slot::BeforeWhole, gpu::Slot::BeforeRegion),
+        Pane::Reference => (gpu::Slot::ReferenceWhole, gpu::Slot::ReferenceRegion),
         Pane::Magnifier => (gpu::Slot::Magnifier, gpu::Slot::Magnifier),
     };
     {
         let processor = processor.get_or_insert_with(|| match backend {
             #[cfg(test)]
             RenderBackend::Cpu => develop::PreviewRenderer::default(),
-            RenderBackend::Gpu(None) => develop::PreviewRenderer::with_gpu(),
+            RenderBackend::Gpu(None) => {
+                develop::PreviewRenderer::with_gpu(crate::environment::gpu_options())
+            }
             RenderBackend::Gpu(Some(state)) => {
                 *textures = Some(Textures {
                     state: state.clone(),
@@ -337,20 +473,22 @@ fn render(
                 .map(|(texture, _)| texture.clone())
                 .collect()
         });
-        let display = |slot, navigator: bool, thumbnail: bool| {
+        let display = |slot, navigator: bool, thumbnail: bool, scope: bool| {
             (textures.is_some() && !overlay).then(|| gpu::Display {
                 slot,
                 clipping: job.clipping,
                 monitor: monitor.clone(),
                 navigator: navigator.then_some(NAVIGATOR),
                 thumbnail: thumbnail.then_some(THUMBNAIL),
+                scope: scope.then_some(SCOPE),
                 samples: job.samples,
+                pixels: false,
                 drawn: drawn.clone(),
             })
         };
-        let whole = display(whole_slot, job.navigator, job.thumbnail);
-        let whole_draft = display(whole_slot, false, false);
-        let zoomed_display = display(region_slot, false, false);
+        let whole = display(whole_slot, job.navigator, job.thumbnail, job.scope);
+        let whole_draft = display(whole_slot, false, false, job.scope);
+        let zoomed_display = display(region_slot, false, false, false);
         let status = |stage: RenderStage, backend: &str, warning: &str| {
             format!(
                 "{} • {backend} • {:.0} ms{warning}",
@@ -363,6 +501,26 @@ fn render(
             if job.cancel.load(Ordering::Relaxed) {
                 return;
             }
+            // A sharpening view is drawn before anything else reads the pixels,
+            // from the render with its margin, then both are cropped to the region.
+            let (out, view) = match (job.overlay, sharpened.as_ref()) {
+                (super::Overlay::Sharpening(view), Some(edit)) => {
+                    // Output pixels per pixel of the photo: a region is at 100%
+                    // of the decoded image, a Fit reduced from it.
+                    let decoded = develop::Geometry::new(&job.image, &job.recipe, 0).width;
+                    let reduced = match job.region {
+                        Some(_) => 1.,
+                        None => out.width as f32 / decoded.max(1) as f32,
+                    };
+                    let scale = job.image.photo_scale() * reduced;
+                    let rgb = develop::sharpening::preview(&out, edit, view, scale);
+                    match inner {
+                        Some(area) => (crop(&out, area), Some(crop_rgb(&rgb, out.width, area))),
+                        None => (out, Some(rgb)),
+                    }
+                }
+                _ => (out, None),
+            };
             let mut rgb = out.rgb8();
             let samples = job
                 .samples
@@ -380,6 +538,8 @@ fn render(
             let thumbnail = (job.thumbnail && stage == RenderStage::Fit)
                 .then(|| reduce(&rgb, THUMBNAIL))
                 .flatten();
+            // A region's is the whole photo's, from `whole_histogram`.
+            let scope = (job.scope && job.region.is_none()).then(|| scope_frame(&out));
             let mut warning = String::new();
             if let Some(p) = &job.monitor
                 && let Err(e) = color_management::display_transform(p, &mut rgb)
@@ -415,8 +575,16 @@ fn render(
                         }
                     }
                 }
+                super::Overlay::Sharpening(_) => {
+                    if let Some(view) = view {
+                        rgb = view;
+                    }
+                }
             }
-            job.clipping.paint(&mut rgb, &out.pixels);
+            // The clipping warnings are of the photo, not of a sharpening view.
+            if !matches!(job.overlay, super::Overlay::Sharpening(_)) {
+                job.clipping.paint(&mut rgb, &out.pixels);
+            }
             let navigator = (job.navigator && job.region.is_none())
                 .then(|| reduce(&rgb, NAVIGATOR))
                 .flatten();
@@ -426,7 +594,11 @@ fn render(
                 Event::Rendered {
                     id: job.id,
                     pane: job.pane,
-                    histogram: Box::new(out.histogram()),
+                    histogram: Box::new(if sharpened.is_some() {
+                        crate::rendered::Histogram::EMPTY
+                    } else {
+                        out.histogram()
+                    }),
                     preview: Preview::Pixels {
                         image: out,
                         display_rgb: rgb,
@@ -434,11 +606,15 @@ fn render(
                     },
                     thumbnail,
                     samples,
+                    scope,
                     stage,
                     status: status(stage, if gpu { "GPU finish" } else { "CPU" }, &warning),
                 },
             );
         };
+        // The AI Denoise source and negative measurement crop this job captured.
+        processor.set_ai(job.ai.clone());
+        processor.set_measure_crop(job.measure_crop);
         let result = (|| -> anyhow::Result<()> {
             if job.cancel.load(Ordering::Relaxed) {
                 return Ok(());
@@ -448,8 +624,17 @@ fn render(
             } else {
                 RenderStage::Fit
             };
-            let mut publish = |out: Output, stage: RenderStage, cache: bool, gpu: bool| match out {
+            // An SDR frame is published with its HDR master's frame, when one was asked
+            // for and the GPU rendered it, so the viewport swaps both at once.
+            let mut publish = |out: Output,
+                               hdr: Option<gpu::HdrFrame>,
+                               stage: RenderStage,
+                               cache: bool,
+                               gpu: bool| match out {
                 Output::Pixels(out) => {
+                    if let (Some(textures), Some(hdr)) = (textures.as_mut(), hdr) {
+                        textures.release(hdr.released);
+                    }
                     publish_pixels(out.clone(), stage, gpu);
                     Some(Shot::Pixels(out))
                 }
@@ -457,11 +642,22 @@ fn render(
                     let textures = textures.as_mut()?;
                     textures.release(frame.released);
                     let (id, size) = textures.id(&frame.texture);
+                    let hdr = hdr.and_then(|h| {
+                        textures.release(h.released);
+                        let headroom = job.hdr?;
+                        let (id, size) = textures.id(&h.texture);
+                        Some((
+                            super::HdrTexture { id, size, headroom },
+                            (h.texture, h.generation),
+                        ))
+                    });
                     let presented = Presented {
                         id,
                         size,
                         navigator: frame.navigator.as_ref().map(|t| textures.id(t)),
+                        hdr: hdr.as_ref().map(|h| h.0),
                     };
+                    let scope = frame.scope.map(scope_bytes);
                     if !job.cancel.load(Ordering::Relaxed) {
                         send(
                             tx,
@@ -477,8 +673,9 @@ fn render(
                                 samples: frame
                                     .samples
                                     .and_then(|(w, h, rgb)| image::RgbImage::from_raw(w, h, rgb)),
+                                scope: scope.clone(),
                                 stage,
-                                status: status(stage, "GPU", &warning),
+                                status: status(stage, gpu_label(&presented), &warning),
                             },
                         );
                     }
@@ -487,8 +684,24 @@ fn render(
                         generation: frame.generation,
                         preview: presented,
                         histogram: frame.histogram,
+                        scope,
+                        hdr: hdr.map(|h| Box::new(h.1)),
                     })
                 }
+            };
+            // The HDR master's preview of a view an SDR frame was just presented for;
+            // `None` where the GPU leaves it to the CPU master, or fails, which then
+            // shows instead. Never the job's error: the SDR frame stands.
+            let hdr_frame = |processor: &mut develop::PreviewRenderer,
+                             sdr: &Output,
+                             display: Option<&gpu::Display>,
+                             render: HdrRender<'_>| {
+                let headroom = job.hdr?;
+                let display = display?;
+                if !matches!(sdr, Output::Frame(_)) || job.cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                render(processor, headroom, display).ok().flatten()
             };
             let cached = if job.region.is_some() {
                 &*zoomed
@@ -499,7 +712,10 @@ fn render(
                 match &shown.out {
                     Shot::Pixels(out) => publish_pixels(out.clone(), stage, false),
                     Shot::Frame {
-                        preview, histogram, ..
+                        preview,
+                        histogram,
+                        scope,
+                        ..
                     } => send(
                         tx,
                         ctx,
@@ -510,13 +726,14 @@ fn render(
                             histogram: histogram.clone(),
                             thumbnail: None,
                             samples: None,
+                            scope: scope.clone().filter(|_| job.scope),
                             stage,
-                            status: status(stage, "GPU", &warning),
+                            status: status(stage, gpu_label(preview), &warning),
                         },
                     ),
                 }
                 *showing_region = job.region.is_some();
-                if job.region.is_some() && job.pane == Pane::After {
+                if sharpened.is_none() && job.region.is_some() && job.pane == Pane::After {
                     whole_histogram(&job, processor, fit, whole_shown, tx, ctx)?;
                 }
                 return Ok(());
@@ -525,18 +742,42 @@ fn render(
                 let out = {
                     // While editing at 100%, a reduced preview keeps sliders responsive;
                     // a newer job cancels the full-resolution render that follows.
-                    // CPU film finishing can also make the first zoom expensive.
-                    // Show a current regional draft before that first detailed render.
-                    if (*showing_region && !*quick_region) || job.recipe.effects.film.active() {
+                    // Zooming in goes straight to the full region, over the enlarged Fit.
+                    // So does a change of AI Denoise: its reduced preview would need the
+                    // same full-size blend as the region, adding only a blurry frame.
+                    let ai_changed = zoomed.as_ref().is_some_and(|s| {
+                        !Origin::is_ai(&s.ai, &job.ai)
+                            || s.recipe.ai_denoise != job.recipe.ai_denoise
+                    });
+                    if drafts
+                        && (region_drafts.wanted(*showing_region)
+                            || (!*showing_region && job.recipe.effects.film.active()))
+                        && !ai_changed
+                    {
                         let out = processor.render_region_preview_to(
                             &job.image,
                             &job.recipe,
                             region,
-                            &job.cancel,
+                            Cancel::new(&job.cancel),
                             zoomed_display.as_ref(),
                         )?;
                         let gpu = processor.used_gpu();
-                        publish(out, RenderStage::Draft, false, gpu);
+                        let hdr = hdr_frame(
+                            processor,
+                            &out,
+                            zoomed_display.as_ref(),
+                            &|p, headroom, display| {
+                                p.render_hdr_region_preview_to(
+                                    &job.image,
+                                    &job.recipe,
+                                    region,
+                                    headroom,
+                                    Cancel::new(&job.cancel),
+                                    display,
+                                )
+                            },
+                        );
+                        publish(out, hdr, RenderStage::Draft, false, gpu);
                     }
                     let started = Instant::now();
                     let out = processor.render_to(
@@ -544,18 +785,35 @@ fn render(
                         &job.recipe,
                         0,
                         Some(region),
-                        &job.cancel,
+                        Cancel::new(&job.cancel),
                         zoomed_display.as_ref(),
                     )?;
-                    *quick_region = matches!(out, Output::Frame(_)) && started.elapsed() < QUICK;
+                    // Only a frame presented on the GPU is finished when it returns.
+                    region_drafts.rendered(started.elapsed(), matches!(out, Output::Frame(_)));
                     out
                 };
                 let gpu = processor.used_gpu();
-                *zoomed =
-                    publish(out, RenderStage::Region, true, gpu).map(|out| Shown::new(&job, out));
+                let hdr = hdr_frame(
+                    processor,
+                    &out,
+                    zoomed_display.as_ref(),
+                    &|p, headroom, display| {
+                        p.render_hdr_to(
+                            &job.image,
+                            &job.recipe,
+                            0,
+                            Some(region),
+                            headroom,
+                            Cancel::new(&job.cancel),
+                            display,
+                        )
+                    },
+                );
+                *zoomed = publish(out, hdr, RenderStage::Region, true, gpu)
+                    .map(|out| Shown::new(&job, out));
                 *showing_region = true;
                 // Only the edit's histogram is shown.
-                if job.pane == Pane::After {
+                if sharpened.is_none() && job.pane == Pane::After {
                     whole_histogram(&job, processor, fit, whole_shown, tx, ctx)?;
                 }
                 return Ok(());
@@ -564,15 +822,15 @@ fn render(
             // responsive on a GPU slower than they change; the full render follows.
             // Opening a photo or changing the view goes straight to the full render.
             let editing = !*showing_region
-                && fit.as_ref().is_some_and(|s| {
-                    Arc::ptr_eq(&s.image, &job.image) && s.max_edge == job.max_edge
-                });
+                && fit
+                    .as_ref()
+                    .is_some_and(|s| s.image.is(&job.image) && s.max_edge == job.max_edge);
             let draft = || {
                 let g = develop::Geometry::new(&job.image, &job.recipe, job.max_edge);
                 draft_edge(g.width, g.height)
             };
-            if editing
-                && !*quick_fit
+            if drafts
+                && fit_drafts.wanted(editing)
                 && let Some(edge) = draft()
             {
                 let out = processor.render_to(
@@ -580,11 +838,27 @@ fn render(
                     &job.recipe,
                     edge,
                     None,
-                    &job.cancel,
+                    Cancel::new(&job.cancel),
                     whole_draft.as_ref(),
                 )?;
                 let gpu = processor.used_gpu();
-                publish(out, RenderStage::Draft, false, gpu);
+                let hdr = hdr_frame(
+                    processor,
+                    &out,
+                    whole_draft.as_ref(),
+                    &|p, headroom, display| {
+                        p.render_hdr_to(
+                            &job.image,
+                            &job.recipe,
+                            edge,
+                            None,
+                            headroom,
+                            Cancel::new(&job.cancel),
+                            display,
+                        )
+                    },
+                );
+                publish(out, hdr, RenderStage::Draft, false, gpu);
             }
             let started = Instant::now();
             let out = processor.render_to(
@@ -592,12 +866,23 @@ fn render(
                 &job.recipe,
                 job.max_edge,
                 None,
-                &job.cancel,
+                Cancel::new(&job.cancel),
                 whole.as_ref(),
             )?;
-            *quick_fit = matches!(out, Output::Frame(_)) && started.elapsed() < QUICK;
+            fit_drafts.rendered(started.elapsed(), matches!(out, Output::Frame(_)));
             let gpu = processor.used_gpu();
-            *fit = publish(out, RenderStage::Fit, true, gpu).map(|out| Shown::new(&job, out));
+            let hdr = hdr_frame(processor, &out, whole.as_ref(), &|p, headroom, display| {
+                p.render_hdr_to(
+                    &job.image,
+                    &job.recipe,
+                    job.max_edge,
+                    None,
+                    headroom,
+                    Cancel::new(&job.cancel),
+                    display,
+                )
+            });
+            *fit = publish(out, hdr, RenderStage::Fit, true, gpu).map(|out| Shown::new(&job, out));
             *showing_region = false;
             Ok(())
         })();
@@ -618,17 +903,23 @@ fn render(
 }
 
 type Histogram = Box<crate::rendered::Histogram>;
-struct WholeHistogram {
-    image: Arc<crate::camera_data::CameraImage>,
-    recipe: Recipe,
-    film_view: develop::film::View,
-    histogram: Histogram,
-}
+/// A whole photo's histogram, its frame for the vectorscope if one was made, and
+/// what they were rendered from: the image, its AI Denoise source, the edit, and
+/// any negative measurement crop override.
+type WholeHistogram = (
+    Origin,
+    Option<Origin>,
+    Recipe,
+    Option<develop::MeasureCrop>,
+    develop::film::View,
+    Histogram,
+    Option<ScopeFrame>,
+);
 
-/// At 100% the view shows a region, but the histogram describes the whole
-/// photo, as Lightroom's does: from the Fit render of the same edit when there
-/// is one, and otherwise from a render at the Fit's size, which reuses the Fit
-/// view's cached stages.
+/// At 100% the view shows a region, but the histogram and the vectorscope
+/// describe the whole photo, as Lightroom's do: from the Fit render of the same
+/// edit when there is one, and otherwise from a render at the Fit's size, which
+/// reuses the Fit view's cached stages.
 fn whole_histogram(
     job: &RenderJob,
     processor: &mut develop::PreviewRenderer,
@@ -637,39 +928,61 @@ fn whole_histogram(
     tx: &Sender<Event>,
     ctx: &egui::Context,
 ) -> anyhow::Result<()> {
-    let same = |image: &Arc<crate::camera_data::CameraImage>, recipe: &Recipe, view| {
-        Arc::ptr_eq(image, &job.image) && *recipe == job.recipe && view == job.overlay.film_view()
+    let same = |image: &Origin,
+                ai: &Option<Origin>,
+                recipe: &Recipe,
+                measure_crop: Option<develop::MeasureCrop>| {
+        image.is(&job.image)
+            && Origin::is_ai(ai, &job.ai)
+            && *recipe == job.recipe
+            && measure_crop == job.measure_crop
     };
-    let histogram = if let Some(hit) = whole
-        .as_ref()
-        .filter(|hit| same(&hit.image, &hit.recipe, hit.film_view))
-    {
-        hit.histogram.clone()
-    } else if let Some(shown) = fit
-        .as_ref()
-        .filter(|s| same(&s.image, &s.recipe, s.overlay.film_view()))
-    {
+    let wanted = |scope: &Option<ScopeFrame>| scope.is_some() || !job.scope;
+    let kept = whole.as_ref().filter(|(i, a, r, mc, film_view, _, scope)| {
+        same(i, a, r, *mc) && *film_view == job.overlay.film_view() && wanted(scope)
+    });
+    let fitted = fit.as_ref().filter(|s| {
+        same(&s.image, &s.ai, &s.recipe, s.measure_crop)
+            && s.overlay.film_view() == job.overlay.film_view()
+            && match &s.out {
+                Shot::Pixels(_) => true,
+                Shot::Frame { scope, .. } => wanted(scope),
+            }
+    });
+    let (histogram, scope) = if let Some((.., histogram, scope)) = kept {
+        (histogram.clone(), scope.clone())
+    } else if let Some(shown) = fitted {
         match &shown.out {
-            Shot::Pixels(out) => Box::new(out.histogram()),
-            Shot::Frame { histogram, .. } => histogram.clone(),
+            Shot::Pixels(out) => (
+                Box::new(out.histogram()),
+                job.scope.then(|| scope_frame(out)),
+            ),
+            Shot::Frame {
+                histogram, scope, ..
+            } => (histogram.clone(), scope.clone()),
         }
     } else {
-        let out = processor.render_to(
+        let out = processor.render(
             &job.image,
             &job.recipe,
             job.max_edge,
             None,
-            &job.cancel,
-            None,
+            Cancel::new(&job.cancel),
         )?;
-        Box::new(out.pixels().histogram())
+        (
+            Box::new(out.histogram()),
+            job.scope.then(|| scope_frame(&out)),
+        )
     };
-    *whole = Some(WholeHistogram {
-        image: job.image.clone(),
-        recipe: job.recipe.clone(),
-        film_view: job.overlay.film_view(),
-        histogram: histogram.clone(),
-    });
+    *whole = Some((
+        Origin::of(&job.image),
+        Origin::of_ai(&job.ai),
+        job.recipe.clone(),
+        job.measure_crop,
+        job.overlay.film_view(),
+        histogram.clone(),
+        scope.clone(),
+    ));
     if !job.cancel.load(Ordering::Relaxed) {
         send(
             tx,
@@ -677,16 +990,44 @@ fn whole_histogram(
             Event::Histogram {
                 id: job.id,
                 histogram,
+                scope: scope.filter(|_| job.scope),
             },
         );
     }
     Ok(())
 }
 
+/// The `[x, y, w, h]` area of `image`.
+fn crop(image: &crate::rendered::Rendered, [x, y, w, h]: [u32; 4]) -> crate::rendered::Rendered {
+    let width = image.width as usize;
+    let pixels = (y as usize..(y + h) as usize)
+        .flat_map(|row| {
+            let start = row * width + x as usize;
+            image.pixels[start..start + w as usize].iter().copied()
+        })
+        .collect();
+    crate::rendered::Rendered {
+        width: w,
+        height: h,
+        pixels,
+    }
+}
+/// The `[x, y, w, h]` area of 8-bit RGB `rgb`, `width` pixels wide.
+fn crop_rgb(rgb: &[u8], width: u32, [x, y, w, h]: [u32; 4]) -> Vec<u8> {
+    let width = width as usize;
+    (y as usize..(y + h) as usize)
+        .flat_map(|row| {
+            let start = 3 * (row * width + x as usize);
+            rgb[start..start + 3 * w as usize].iter().copied()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::camera_data::{CameraImage, Metadata};
+    use rawmakase_cancel::Cancel;
     use std::sync::{Arc, atomic::AtomicBool};
     fn image() -> Arc<CameraImage> {
         image_of(240, 160)
@@ -712,6 +1053,7 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
         })
     }
     #[test]
@@ -737,29 +1079,36 @@ mod tests {
             navigator: false,
             thumbnail: false,
             samples: false,
+            scope: false,
+            ai: None,
+            hdr: None,
+            measure_crop: None,
             overlay: super::super::Overlay::None,
             drawn: Vec::new(),
         };
         let fit = Some(Shown::new(&job, Shot::Pixels(normal)));
-        let mut whole = Some(WholeHistogram {
-            image,
+        let mut whole = Some((
+            Origin::of(&image),
+            None,
             recipe,
-            film_view: develop::film::View::Image,
-            histogram: expected.clone(),
-        });
+            None,
+            develop::film::View::Image,
+            expected.clone(),
+            None,
+        ));
         let (tx, _rx) = std::sync::mpsc::channel();
         let ctx = egui::Context::default();
         let mut processor = develop::PreviewRenderer::default();
         job.overlay = super::super::Overlay::Film(develop::film::View::Halation);
         processor.set_film_view(develop::film::View::Halation);
         whole_histogram(&job, &mut processor, &fit, &mut whole, &tx, &ctx)?;
-        let h = &whole.as_ref().unwrap().histogram;
+        let h = &whole.as_ref().unwrap().5;
         assert_eq!(h.bins[0][0], h.total());
         assert_ne!(h, &expected);
         job.overlay = super::super::Overlay::None;
         processor.set_film_view(develop::film::View::Image);
         whole_histogram(&job, &mut processor, &fit, &mut whole, &tx, &ctx)?;
-        assert_eq!(whole.unwrap().histogram, expected);
+        assert_eq!(whole.unwrap().5, expected);
         Ok(())
     }
     /// Renders one job and returns its published stages and final pixels.
@@ -783,7 +1132,7 @@ mod tests {
         recipe: &Recipe,
         region: Option<[u32; 4]>,
     ) -> Vec<(RenderStage, Vec<[f32; 3]>)> {
-        run_at(worker, rx, pane, id, image, recipe, region, 60)
+        run_at(worker, rx, pane, id, image, recipe, region, 60, None)
     }
     /// `run_in`, for a view whose Fit has the long edge `max_edge`.
     #[expect(clippy::too_many_arguments)]
@@ -796,6 +1145,7 @@ mod tests {
         recipe: &Recipe,
         region: Option<[u32; 4]>,
         max_edge: u32,
+        ai: Option<develop::AiSource>,
     ) -> Vec<(RenderStage, Vec<[f32; 3]>)> {
         worker.submit(RenderJob {
             id,
@@ -810,8 +1160,12 @@ mod tests {
             navigator: region.is_none(),
             thumbnail: false,
             samples: false,
+            scope: false,
             overlay: Default::default(),
+            ai,
             drawn: Vec::new(),
+            hdr: None,
+            measure_crop: None,
         });
         let mut stages = Vec::new();
         loop {
@@ -832,6 +1186,121 @@ mod tests {
                 _ => {}
             }
         }
+    }
+    /// A pane's kept frames name the photo they show without keeping it. Once the
+    /// document has let go of a photo its pixels are freed, though the edit's pane
+    /// last showed it at 100%, the Before pane showed it too, and the photo opened
+    /// next has only been shown at Fit. Held by those frames, a 61-megapixel photo's
+    /// 1.4 GB stayed until each pane rendered that view of another photo.
+    #[test]
+    fn a_photo_left_is_freed_though_panes_last_showed_it() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let recipe = Recipe::default();
+        let region = Some([10, 10, 80, 60]);
+        let first = image();
+        run(&worker, &rx, 1, &first, &recipe, None);
+        run(&worker, &rx, 2, &first, &recipe, region);
+        run_in(&worker, &rx, Pane::Before, 3, &first, &recipe, None);
+        // The frames kept still answer for the photo while it is open: the 100%
+        // view again is the one kept, shown at once with no reduced preview.
+        assert_eq!(run(&worker, &rx, 4, &first, &recipe, region).len(), 1);
+        let left = Arc::downgrade(&first);
+        drop(first);
+        let second = image_of(200, 120);
+        run(&worker, &rx, 5, &second, &recipe, None);
+        // The worker lets go of a job once it has reported it.
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while left.strong_count() > 0 && Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(left.strong_count(), 0, "the photo left is still held");
+    }
+    /// At 100%, a change of AI Denoise (its Amount, or a new result) renders the full
+    /// region at once: a reduced preview would need the same full-size blend first, so
+    /// it only adds a blurry frame before the sharp one (the view "bounced" while the
+    /// Amount slider moved). Other edits still show one first.
+    #[test]
+    fn ai_denoise_changes_at_100_percent_show_no_reduced_preview() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let ai = develop::AiSource::recover((*image_of(240, 160)).clone(), Cancel::NEVER).unwrap();
+        let mut recipe = Recipe::default();
+        recipe.ai_denoise.enabled = true;
+        recipe.ai_denoise.amount = 0.5;
+        let region = Some([10, 10, 80, 60]);
+        let run = |id, recipe: &Recipe, ai: &develop::AiSource| {
+            run_at(
+                &worker,
+                &rx,
+                Pane::After,
+                id,
+                &image,
+                recipe,
+                region,
+                60,
+                Some(ai.clone()),
+            )
+        };
+        assert_eq!(run(1, &recipe, &ai).len(), 1);
+        recipe.ai_denoise.amount = 0.6;
+        let moved = run(2, &recipe, &ai);
+        assert_eq!(moved.len(), 1, "no reduced preview while Amount moves");
+        assert_eq!(moved[0].0, RenderStage::Region);
+        // A new result (the final one after a partial) is rendered at once too.
+        let next = develop::AiSource::recover((*image).clone(), Cancel::NEVER).unwrap();
+        assert_eq!(run(3, &recipe, &next).len(), 1);
+        // Any other edit still shows a reduced preview first.
+        recipe.exposure = 0.5;
+        let edited = run(4, &recipe, &next);
+        assert_eq!(edited.len(), 2);
+        assert_eq!(edited[0].0, RenderStage::Draft);
+    }
+    /// At 100% the whole photo's histogram follows the AI Denoise result: one that
+    /// arrives (or replaces a partial one) with the edit unchanged is not answered with
+    /// the histogram kept from before it.
+    #[test]
+    fn the_whole_histogram_at_100_percent_follows_the_ai_result() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let brighter = Arc::new(CameraImage {
+            pixels: image.pixels.iter().map(|p| p.map(|v| v * 2.)).collect(),
+            ..(*image).clone()
+        });
+        let ai = develop::AiSource::recover((*brighter).clone(), Cancel::NEVER).unwrap();
+        let mut recipe = Recipe::default();
+        recipe.ai_denoise.enabled = true;
+        recipe.ai_denoise.amount = 1.;
+        let region = Some([10, 10, 80, 60]);
+        let histogram = |id, ai: Option<develop::AiSource>| {
+            run_at(
+                &worker,
+                &rx,
+                Pane::After,
+                id,
+                &image,
+                &recipe,
+                region,
+                60,
+                ai,
+            );
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Histogram {
+                        id: i, histogram, ..
+                    } if i == id => return histogram,
+                    _ => {}
+                }
+            }
+        };
+        let waiting = histogram(1, None);
+        let ready = histogram(2, Some(ai));
+        assert!(
+            *ready != *waiting,
+            "the result's histogram, not the one from before it"
+        );
     }
     #[test]
     fn first_zoom_with_film_shows_a_draft_then_detail_and_reuses_the_detail() {
@@ -879,23 +1348,23 @@ mod tests {
         assert_ne!(back[0].1, fit[0].1);
     }
     #[test]
-    fn a_reduced_preview_halves_the_edge_to_at_most_a_megapixel() {
-        // A 3:2 photo's Fit on a large HiDPI view.
-        assert_eq!(draft_edge(2360, 1573), Some(1180));
-        assert_eq!(draft_edge(1200, 800), None);
-        // Cropped square, the same long edge has more pixels.
-        assert_eq!(draft_edge(1200, 1200), Some(600));
-        // Four halvings at most.
-        assert_eq!(draft_edge(20000, 13333), Some(1250));
-    }
-    #[test]
     fn editing_the_whole_photo_shows_a_reduced_preview_first() {
         let (tx, rx) = std::sync::mpsc::channel();
         let worker = renderer(tx, egui::Context::default());
         let image = image_of(1800, 1200);
         let mut recipe = Recipe::default();
         let fit = |id, recipe: &Recipe, edge| {
-            run_at(&worker, &rx, Pane::After, id, &image, recipe, None, edge)
+            run_at(
+                &worker,
+                &rx,
+                Pane::After,
+                id,
+                &image,
+                recipe,
+                None,
+                edge,
+                None,
+            )
         };
         // Opening the photo renders the full Fit directly.
         assert_eq!(fit(1, &recipe, 1500).len(), 1);
@@ -942,6 +1411,45 @@ mod tests {
             shown
         );
     }
+    /// Before and the reference queue in lanes of their own: neither's job
+    /// replaces the other's, only a newer one of its own.
+    #[test]
+    fn before_and_the_reference_keep_their_own_jobs() {
+        let (taken, taking) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel();
+        let worker = holding(taken, held);
+        let image = image();
+        let job = |pane, id| RenderJob {
+            id,
+            pane,
+            image: image.clone(),
+            max_edge: 60,
+            cancel: Arc::new(AtomicBool::new(false)),
+            recipe: Recipe::default(),
+            region: None,
+            monitor: None,
+            clipping: crate::rendered::ClipOverlay::NONE,
+            navigator: false,
+            thumbnail: false,
+            samples: false,
+            scope: false,
+            overlay: Default::default(),
+            ai: None,
+            drawn: Vec::new(),
+            hdr: None,
+            measure_crop: None,
+        };
+        // The edit's job holds the thread, so the others wait in their lanes.
+        assert_eq!(worker.submit(job(Pane::After, 1)), None);
+        assert_eq!(taking.recv().unwrap(), 1);
+        assert_eq!(worker.submit(job(Pane::Before, 2)), None);
+        assert_eq!(worker.submit(job(Pane::Reference, 3)), None);
+        assert_eq!(worker.submit(job(Pane::Reference, 4)), Some(3));
+        drop(release);
+        let mut ran = [taking.recv().unwrap(), taking.recv().unwrap()];
+        ran.sort();
+        assert_eq!(ran, [2, 4]);
+    }
     #[test]
     fn a_panicking_render_fails_and_the_next_one_succeeds() {
         let (tx, rx) = std::sync::mpsc::channel();
@@ -949,7 +1457,7 @@ mod tests {
         let recipe = Recipe::default();
         // Fewer pixels than its size says: indexing it panics.
         let mut broken = (*image()).clone();
-        broken.pixels.truncate(10);
+        broken.pixels = broken.pixels[..10].to_vec().into();
         worker.submit(RenderJob {
             id: 1,
             pane: Pane::After,
@@ -963,8 +1471,12 @@ mod tests {
             navigator: true,
             thumbnail: false,
             samples: false,
+            scope: false,
             overlay: Default::default(),
+            ai: None,
             drawn: Vec::new(),
+            hdr: None,
+            measure_crop: None,
         });
         loop {
             match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
@@ -1000,8 +1512,12 @@ mod tests {
                 navigator: region.is_none(),
                 thumbnail: false,
                 samples: false,
+                scope: false,
                 overlay: Default::default(),
+                ai: None,
                 drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
             });
             loop {
                 match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
@@ -1013,7 +1529,9 @@ mod tests {
                     } if i == id && region.is_none() && stage != RenderStage::Draft => {
                         return histogram;
                     }
-                    Event::Histogram { id: i, histogram } if i == id => return histogram,
+                    Event::Histogram {
+                        id: i, histogram, ..
+                    } if i == id => return histogram,
                     Event::Failed { error, .. } => panic!("{error}"),
                     _ => {}
                 }
@@ -1026,5 +1544,601 @@ mod tests {
         let edited = histogram(3, &recipe, region);
         assert_ne!(edited, fit);
         assert_eq!(histogram(4, &recipe, None), edited);
+    }
+    /// A sharpening view is drawn, gray, from the photo as it renders without
+    /// sharpening, in place of the photo and its clipping warnings.
+    #[test]
+    fn a_sharpening_view_replaces_the_photo_with_its_gray_view() {
+        use crate::develop::sharpening::SharpeningPreview;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let mut recipe = Recipe {
+            sharpening: 0.8,
+            sharpening_masking: 0.,
+            ..Default::default()
+        };
+        recipe.effects.film =
+            crate::model::film::FilmEffects::preset(crate::model::film::FilmFormat::Strong35);
+        recipe
+            .effects
+            .film
+            .apply_grain_preset(crate::model::film::GrainFormat::Standard35Iso250);
+        let region = Some([10, 10, 80, 60]);
+        let mut id = 0;
+        let mut shown = |overlay: crate::app::worker::Overlay| {
+            id += 1;
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 60,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: recipe.clone(),
+                region,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay {
+                    shadows: true,
+                    highlights: true,
+                },
+                navigator: false,
+                thumbnail: false,
+                samples: false,
+                scope: false,
+                overlay,
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Rendered {
+                        preview:
+                            Preview::Pixels {
+                                image, display_rgb, ..
+                            },
+                        stage,
+                        id: i,
+                        ..
+                    } if i == id && stage != RenderStage::Draft => {
+                        return (image.pixels, display_rgb);
+                    }
+                    Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        let (sharpened, _) = shown(crate::app::worker::Overlay::None);
+        let (unsharpened, amount) = shown(crate::app::worker::Overlay::Sharpening(
+            SharpeningPreview::Amount,
+        ));
+        assert_ne!(unsharpened, sharpened);
+        let plain = run(&worker, &rx, 100, &image, &Recipe::default(), region);
+        // As rendered without sharpening, within what the region's margin for
+        // the sharpening blur changes at its edges.
+        let plain = &plain.last().unwrap().1;
+        assert!(
+            unsharpened
+                .iter()
+                .flatten()
+                .zip(plain.iter().flatten())
+                .all(|(a, b)| (a - b).abs() < 1e-3)
+        );
+        assert!(
+            amount
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .all(|[r, g, b]| r == g && g == b),
+            "gray"
+        );
+        // Masking at 0 holds nothing back: white throughout, unpainted by the
+        // clipping warnings.
+        let (_, masking) = shown(crate::app::worker::Overlay::Sharpening(
+            SharpeningPreview::Masking,
+        ));
+        assert!(masking.iter().all(|v| *v == 255));
+    }
+    /// A sharpening view is rendered without the edit's sharpening, grain and
+    /// vignette, so it makes no Library thumbnail of the edit.
+    #[test]
+    fn a_sharpening_view_makes_no_thumbnail() {
+        use crate::develop::sharpening::SharpeningPreview;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let mut id = 0;
+        let mut thumbnail = |overlay: crate::app::worker::Overlay| {
+            id += 1;
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 60,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: Recipe::default(),
+                region: None,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay::NONE,
+                navigator: true,
+                thumbnail: true,
+                samples: false,
+                scope: false,
+                overlay,
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Rendered {
+                        thumbnail,
+                        stage,
+                        id: i,
+                        ..
+                    } if i == id && stage != RenderStage::Draft => return thumbnail.is_some(),
+                    Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        assert!(thumbnail(crate::app::worker::Overlay::None));
+        assert!(!thumbnail(crate::app::worker::Overlay::Sharpening(
+            SharpeningPreview::Amount
+        )));
+    }
+    /// At 100% a sharpening view's blur reaches past the region as the
+    /// sharpening's does: its edges are as in the view of the whole photo.
+    #[test]
+    fn a_sharpening_view_of_a_region_matches_the_whole_photos() {
+        use crate::develop::sharpening::SharpeningPreview;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let recipe = Recipe {
+            sharpening: 0.8,
+            sharpening_radius: 3.,
+            sharpening_masking: 0.5,
+            ..Default::default()
+        };
+        let mut id = 0;
+        let mut view = |region: Option<[u32; 4]>| {
+            id += 1;
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 240,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: recipe.clone(),
+                region,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay::NONE,
+                navigator: false,
+                thumbnail: false,
+                samples: false,
+                scope: false,
+                overlay: crate::app::worker::Overlay::Sharpening(SharpeningPreview::Radius),
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Rendered {
+                        preview: Preview::Pixels { display_rgb, .. },
+                        stage,
+                        id: i,
+                        ..
+                    } if i == id && stage != RenderStage::Draft => return display_rgb,
+                    Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        let whole = view(None);
+        assert_eq!(whole.len(), 240 * 160 * 3, "the whole photo, unreduced");
+        let [x, y, w, h] = [40, 30, 100, 80];
+        let region = view(Some([x, y, w, h]));
+        let cropped: Vec<u8> = (y..y + h)
+            .flat_map(|row| {
+                let start = 3 * (row * 240 + x) as usize;
+                whole[start..start + 3 * w as usize].to_vec()
+            })
+            .collect();
+        assert_eq!(region, cropped);
+    }
+    /// While a Sharpening slider is held with Alt, its view comes at full
+    /// resolution only: a reduced preview, sharpened at another scale, would
+    /// flash a different view while the slider moves. Moving the Sharpening
+    /// sliders redraws the view from the render already made.
+    #[test]
+    fn a_sharpening_view_shows_no_reduced_preview_while_its_slider_moves() {
+        use crate::app::worker::Overlay;
+        use crate::develop::sharpening::SharpeningPreview;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let region = Some([10, 10, 80, 60]);
+        let mut id = 0;
+        let mut shown = |recipe: &Recipe, overlay: Overlay| {
+            id += 1;
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 60,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: recipe.clone(),
+                region,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay::NONE,
+                navigator: false,
+                thumbnail: false,
+                samples: false,
+                scope: false,
+                overlay,
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+            let mut stages = Vec::new();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Rendered {
+                        preview: Preview::Pixels { display_rgb, .. },
+                        stage,
+                        id: i,
+                        ..
+                    } if i == id => {
+                        stages.push((stage, display_rgb));
+                        if stage != RenderStage::Draft {
+                            return stages;
+                        }
+                    }
+                    Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        let mut recipe = Recipe {
+            sharpening: 0.8,
+            ..Default::default()
+        };
+        // Edited at 100%: a reduced preview comes first, as usual.
+        shown(&recipe, Overlay::None);
+        recipe.exposure = 0.5;
+        assert_eq!(shown(&recipe, Overlay::None)[0].0, RenderStage::Draft);
+        // Alt pressed on Radius, then each Sharpening slider moved.
+        let radius = Overlay::Sharpening(SharpeningPreview::Radius);
+        let mut last = shown(&recipe, radius);
+        assert_eq!(last.len(), 1, "the full region alone");
+        // Radius's view is drawn at Amount 150, whatever Amount is.
+        for (edit, changes) in [
+            (
+                (|r: &mut Recipe| r.sharpening_radius = 2.) as fn(&mut Recipe),
+                true,
+            ),
+            (|r| r.sharpening = 0.3, false),
+            (|r| r.sharpening_detail = 0.9, true),
+            (|r| r.sharpening_masking = 0., true),
+        ] {
+            edit(&mut recipe);
+            let next = shown(&recipe, radius);
+            assert_eq!(next.len(), 1, "the full region alone");
+            assert_eq!(next[0].0, RenderStage::Region);
+            assert_eq!(
+                next[0].1 != last[0].1,
+                changes,
+                "the view follows the slider"
+            );
+            last = next;
+        }
+    }
+    /// A sharpening view is rendered from a stripped recipe (no sharpening,
+    /// grain or post-crop vignette), so it must not overwrite the minimap,
+    /// samples or vectorscope frame, nor emit a whole-photo histogram at 100%.
+    #[test]
+    fn a_sharpening_view_leaves_navigator_histogram_scope_and_samples_alone() {
+        use crate::app::worker::Overlay;
+        use crate::develop::sharpening::SharpeningPreview;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let mut recipe = Recipe {
+            sharpening: 0.8,
+            ..Default::default()
+        };
+        recipe.effects.vignette = -0.8;
+        let submit = |id: u64, region: Option<[u32; 4]>, overlay: Overlay| {
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 60,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: recipe.clone(),
+                region,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay::NONE,
+                navigator: region.is_none(),
+                thumbnail: region.is_none(),
+                samples: true,
+                scope: true,
+                overlay,
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+        };
+        // Fit: none of navigator, thumbnail, samples or scope is produced.
+        submit(1, None, Overlay::Sharpening(SharpeningPreview::Masking));
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Event::Rendered {
+                    id: 1,
+                    preview: Preview::Pixels { navigator, .. },
+                    thumbnail,
+                    samples,
+                    scope,
+                    stage,
+                    ..
+                } if stage != RenderStage::Draft => {
+                    assert!(navigator.is_none(), "no minimap of the sharpening view");
+                    assert!(thumbnail.is_none(), "no thumbnail of the sharpening view");
+                    assert!(samples.is_none(), "no samples of the stripped render");
+                    assert!(
+                        scope.is_none(),
+                        "no vectorscope frame of the stripped render"
+                    );
+                    break;
+                }
+                Event::Failed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        // 100%: a sharpening view emits no whole-photo histogram. Wait for
+        // job 2's region render first (the renderer keeps only the latest job
+        // per pane), then submit job 3 as a barrier so any Event::Histogram
+        // for job 2 would arrive before job 3's Rendered event.
+        submit(
+            2,
+            Some([10, 10, 80, 60]),
+            Overlay::Sharpening(SharpeningPreview::Radius),
+        );
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Event::Rendered {
+                    id: 2,
+                    stage: RenderStage::Region,
+                    ..
+                } => break,
+                Event::Histogram { id: 2, .. } => {
+                    panic!("a sharpening view must not emit a whole-photo histogram");
+                }
+                Event::Failed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        submit(3, None, Overlay::None);
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                Event::Histogram { id: 2, .. } => {
+                    panic!("a sharpening view must not emit a whole-photo histogram");
+                }
+                Event::Rendered {
+                    id: 3,
+                    stage: RenderStage::Fit,
+                    ..
+                } => break,
+                Event::Failed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+    }
+    /// Masks' Sharpness is not shown in the Detail panel's Alt views: an active
+    /// mask with local Sharpness does not alter the base image the view is
+    /// drawn from.
+    #[test]
+    fn a_sharpening_view_ignores_mask_sharpness() {
+        use crate::app::worker::Overlay;
+        use crate::develop::sharpening::SharpeningPreview;
+        use crate::model::masks::{LocalAdjust, MaskComponent, MaskGroup, MaskShape};
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let plain = Recipe {
+            sharpening: 0.8,
+            sharpening_radius: 1.5,
+            sharpening_masking: 0.3,
+            ..Default::default()
+        };
+        let mut with_mask = plain.clone();
+        with_mask.masks.push(MaskGroup {
+            adjust: LocalAdjust {
+                sharpness: 1.,
+                ..Default::default()
+            },
+            components: vec![MaskComponent::new(MaskShape::Radial {
+                center: [0.5, 0.5],
+                radii: [0.5, 0.5],
+                angle: 0.,
+                feather: 0.5,
+            })],
+            ..Default::default()
+        });
+        let mut id = 0;
+        let mut view = |recipe: &Recipe, preview: SharpeningPreview| {
+            id += 1;
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 240,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: recipe.clone(),
+                region: None,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay::NONE,
+                navigator: false,
+                thumbnail: false,
+                samples: false,
+                scope: false,
+                overlay: Overlay::Sharpening(preview),
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Rendered {
+                        preview: Preview::Pixels { display_rgb, .. },
+                        stage,
+                        id: i,
+                        ..
+                    } if i == id && stage != RenderStage::Draft => return display_rgb,
+                    Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        for preview in [SharpeningPreview::Radius, SharpeningPreview::Masking] {
+            assert_eq!(view(&with_mask, preview), view(&plain, preview));
+        }
+    }
+    /// An out-of-bounds region fails cleanly as an invalid viewport region
+    /// rather than panicking in the sharpening margin crop.
+    #[test]
+    fn a_sharpening_view_rejects_an_out_of_bounds_region() {
+        use crate::app::worker::Overlay;
+        use crate::develop::sharpening::SharpeningPreview;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        worker.submit(RenderJob {
+            id: 1,
+            pane: Pane::After,
+            image: image(),
+            max_edge: 240,
+            cancel: Arc::new(AtomicBool::new(false)),
+            recipe: Recipe::default(),
+            region: Some([200, 120, 80, 80]),
+            monitor: None,
+            clipping: crate::rendered::ClipOverlay::NONE,
+            navigator: false,
+            thumbnail: false,
+            samples: false,
+            scope: false,
+            overlay: Overlay::Sharpening(SharpeningPreview::Amount),
+            ai: None,
+            drawn: Vec::new(),
+            hdr: None,
+            measure_crop: None,
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+            Event::Failed { id: 1, error, .. } => {
+                assert!(
+                    error.contains("Invalid viewport region"),
+                    "expected invalid viewport region error, got: {error}"
+                );
+            }
+            _ => panic!("expected Event::Failed for out-of-bounds region"),
+        }
+    }
+    /// A job asking for the vectorscope's frame gets it with each render of the
+    /// whole photo, as finished and without overlays, and at 100% with the whole
+    /// photo's histogram rather than the region; a job not asking gets none, and
+    /// a whole histogram kept without one is not reused for a job asking.
+    #[test]
+    fn the_scope_frame_comes_with_the_whole_photo() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = renderer(tx, egui::Context::default());
+        let image = image();
+        let recipe = Recipe::default();
+        let region = Some([10, 10, 80, 60]);
+        // What each event of a job carried: the stage (none for the whole
+        // histogram), the frame's pixels, and the scope's frame.
+        let frames = |id: u64, region: Option<[u32; 4]>, scope: bool| {
+            worker.submit(RenderJob {
+                id,
+                pane: Pane::After,
+                image: image.clone(),
+                max_edge: 60,
+                cancel: Arc::new(AtomicBool::new(false)),
+                recipe: recipe.clone(),
+                region,
+                monitor: None,
+                clipping: crate::rendered::ClipOverlay {
+                    shadows: true,
+                    highlights: true,
+                },
+                navigator: region.is_none(),
+                thumbnail: false,
+                samples: false,
+                scope,
+                overlay: Default::default(),
+                ai: None,
+                drawn: Vec::new(),
+                hdr: None,
+                measure_crop: None,
+            });
+            let mut seen = Vec::new();
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap() {
+                    Event::Rendered {
+                        id: i,
+                        stage,
+                        preview: Preview::Pixels { image, .. },
+                        scope,
+                        ..
+                    } if i == id => {
+                        seen.push((Some(stage), Some(image), scope));
+                        if region.is_none() && stage != RenderStage::Draft {
+                            return seen;
+                        }
+                    }
+                    Event::Histogram { id: i, scope, .. } if i == id => {
+                        seen.push((None, None, scope));
+                        return seen;
+                    }
+                    Event::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+        };
+        let fit = frames(1, None, true);
+        for (_, out, scope) in &fit {
+            let (out, scope) = (out.as_ref().unwrap(), scope.as_ref().expect("a frame"));
+            // Within the scope's edge already: the render as it is, unpainted.
+            assert_eq!((scope.width, scope.height), (out.width, out.height));
+            assert_eq!(scope.pixels, develop::quality::reduced(out, SCOPE).pixels);
+        }
+        let zoomed = frames(2, region, true);
+        let (last, regions) = zoomed.split_last().unwrap();
+        assert!(
+            regions
+                .iter()
+                .all(|(stage, _, scope)| stage.is_some() && scope.is_none())
+        );
+        let whole = last.2.as_ref().expect("the whole photo's frame at 100%");
+        assert_eq!(whole.width.max(whole.height), 60);
+        assert!(
+            frames(3, region, false)
+                .iter()
+                .all(|(.., scope)| scope.is_none())
+        );
+        assert!(
+            frames(4, None, false)
+                .iter()
+                .all(|(.., scope)| scope.is_none())
+        );
+        // The whole histogram kept from job 3 had no frame: one is made.
+        let again = frames(5, region, true);
+        assert!(again.last().unwrap().2.is_some());
     }
 }

@@ -32,20 +32,33 @@ notarization must pass before anything is published. No AUR pushes occur.
 | Windows x86_64 archive | `rawmakase-vVERSION-x86_64-pc-windows-msvc.zip` | Windows 10+ |
 | Windows ARM64 installer | `rawmakase-vVERSION-aarch64-pc-windows-msvc-setup.exe` | Windows 11 on ARM64; per-user install, no administrator rights |
 | Windows ARM64 archive | `rawmakase-vVERSION-aarch64-pc-windows-msvc.zip` | Windows 11 on ARM64 |
+| MCP extension package | `rawmakase.mcp-VERSION-TARGET.rmext`, one per target (`linux-x86_64`, `macos-aarch64`, `windows-x86_64`, …) | The bundled MCP extension, built with `cargo rawmakase package`; every download above already contains it, and RAWmakase refuses to install an official extension from a file |
+| MIDI extension package | `rawmakase.midi-VERSION-TARGET.rmext`, one per target | The bundled MIDI extension, built the same way and contained in every download above as well |
+| AI masks extension package | `rawmakase.ai-masks-VERSION-TARGET.rmext`, one per target | The bundled AI masks extension (Select Subject, Sky and Background), built the same way and contained in every download above as well |
 
 The Mac, DEB and RPM packages contain one private library, ONNX Runtime for
 the selection masks; RAW decoding needs none. Mac users do not need Homebrew.
 The Linux tarball contains the same `/usr` layout, including that library; run
-the extracted `usr/bin/rawmakase` or install the whole tree under `/usr`. Do
-not copy just its executable (a symlink to `usr/bin/rawmakase` works). The
+the extracted `usr/bin/rawmakase` or install the whole tree under `/usr`. Every
+package also holds the bundled extensions' programs, `rawmakase-mcp`,
+`rawmakase-midi` and `rawmakase-ai-masks`, beside the app's executable (`usr/lib/rawmakase`,
+`Contents/MacOS`, beside `rawmakase.exe`), where `rawmakase mcp` and the app
+find them; `packaging/check_programs.py` checks them in each payload. Do not copy just its executable (a symlink to `usr/bin/rawmakase` works). The
 AppImage packs that same payload, built by native-packages with its pinned
-type2-runtime; its `AppRun` links to `usr/bin/rawmakase`. Linux still needs
+type2-runtime; its `AppRun` links to `usr/bin/rawmakase`. The Linux
+payload, and `make install` for the Arch packages, also carry the desktop
+entry, the icon and `usr/share/thumbnailers/rawmakase.thumbnailer`
+(`packaging/linux/rawmakase.thumbnailer`), which lets file managers make
+RAW thumbnails with `rawmakase thumbnail --size %s %i %o`; its MIME types
+are checked against the RAW extensions RAWmakase opens by
+`the_thumbnailer_lists_every_raw_type_it_opens` (rawmakase-model), and
+`packaging/linux/verify.sh` checks it is installed. Linux still needs
 system Vulkan/graphics drivers, window-system libraries and a working
 file-dialog portal.
 
 Each Windows architecture's installer and archive hold the same folder: `rawmakase.exe`, with
 the C runtime linked in statically (so no Visual C++ Redistributable is
-needed), ONNX Runtime and the licenses. Neither is code-signed yet, so SmartScreen warns on first run;
+needed), `rawmakase-mcp.exe`, `rawmakase-midi.exe`, `rawmakase-ai-masks.exe`, ONNX Runtime and the licenses. Neither is code-signed yet, so SmartScreen warns on first run;
 signing can be added later as an `after_package` hook on the `windows-amd64`
 and `windows-arm64` targets, before checksums are recorded. Both installers
 share one `AppId`, so installing either replaces the other.
@@ -174,8 +187,8 @@ Review those notes against that tag, not against the latest application code.
    measured speedups with the tested conditions; do not promise universal gains.
    Verify notes, media and downloads on the published release page.
 
-Use `packaging/release-notes/v0.1.2.md` as an example of structure, not a source
-of claims to copy into later releases. No external project's release history
+Use the latest notes in `packaging/release-notes/` as an example of structure,
+not a source of claims to copy into later releases. No external project's release history
 is required. Keep the length proportional to the changes.
 
 To correct only a published description, edit and commit its notes file, then
@@ -187,7 +200,7 @@ gh release edit vX.Y.Z --notes-file packaging/release-notes/vX.Y.Z.md
 
 ## Dependency maintenance
 
-RAWmakase builds no native library of its own: RAW decoding and colour
+RAWmakase builds no native library of its own: RAW decoding and color
 management are Rust. A change to the RAW decoders is checked with the decode
 fingerprints over the test dataset (`scripts/corpus/dataset-fingerprints.py
 check`; a deliberate change is recorded as a new baseline in a commit that

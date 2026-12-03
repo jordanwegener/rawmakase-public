@@ -90,6 +90,111 @@ uniform! {
     }
 }
 
+uniform! {
+    /// `Params` in `present_hdr.wgsl`: an HDR master's preview finishing.
+    HdrPresentParams {
+        /// Developed buffer size, and the rectangle of it that is shown.
+        width: u32,
+        height: u32,
+        crop_x: u32,
+        crop_y: u32,
+        crop_w: u32,
+        crop_h: u32,
+        radius: u32,
+        sharpen: u32,
+        amount: f32,
+        threshold: f32,
+        halo: f32,
+        dark: f32,
+        /// The HDR limit's peak and the display's headroom, over graphics white.
+        peak: f32,
+        headroom: f32,
+        pad0: u32,
+        pad1: u32,
+        /// Linear ProPhoto to linear sRGB primaries, row by row.
+        m00: f32,
+        m01: f32,
+        m02: f32,
+        m10: f32,
+        m11: f32,
+        m12: f32,
+        m20: f32,
+        m21: f32,
+        m22: f32,
+        pad2: u32,
+        pad3: u32,
+        pad4: u32,
+    }
+}
+
+uniform! {
+    /// `Params` in `export_finish.wgsl`: OutputSpace-aware export sharpening,
+    /// spatial effects, Lanczos3 resizing, and direct rgb8/rgb16 packing.
+    ExportFinishParams {
+        width: u32,
+        height: u32,
+        crop_y: u32,
+        crop_h: u32,
+        out_width: u32,
+        out_height: u32,
+        out_y0: u32,
+        origin_y: u32,
+        full_w: u32,
+        full_h: u32,
+        output_space: u32,
+        resize: u32,
+        radius: u32,
+        amount: f32,
+        threshold: f32,
+        halo: f32,
+        dark: f32,
+        x_offset: u32,
+        x_stride: u32,
+        y_offset: u32,
+        y_stride: u32,
+        pack_src_offset: u32,
+        pack_groups_x: u32,
+        scale: f32,
+        grain: f32,
+        grain_cell: f32,
+        grain_coarse: f32,
+        grain_fine: f32,
+        grain_seed: u32,
+        vignette: f32,
+        vignette_style: u32,
+        vignette_highlights: f32,
+        vignette_scale_x: f32,
+        vignette_scale_y: f32,
+        vignette_power: f32,
+        vignette_midpoint: f32,
+        vignette_feather: f32,
+        /// HDR master peak (`HdrLimit::peak`) for `roll_off`, unused for SDR.
+        hdr_peak: f32,
+        /// Non-zero when `hdr_finish_master` decodes sRGB-curve values back to linear.
+        hdr_decode: u32,
+        pad2: u32,
+    }
+}
+
+uniform! {
+    /// `Params` in `pyramid.wgsl`: shared GPU Laplacian pyramid passes for Color NR,
+    /// Luminance NR, Texture, and crop-clamped measurement box reduction.
+    PyramidParams {
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        aux0: u32,
+        aux1: u32,
+        aux2: u32,
+        aux3: u32,
+        f0: f32,
+        f1: f32,
+        f2: f32,
+        f3: f32,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,9 +250,34 @@ mod tests {
     }
 
     #[test]
+    fn hdr_present_params_match_the_shader() {
+        let (members, size) = shader_params(include_str!("present_hdr.wgsl"));
+        assert_eq!(members, rust_fields(HdrPresentParams::FIELDS));
+        assert_eq!(size, std::mem::size_of::<HdrPresentParams>());
+    }
+
+    #[test]
     fn finish_params_match_the_shader() {
         let (members, size) = shader_params(include_str!("finish.wgsl"));
         assert_eq!(members, rust_fields(FinishParams::FIELDS));
         assert_eq!(size, std::mem::size_of::<FinishParams>());
+    }
+
+    #[test]
+    fn export_finish_params_match_the_shader() {
+        let source = crate::develop::effects::PostCropVignette::wgsl_tone()
+            + include_str!("export_finish.wgsl");
+        let (members, size) = shader_params(&source);
+        assert_eq!(members, rust_fields(ExportFinishParams::FIELDS));
+        assert_eq!(size, std::mem::size_of::<ExportFinishParams>());
+        assert_eq!(size % 16, 0);
+    }
+
+    #[test]
+    fn pyramid_params_match_the_shader() {
+        let (members, size) = shader_params(include_str!("pyramid.wgsl"));
+        assert_eq!(members, rust_fields(PyramidParams::FIELDS));
+        assert_eq!(size, std::mem::size_of::<PyramidParams>());
+        assert_eq!(size % 16, 0);
     }
 }

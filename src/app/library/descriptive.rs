@@ -1,22 +1,30 @@
-//! Title, caption, creator, copyright, location and keyword changes made in
+//! Title, caption, note, creator, copyright, location and keyword changes made in
 //! the Metadata and Keywording panels: to every photo selected in the Grid,
 //! else to the active one. Each is one transaction where it can be, and one
 //! command for the shared undo log, which puts back each photo's rows as they
 //! were, absent ones included.
 use super::{Library, Place};
-use crate::app::widgets::plural;
+use crate::app::ui::widgets::plural;
 use crate::catalog::{MetadataSnapshot, PhotoId};
 use crate::metadata::TextField;
 use anyhow::{Result, ensure};
 
+/// What one photo's files hold, as Read Metadata from Files reads them.
+type FilesRead = (
+    Option<crate::catalog::FileMetadata>,
+    crate::catalog::SidecarReport,
+);
+
 /// Read Metadata from Files while its files are being read.
 pub(super) struct Reread {
-    reader: crate::catalog_session::background::Reader<(
-        Option<crate::catalog::FileMetadata>,
-        crate::catalog::SidecarReport,
-    )>,
+    /// What each photo's files hold, with the location its camera's EXIF
+    /// gives when its XMP has none.
+    reader:
+        crate::catalog_session::background::Reader<(FilesRead, Option<crate::metadata::Location>)>,
     paths: std::collections::HashMap<PhotoId, std::path::PathBuf>,
     read: Vec<(PhotoId, std::path::PathBuf, crate::catalog::FileMetadata)>,
+    /// The locations cameras' EXIF gave, for the photos without one.
+    locations: Vec<(PhotoId, crate::metadata::Location)>,
     report: crate::catalog::SidecarReport,
     place: Place,
     /// The session's structural generation it started under: what it read
@@ -52,7 +60,7 @@ impl DescriptiveCommand {
         summary: String,
     ) -> Self {
         Self {
-            sequence: crate::edit_session::sequence(),
+            sequence: crate::app::shell::undo::sequence(),
             before,
             after,
             place_before,
@@ -74,31 +82,35 @@ impl DescriptiveCommand {
 
 pub(crate) use crate::catalog_session::DescriptiveEdit;
 
-/// Keywords typed as Lightroom takes them: separated by commas, a child
-/// before its parents, "Child < Parent". Returns their paths, top first.
+/// Keywords typed as Lightroom takes them, separated by commas: a child
+/// before its parents, "Child < Parent"; or, when an entry has a ">", its
+/// parents first, "Parent > Child"; and either way any name may itself be a
+/// path, top first, "Parent|Child". Returns their paths, top first.
 pub(crate) fn parse_keywords(text: &str) -> Result<Vec<Vec<String>>> {
-    let mut paths = Vec::new();
-    for entry in text.split(',') {
-        if entry.trim().is_empty() {
-            continue;
-        }
-        let mut path: Vec<String> = entry
-            .split('<')
-            .map(|name| name.trim().to_string())
-            .collect();
-        ensure!(
-            path.iter().all(|name| !name.is_empty()),
-            "A keyword needs a name: \"{}\"",
-            entry.trim()
-        );
-        ensure!(
-            path.iter().all(|name| !name.contains('|')),
-            "Keywords can't contain \"|\""
-        );
-        path.reverse();
-        paths.push(path);
-    }
-    Ok(paths)
+    text.split(',')
+        .filter(|entry| !entry.trim().is_empty())
+        .map(parse_keyword)
+        .collect()
+}
+
+/// One keyword typed, as [`parse_keywords`] takes each: its path, top first.
+pub(crate) fn parse_keyword(entry: &str) -> Result<Vec<String>> {
+    let levels: Vec<&str> = if entry.contains('>') {
+        entry.split('>').collect()
+    } else {
+        entry.split('<').rev().collect()
+    };
+    let path: Vec<String> = levels
+        .into_iter()
+        .flat_map(|level| level.split('|'))
+        .map(|name| name.trim().to_string())
+        .collect();
+    ensure!(
+        path.iter().all(|name| !name.is_empty()),
+        "A keyword needs a name: \"{}\"",
+        entry.trim()
+    );
+    Ok(path)
 }
 
 impl Library {
@@ -127,26 +139,42 @@ impl Library {
             return Ok(());
         }
         let place_before = place.clone().unwrap_or_else(|| self.place());
-        let what = match &edit {
-            DescriptiveEdit::Text(TextField::Title, _) => "Title",
-            DescriptiveEdit::Text(TextField::Caption, _) => "Caption",
-            DescriptiveEdit::Text(TextField::Copyright, _) => "Copyright",
-            DescriptiveEdit::Creators(_) => "Creator",
-            DescriptiveEdit::ClearLocation => "Location cleared",
-            DescriptiveEdit::AddKeywords(_) => "Keywords added",
-            DescriptiveEdit::RemoveKeyword(_) => "Keyword removed",
+        let text_name = |field| match field {
+            TextField::Title => "Title",
+            TextField::Caption => "Caption",
+            TextField::Copyright => "Copyright",
         };
+        let what = match &edit {
+            DescriptiveEdit::Text(field, _) => text_name(*field).to_string(),
+            DescriptiveEdit::Creators(_) => "Creator".into(),
+            DescriptiveEdit::ClearLocation => "Location cleared".into(),
+            DescriptiveEdit::AddKeywords(_) => "Keywords added".into(),
+            DescriptiveEdit::AddKeyword(_) => "Keyword added".into(),
+            DescriptiveEdit::RemoveKeyword(_) => "Keyword removed".into(),
+            DescriptiveEdit::ShiftCapture(_) => "Capture time".into(),
+            DescriptiveEdit::Note(_) => "Note".into(),
+            DescriptiveEdit::Fields { texts, note } => texts
+                .iter()
+                .map(|(field, _)| text_name(*field))
+                .chain(note.as_ref().map(|_| "Note"))
+                .collect::<Vec<_>>()
+                .join(", "),
+        };
+        let resort = matches!(edit, DescriptiveEdit::ShiftCapture(_));
         let crate::catalog_session::DescriptiveChange {
             before,
             after,
             listed,
         } = self.session.edit_descriptive(&ids, edit)?;
+        if resort {
+            self.resort_by_capture_time();
+        }
         self.filter();
         if before == after {
             return listed;
         }
         let summary = match ids.len() {
-            1 => what.to_string(),
+            1 => what,
             n => format!("{n} photos · {what}"),
         };
         self.messages.note(summary.clone());
@@ -164,10 +192,12 @@ impl Library {
     }
     /// Puts photos' descriptive metadata back, with their rating, flag and
     /// label where the command set them, for undo and redo, without
-    /// recording a change of its own.
+    /// recording a change of its own; `other` is the command's other side
+    /// ([`crate::catalog::Catalog::restore_metadata`]).
     pub(in crate::app) fn restore_descriptive(
         &mut self,
         values: &[MetadataSnapshot],
+        other: &[MetadataSnapshot],
         ratings: &[super::Metadata],
     ) -> Result<()> {
         // A photo removed since (a virtual copy) is left out.
@@ -182,7 +212,7 @@ impl Library {
             .filter(|(id, ..)| self.photo(*id).is_some())
             .cloned()
             .collect();
-        self.session.restore_descriptive(&values, &ratings)?;
+        self.session.restore_descriptive(&values, other, &ratings)?;
         self.resort_by_capture_time();
         self.filter();
         self.fields.reload();
@@ -190,12 +220,13 @@ impl Library {
     }
     /// Lightroom's Read Metadata from Files, for the masters among `ids`:
     /// the files are read in the background, then what they have replaces
-    /// the catalog's values, edits included, as one command.
+    /// the catalog's values, edits included (a location the camera's EXIF
+    /// gives only where the catalog has none), as one command.
     pub(in crate::app) fn read_metadata_from_files(&mut self, ids: &[PhotoId]) -> Result<()> {
         let wanted: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
         let photos: Vec<(PhotoId, std::path::PathBuf)> = self
             .session
-            .photos
+            .photos()
             .iter()
             .filter(|p| wanted.contains(&p.id) && p.master.is_none())
             .map(|p| (p.id, p.path.clone()))
@@ -210,14 +241,37 @@ impl Library {
                 .warn("Still reading metadata from files; try again when it's done");
             return Ok(());
         }
+        // Pause SidecarWriter immediately (non-blocking) and wait for at most
+        // one in-flight sidecar write off the UI thread before reading files.
+        self.sidecar_writer.set_paused(true);
+        let pause_gate = self.sidecar_writer.pause_gate();
+        let wait_result =
+            std::sync::Arc::new(std::sync::OnceLock::<Result<(), &'static str>>::new());
         self.reread = Some(Reread {
             paths: photos.iter().cloned().collect(),
             reader: crate::catalog_session::background::Reader::start(
                 photos,
                 self.wake(),
-                crate::catalog_session::read_file_metadata,
+                move |path| {
+                    let waited = wait_result.get_or_init(|| {
+                        pause_gate.wait_idle(super::sidecar_writer::PAUSE_WAIT_TIMEOUT)
+                    });
+                    if let Err(why) = waited {
+                        let mut report = crate::catalog::SidecarReport::default();
+                        report.unreadable.push((path.to_path_buf(), (*why).into()));
+                        return ((None, report), None);
+                    }
+                    let read = crate::catalog_session::read_file_metadata(path);
+                    // The file is opened again only when the camera's counts.
+                    let location =
+                        crate::catalog_session::camera_location(read.0.as_ref(), &read.1, || {
+                            crate::catalog_session::exif_location(path)
+                        });
+                    (read, location)
+                },
             ),
             read: Vec::new(),
+            locations: Vec::new(),
             report: Default::default(),
             place: self.place(),
             generation: self.session.generation(),
@@ -228,6 +282,12 @@ impl Library {
     /// change that may give photos' ids to others.
     pub(in crate::app) fn cancel_reread(&mut self) {
         if self.reread.take().is_some() {
+            if !self.reads_suspended {
+                self.sidecar_writer.set_paused(false);
+                if self.session.sidecar_settings().auto_write {
+                    self.sidecar_writer.nudge_auto();
+                }
+            }
             self.messages
                 .note("Read Metadata from Files stopped; nothing was read");
             self.reread_finished = true;
@@ -245,7 +305,10 @@ impl Library {
             return;
         };
         let (batch, done) = reread.reader.poll();
-        for (id, (read, report)) in batch {
+        for (id, ((read, report), location)) in batch {
+            if let Some(location) = location {
+                reread.locations.push((id, location));
+            }
             reread.report.unreadable.extend(report.unreadable);
             reread.report.ignored.extend(report.ignored);
             if let Some(read) = read
@@ -260,6 +323,12 @@ impl Library {
         let reread = self.reread.take().unwrap();
         if let Err(e) = self.finish_reread(reread) {
             self.messages.fail(format!("Metadata not read: {e:#}"));
+        }
+        if !self.reads_suspended {
+            self.sidecar_writer.set_paused(false);
+            if self.session.sidecar_settings().auto_write {
+                self.sidecar_writer.nudge_auto();
+            }
         }
         self.reread_finished = true;
     }
@@ -283,14 +352,20 @@ impl Library {
             .filter(|id| self.photo(*id).is_some())
             .collect();
         let wanted: std::collections::HashSet<PhotoId> = ids.iter().copied().collect();
-        let before = self.session.catalog.metadata_snapshot(&ids)?;
+        let before = self.session.catalog().metadata_snapshot(&ids)?;
         let ratings_before = self.ratings_by_id(&wanted);
+        // A location the catalog has, or that was removed, stays.
+        let locations: Vec<_> = reread
+            .locations
+            .into_iter()
+            .filter(|(id, _)| self.photo(*id).is_some_and(|p| p.master.is_none()))
+            .collect();
         let mut report = reread.report;
-        let written = self.session.apply_file_metadata(&ids, &read)?;
+        let written = self.session.apply_file_metadata(&ids, &read, &locations)?;
         report.unreadable.extend(written.unreadable);
         self.resort_by_capture_time();
         self.filter();
-        let after = self.session.catalog.metadata_snapshot(&ids)?;
+        let after = self.session.catalog().metadata_snapshot(&ids)?;
         let ratings_after = self.ratings_by_id(&wanted);
         let n = ids.len();
         let mut summary = format!("Read metadata from {}", plural(n, "file", "files"));
@@ -318,7 +393,7 @@ impl Library {
     fn ratings_by_id(&self, wanted: &std::collections::HashSet<PhotoId>) -> Vec<super::Metadata> {
         let mut found = super::metadata::ratings_of(
             self.session
-                .photos
+                .photos()
                 .iter()
                 .filter(|p| wanted.contains(&p.id)),
         );

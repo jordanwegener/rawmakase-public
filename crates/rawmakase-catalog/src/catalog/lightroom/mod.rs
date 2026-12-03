@@ -1,20 +1,12 @@
 //! Read-only Lightroom catalog import. Its Develop settings are converted by
 //! `lr_develop`.
 pub(super) mod history;
-use super::Catalog;
+use super::{Catalog, Opener};
 use crate::catalog::db::{LightroomWrite, Reads, sql, sqlite_sql};
 use anyhow::{Context, Result, ensure};
 pub use history::HistoryStep;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::{Path, PathBuf};
-
-/// Set in `meta` once keyword export options have been copied from the
-/// stored catalog.
-const KEYWORD_EXPORT_BACKFILLED: &str = "lightroom_keyword_export_backfilled";
-
-/// The largest Lightroom catalog kept byte-exact inside ours: SQLite refuses a
-/// blob over SQLITE_MAX_LENGTH, 1,000,000,000 bytes in the bundled build.
-const MAX_ARCHIVED_CATALOG: u64 = 900_000_000;
 
 /// A photo's filename in a Lightroom catalog, from its `AgLibraryFile` row
 /// named `f`: SQL to `concat!` into a statement.
@@ -32,47 +24,11 @@ impl Catalog {
         let paths: Vec<String> = self.db.read(sql!("SELECT path FROM sources"), &[])?;
         Ok(paths.into_iter().map(PathBuf::from).collect())
     }
-    /// Catalogs imported before keyword export options were kept still hold
-    /// the original Lightroom catalog; copy them once, so an export leaves
-    /// out the keywords Lightroom would.
-    pub fn backfill_keyword_export(&mut self) -> Result<usize> {
-        self.backfill_once(KEYWORD_EXPORT_BACKFILLED, copy_keyword_export)
-    }
-    /// Runs `copy` once per catalog, as recorded under `key` in `meta`, with
-    /// the Lightroom catalog this one was imported from attached as `lr`.
-    /// Returns what it copied; nothing for a catalog that was not imported.
-    pub(in crate::catalog) fn backfill_once(
-        &mut self,
-        key: &str,
-        copy: fn(&mut LightroomWrite<'_>) -> Result<usize>,
-    ) -> Result<usize> {
-        if self.meta(key)?.is_some() {
-            return Ok(0);
-        }
-        let original: Option<Vec<u8>> = self.db.read_optional(
-            sql!(
-                "SELECT original_catalog FROM sources
-                 WHERE original_catalog IS NOT NULL AND length(original_catalog) > 0 LIMIT 1"
-            ),
-            &[],
-        )?;
-        let copied = match original {
-            Some(original) => {
-                let snapshot = tempfile::NamedTempFile::new()?;
-                std::fs::write(snapshot.path(), original)?;
-                // One transaction: a row at a time would flush the journal for each.
-                self.db.with_lightroom(snapshot.path(), copy)?
-            }
-            None => 0,
-        };
-        self.set_meta(key, "1")?;
-        Ok(copied)
-    }
 }
 
 /// Copies Lightroom's Include on Export and Export Containing Keywords of
 /// the keywords that have either off, from a catalog attached as `lr`.
-pub(super) fn copy_keyword_export(lr: &mut LightroomWrite<'_>) -> Result<usize> {
+fn copy_keyword_export(lr: &mut LightroomWrite<'_>) -> Result<usize> {
     let columns: Vec<String> = lr.read_sqlite(
         sqlite_sql!("SELECT name FROM pragma_table_info('AgLibraryKeyword', 'lr')"),
         &[],
@@ -94,46 +50,86 @@ pub(super) fn copy_keyword_export(lr: &mut LightroomWrite<'_>) -> Result<usize> 
     )
 }
 
-/// Import a closed/exported Lightroom catalog into a new, atomically published file.
-/// Keep a byte-exact archive inside our catalog, including fields we cannot
-/// interpret, unless the catalog is too large for one SQLite blob.
-pub fn import_lightroom(source: &Path, destination: &Path) -> Result<PathBuf> {
-    import_archiving_up_to(source, destination, MAX_ARCHIVED_CATALOG)
+/// Copies what `AgLibraryCollectionContent` keeps of each collection
+/// imported: a smart collection's rules (kept verbatim, also when they can't
+/// be read) and a collection's sort, from a catalog attached as `lr`.
+fn copy_collection_content(lr: &mut LightroomWrite<'_>) -> Result<()> {
+    super::value::row! {
+        struct Content {
+            collection: crate::catalog::CollectionId,
+            content: String,
+        }
+    }
+    let rules: Vec<Content> = lr.read_sqlite(
+        sqlite_sql!(
+            "SELECT k.collection, k.content FROM lr.AgLibraryCollectionContent k
+             JOIN collections c ON c.id = k.collection
+             WHERE k.owningModule = 'ag.library.smart_collection'
+               AND c.kind = 'com.adobe.ag.library.smart_collection'
+               AND k.content IS NOT NULL
+             ORDER BY k.id_local"
+        ),
+        &[],
+    )?;
+    let mut seen = std::collections::HashSet::new();
+    for r in rules {
+        // A collection with two rule rows keeps the first.
+        if seen.insert(r.collection) {
+            let rules = super::collections::SmartRules::from_lightroom(&r.content);
+            super::collections::write_rules(lr.write(), r.collection, &rules)?;
+        }
+    }
+    lr.execute_sqlite(
+        sqlite_sql!(
+            "INSERT INTO collection_options(collection, sort, direction)
+             SELECT t.collection, t.content,
+                    COALESCE((SELECT d.content FROM lr.AgLibraryCollectionContent d
+                              WHERE d.collection = t.collection
+                                AND d.owningModule = 'com.adobe.ag.library.sortDirection'
+                                AND d.content IS NOT NULL
+                              ORDER BY d.id_local LIMIT 1), 'ascending')
+             FROM lr.AgLibraryCollectionContent t
+             JOIN collections c ON c.id = t.collection
+             WHERE t.owningModule = 'com.adobe.ag.library.sortType'
+               AND t.content IS NOT NULL
+               AND c.kind <> 'com.adobe.ag.library.group'
+             ORDER BY t.id_local
+             ON CONFLICT DO NOTHING"
+        ),
+        &[],
+    )?;
+    Ok(())
 }
 
-/// `import_lightroom`, archiving the source only if it is at most
-/// `max_archived` bytes.
-pub(in crate::catalog) fn import_archiving_up_to(
-    source: &Path,
-    destination: &Path,
-    max_archived: u64,
-) -> Result<PathBuf> {
-    ensure!(
-        !destination.exists(),
-        "Destination exists; choose a new catalog filename"
-    );
+/// Imports a closed or exported Lightroom catalog into a new, atomically
+/// published file, opened by `opener`. What the import doesn't read stays in
+/// the Lightroom catalog only: the new catalog doesn't depend on it. The
+/// snapshot it reads is made beside the destination, never in the system's
+/// temporary folder, and goes with the import.
+pub fn import_lightroom(opener: &Opener, source: &Path, destination: &Path) -> Result<PathBuf> {
+    if destination.exists() {
+        return Err(rawmakase_model::error::Exists::new(
+            "Destination exists; choose a new catalog filename",
+        )
+        .into());
+    }
     ensure_no_live_journal(
         source,
         "Lightroom catalog has a live journal. Close Lightroom and copy/export the catalog with its companion files first",
     )?;
-    let (snapshot, size) = take_snapshot(source)?;
-    verify_snapshot(snapshot.path())?;
     let parent = crate::storage::parent_dir(destination);
     std::fs::create_dir_all(parent)?;
     let tmpdir = tempfile::tempdir_in(parent)?;
+    let (snapshot, size) = take_snapshot(source, tmpdir.path())?;
+    verify_snapshot(snapshot.path())?;
     let working = tmpdir.path().join("import.rawmakase");
-    let mut catalog = Catalog::create(&working)?;
-    // A catalog too large for one SQLite blob is imported without the archive,
-    // left empty so `backfill_once` has nothing to read.
-    let original = if size <= max_archived {
-        std::fs::read(snapshot.path())?
-    } else {
-        Vec::new()
-    };
+    let mut catalog = opener.create(&working)?;
     catalog.db.with_lightroom(snapshot.path(), |lr| {
+        // `original_catalog` stays empty: the schema keeps the column, and
+        // releases that read it take an empty one as nothing to read.
         lr.write().execute(
             sql!("INSERT INTO sources(path,original_size,original_catalog) VALUES(?,?,?)"),
-            &[&source.to_string_lossy(), &(size as i64), &original],
+            &[&source.to_string_lossy(), &(size as i64), &Vec::<u8>::new()],
         )?;
         copy_tables(lr)
     })?;
@@ -157,10 +153,11 @@ fn ensure_no_live_journal(source: &Path, message: &str) -> Result<()> {
     Ok(())
 }
 
-/// A copy of `source`, refused if it changed while being copied, and its size.
-fn take_snapshot(source: &Path) -> Result<(tempfile::NamedTempFile, u64)> {
+/// A copy of `source` in `dir`, refused if it changed while being copied,
+/// and its size.
+fn take_snapshot(source: &Path, dir: &Path) -> Result<(tempfile::NamedTempFile, u64)> {
     let before = source.metadata()?;
-    let snapshot = tempfile::NamedTempFile::new()?;
+    let snapshot = tempfile::NamedTempFile::new_in(dir)?;
     std::fs::copy(source, snapshot.path())?;
     let after = source.metadata()?;
     ensure!(
@@ -210,7 +207,8 @@ fn verify_snapshot(snapshot: &Path) -> Result<()> {
 
 /// Copies photos, folders, history, collections, keywords, info and
 /// descriptive metadata from the Lightroom catalog attached as `lr`, in the
-/// caller's transaction. Fails if any image was left out.
+/// caller's transaction, and gives each photo its UUID. Fails if any image
+/// was left out.
 fn copy_tables(lr: &mut LightroomWrite<'_>) -> Result<()> {
     for statement in [
         sqlite_sql!(
@@ -232,6 +230,23 @@ fn copy_tables(lr: &mut LightroomWrite<'_>) -> Result<()> {
         )),
     ] {
         lr.execute_sqlite(statement, &[])?;
+    }
+    // Lightroom's ids are kept; new photos take ids above them.
+    super::photo_ids::reserve(lr.write())?;
+    // The name a master's file had when Lightroom imported it, for Import
+    // Photos' suspected duplicates and the Original filename token. Its EXIF
+    // capture time is read from the file in the background; Lightroom keeps
+    // no file size.
+    if lr.has_column("AgLibraryFile", "originalFilename")? {
+        lr.execute_sqlite(
+            sqlite_sql!(
+                "INSERT INTO photo_import_facts(photo, original_name, exif_captured, size, exif_read)
+                 SELECT i.id_local, f.originalFilename, NULL, NULL, 0
+                 FROM lr.Adobe_images i JOIN lr.AgLibraryFile f ON f.id_local=i.rootFile
+                 WHERE i.masterImage IS NULL AND COALESCE(f.originalFilename, '')<>''"
+            ),
+            &[],
+        )?;
     }
     if lr.has_table("Adobe_imageDevelopSettings")? {
         lr.execute_sqlite(
@@ -268,6 +283,21 @@ fn copy_tables(lr: &mut LightroomWrite<'_>) -> Result<()> {
             &[],
         )?;
     }
+    if lr.has_table("AgLibraryCollectionContent")? {
+        copy_collection_content(lr)?;
+    }
+    if lr.has_table("Adobe_variablesTable")? {
+        let target: Vec<String> = lr.read_sqlite(
+            sqlite_sql!(
+                "SELECT CAST(value AS TEXT) FROM lr.Adobe_variablesTable
+                 WHERE name='targetCollection' AND value IS NOT NULL LIMIT 1"
+            ),
+            &[],
+        )?;
+        if let Some(target) = target.first() {
+            super::collections::import_target(lr.write(), target)?;
+        }
+    }
     // Folder stacks: Lightroom's top is position 1, and it keeps whether a
     // stack is collapsed on the stack.
     if lr.has_table("AgLibraryFolderStack")? && lr.has_table("AgLibraryFolderStackImage")? {
@@ -299,18 +329,20 @@ fn copy_tables(lr: &mut LightroomWrite<'_>) -> Result<()> {
             &[],
         )?;
         copy_keyword_export(lr)?;
+        if lr.has_table("AgLibraryKeywordSynonym")? {
+            lr.execute_sqlite(
+                sqlite_sql!(
+                    "INSERT INTO keyword_synonyms(keyword, name)
+                     SELECT keyword, name FROM lr.AgLibraryKeywordSynonym
+                     WHERE keyword IN (SELECT id FROM keywords) AND trim(COALESCE(name, '')) <> ''
+                     ON CONFLICT DO NOTHING"
+                ),
+                &[],
+            )?;
+        }
     }
     super::info::copy_lightroom_info(lr)?;
     super::sidecar::copy_lightroom_metadata(lr)?;
-    // Copied here, so opening the new catalog has nothing to backfill.
-    for key in [
-        super::info::INFO_BACKFILLED,
-        super::sidecar::METADATA_BACKFILLED,
-        KEYWORD_EXPORT_BACKFILLED,
-        super::snapshots::SNAPSHOTS_BACKFILLED,
-    ] {
-        super::set_meta(lr.write(), key, "1")?;
-    }
     if lr.has_table("AgLibraryKeywordImage")? {
         lr.execute_sqlite(
             sqlite_sql!(
@@ -332,5 +364,7 @@ fn copy_tables(lr: &mut LightroomWrite<'_>) -> Result<()> {
         imported == expected,
         "Catalog has orphaned image records ({imported}/{expected}); import rolled back"
     );
-    Ok(())
+    // Random, as every photo's: Lightroom's own `id_global` is not taken.
+    // Here rather than on the next open, so the catalog published is whole.
+    super::photo_uuids::give_missing(lr.write())
 }

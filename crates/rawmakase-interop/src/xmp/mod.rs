@@ -1,11 +1,14 @@
 //! Namespace-aware Adobe settings parsing and application to a develop recipe.
 mod apply;
-pub(crate) use apply::AUTO_TONE_KEYS;
+mod crop;
+pub(crate) use apply::{AUTO_TONE_KEYS, boolean, look_named, profile_named};
 pub mod descriptive;
+mod filter_list;
 pub mod local;
 pub(crate) mod look;
 mod parse;
 pub mod preset_write;
+pub mod sidecar;
 pub mod write;
 use crate::color::curve::ToneCurve;
 pub use parse::parse;
@@ -24,6 +27,11 @@ pub(crate) const LENSFUN_KEYS: [&str; 7] = [
     "rawmakase:LensfunName",
     "rawmakase:LensfunDatabase",
 ];
+/// Whether the edit applies the lens correction the file always carries
+/// ([`Recipe::lens_file_correction`](crate::model::recipe::Recipe::lens_file_correction)):
+/// "1" or "0", written only as "0" outside presets. RAWmakase's own: no key of
+/// the `crs:` namespace means it, and none is reused for it.
+pub(crate) const FILE_LENS_CORRECTION_KEY: &str = "rawmakase:FileLensCorrection";
 /// A fitted camera look carried whole (`camera_profiles::fitted::carried`): no
 /// other application can rebuild it from its name.
 pub(crate) const FITTED_PROFILE_KEY: &str = "rawmakase:FittedProfile";
@@ -59,28 +67,9 @@ pub(crate) fn rawmakase_namespace<'a>(mut keys: impl Iterator<Item = &'a str>) -
     }
 }
 
-/// What applying settings measures on the decoded photo when they ask for Auto:
-/// Lightroom's Auto Settings (tone), Auto white balance and Auto black & white mix.
-/// The renderer provides it (`develop::Measures`), so applying settings needs no
-/// rendering code of its own, and an Auto in settings is the one the app runs.
-pub trait PhotoMeasures {
-    /// `base` with the six Tone sliders, Vibrance and Saturation Auto Settings picks.
-    fn auto_tone(
-        &self,
-        base: &crate::model::recipe::Recipe,
-    ) -> anyhow::Result<crate::model::recipe::Recipe>;
-    /// `base` with the white balance the WB menu's Auto picks.
-    fn auto_white_balance(
-        &self,
-        base: &crate::model::recipe::Recipe,
-    ) -> anyhow::Result<crate::model::recipe::Recipe>;
-    /// The Auto black & white mix for `r`, in slider units.
-    fn auto_gray_mix(
-        &self,
-        r: &crate::model::recipe::Recipe,
-        m: &crate::camera_data::Metadata,
-    ) -> [f32; 8];
-}
+/// What applying settings that ask for Auto measures on the decoded photo; the
+/// parameter type of this module's application functions.
+pub use crate::model::measures::PhotoMeasures;
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,5 +91,33 @@ pub struct Preset {
     /// isn't imported.
     pub builtin: bool,
 }
+/// The process version RAWmakase renders with, written into every Camera Raw
+/// settings packet, preset and curve file so Camera Raw renders them the same way.
+/// Camera Raw renders the same settings differently under an earlier version: under
+/// 11.0, Profile Amounts above 100% (#1188).
+pub(crate) const PROCESS_VERSION: &str = "15.4";
+/// Whether a `ProcessVersion` value is from before process version 2012 (6.7), whose
+/// controls and point curve Lightroom keeps apart from the 2012 ones.
+pub(crate) fn before_process_2012(version: &str) -> bool {
+    version.parse::<f32>().is_ok_and(|v| v < 6.7)
+}
+impl Preset {
+    /// The point-curve key prefixes these settings render, first choice first. Before
+    /// process version 2012, Lightroom renders the `ToneCurve` set and ignores the
+    /// `ToneCurvePV2012` set that Lightroom 5 stores beside it (#1079).
+    pub(crate) fn point_curve_keys(&self) -> [&'static str; 2] {
+        let legacy = self
+            .settings
+            .get("ProcessVersion")
+            .is_some_and(|v| before_process_2012(v));
+        if legacy {
+            ["ToneCurve", "ToneCurvePV2012"]
+        } else {
+            ["ToneCurvePV2012", "ToneCurve"]
+        }
+    }
+}
+#[cfg(test)]
+mod key_table_tests;
 #[cfg(test)]
 mod tests;

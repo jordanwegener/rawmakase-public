@@ -3,8 +3,11 @@
 ## GitHub preference
 
 Prefer the GitHub CLI (`gh`, including `gh api`) for GitHub work such as issues,
-pull requests, reviews, comments, and media uploads. Check the installed CLI
-capabilities before falling back to GitHub connectors or browser automation.
+pull requests, reviews, comments, and media uploads (`--attach` on `gh pr` and
+`gh issue` create/edit/comment; see
+[attaching files with GitHub CLI](https://docs.github.com/en/github-cli/github-cli/attaching-files-with-github-cli)).
+Check the installed CLI capabilities before falling back to GitHub connectors or
+browser automation.
 
 ## Architecture and implementation
 
@@ -32,6 +35,19 @@ capabilities before falling back to GitHub connectors or browser automation.
   unbounded waits and blanket joins in `Drop`.
 - Handle save failures before navigation or termination becomes irreversible.
   A pending save is not a successful save.
+
+## Comments
+
+- Keep what the code can't say: reasons, contracts, units, color spaces,
+  `SAFETY` notes and measured Camera Raw facts.
+- Delete comments that only restate a name or a type.
+- Rewrite terse, clause-packed comments as plain, full sentences, but only in
+  files you are already changing for other work; don't open a file just to
+  reword its comments.
+- Prefer intra-doc links (``[`Recipe::validate`]``) to plain backticked names,
+  so a rename shows up as a broken link when the docs are built.
+- There is no target for how many comments a file has, and no blanket removal:
+  judge each comment on what it tells the reader.
 
 ## Tests
 
@@ -144,18 +160,83 @@ capabilities before falling back to GitHub connectors or browser automation.
 - Close the loop: state what changed and how it was verified, or why no change
   is warranted.
 
+## Interface changes
+
+- Look at every window, dialog or panel you add or change before handing it
+  over; passing tests say nothing about how it looks. Give it a `shots_` test
+  that draws it with [`shots::shot`](src/app/ui/shots.rs), run
+  `RAWMAKASE_UI_SHOTS=<scratch dir> cargo test -p rawmakase --lib shots_`
+  and open every PNG. Draw each state people meet: empty, typical, long
+  names, a selection, each prompt open, an error, actions disabled. A shot
+  doesn't click or type: its `setup` sets the editor's state directly.
+- Check each image for:
+  - **Alignment.** Controls on one row share a height and a vertical middle;
+    a label sits on its control's middle; left edges line up down the window,
+    and trailing controls line up at the right.
+  - **Spacing.** Gaps come from `design::space`. A label sits nearer its own
+    control than the next one, and related things sit closer than unrelated
+    ones.
+  - **Sizes.** Buttons in a row are one height; text fields are as tall as
+    the buttons and drop-downs beside them.
+  - **Information architecture.** Each control sits beside what it acts on,
+    and a window's own actions sit apart from a field's: a button next to a
+    text field reads as that field's action. One primary action per row.
+    Headings and grouping follow the task. When a disabled control's reason
+    isn't obvious, say it in the window, not only in a hover tip.
+  - **Consistency.** Compare it with an existing dialog of the same kind and
+    with Lightroom's equivalent. Use the shared widgets (`widgets::dropdown`,
+    `widgets::switch`, `primary_button`) rather than plain egui ones.
+- Fix what you find, draw it again and look again. Pin a layout rule that
+  matters (a label on its control's middle) in a test through the AccessKit
+  tree's node bounds, as `import_cube_luts_asks_the_space_before_the_files`
+  does.
+- Show the final images to the user when you hand the change over, and attach
+  them to the pull request with `gh pr create --attach`, `gh pr edit --attach`,
+  or `gh pr comment --attach` — never commit them as files in the repository.
+  They are for looking at, not references: fonts and rasterizers differ by
+  machine.
+
 ## Before every push
 
-Run the checks CI runs (`.github/workflows/ci.yml`) and push only when they
-pass. Use the current stable Rust, as CI does; newer clippy releases add lints.
+Before pushing a pull request branch, run the fast check below and push only
+when it passes. It catches formatting, lint, dependency-rule and test breakage
+in minutes; CI's Lint and test job then runs everything else. Use the current
+stable Rust, as CI does; newer clippy releases add lints.
 
-```bash
+```sh
 cargo fmt --check
-cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo test --workspace --locked
+python3 scripts/deps.py check && scripts/crate-closures.sh
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked -p <each crate the change touches>
+RUSTDOCFLAGS="-D warnings -A rustdoc::private_intra_doc_links" \
+  cargo doc --no-deps --locked --document-private-items -p <same crates>
 ```
 
-A `v*` tag builds and publishes a release, so the same applies before tagging.
+Add `-p rawmakase` to the tests when a change to a lower crate alters behaviour
+the app relies on. Name the crates you tested in the pull request.
+
+The fast check leaves the MSRV build, the other crates' tests, the
+workspace docs build, the Python calibration tests and `cargo deny` to CI. A
+pull request is not ready until CI's Lint and test job passes.
+
+Run the full `make check` instead when the change:
+
+- bumps a dependency, `Cargo.lock` or `rust-version`;
+- edits the Makefile, CI workflows, `scripts/` or the calibration data;
+- spans many crates, or changes a shared API (protocol, catalog schema,
+  `rawmakase-model` types) used across the workspace;
+- is a release commit that changes code, or before pushing a `v*` tag, which
+  builds and publishes a release.
+
+`make check` runs every check CI runs (`.github/workflows/ci.yml`) that can
+run on this machine: dependency and crate closure checks, the Python
+calibration tests, formatting, clippy, every crate's tests, the docs build
+(`cargo doc`) and the MSRV build. The Makefile lists what only CI covers (the
+other platforms, the Arch package, Postgres). Where rustup's `cargo
++toolchain` proxy doesn't work, set `MSRV_BIN` to the MSRV toolchain's `bin`
+folder. It checks `examples/embed`; when a change touches `examples/electron`,
+`examples/swift` or `crates/rawmakase-core`, run `make check-examples` too, as
+their own workflows do in CI.
 
 Docs-only commits and `Release x.y.z` commits that change no code are the
 exception: push them straight to `main` without a pull request, subagent
@@ -186,8 +267,13 @@ assets, never commit private photos or screenshots. Verify every linked asset.
 Do not invent benchmarks, compatibility claims, contributor credits or fixes.
 No reference project or previous release style is required.
 
-1. Bump the version in `Cargo.toml`, `Cargo.lock`, `packaging/macos/Info.plist` and
-   both `packaging/arch/*/PKGBUILD` files (see the previous `Release x.y.z` commit).
+1. Bump the version in `Cargo.toml` (the package and its `rawmakase-midi`
+   and `rawmakase-ai-masks` pins), `extensions/mcp/Cargo.toml`,
+   `extensions/mcp/rawmakase-extension.toml`, `extensions/midi/Cargo.toml`,
+   `extensions/midi/rawmakase-extension.toml`, `extensions/ai-masks/Cargo.toml`,
+   `extensions/ai-masks/rawmakase-extension.toml`, `Cargo.lock`,
+   `packaging/macos/Info.plist` and both `packaging/arch/*/PKGBUILD` files (see
+   the previous `Release x.y.z` commit).
 2. Write and review the notes, and commit as `Release x.y.z`, with a short
    summary of what changed. Run the required checks only if the commit changes
    code.
@@ -201,4 +287,5 @@ No reference project or previous release style is required.
 ## Commits
 
 - Commit only the files you changed, by explicit path.
-- Never commit Adobe profiles, RAW files or paths from your own machine.
+- Never commit Adobe profiles, RAW files, pull request screenshots or paths from
+  your own machine.

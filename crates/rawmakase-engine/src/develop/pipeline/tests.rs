@@ -1,6 +1,7 @@
 use super::*;
 use crate::develop::curve::ToneCurve;
 use crate::develop::effects::EffectsRendering;
+use rawmakase_cancel::Cancel;
 fn adjust(p: [f32; 3], m: &Metadata, r: &Recipe) -> [f32; 3] {
     process_pixel(p, r, &CurveSet::new(r), camera_stage(m, r), [0., 0.], None)
 }
@@ -24,6 +25,7 @@ fn fixture() -> CameraImage {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     }
 }
 /// A rendered file of one row of 8-bit sRGB pixels as `photo::open_source` gives it:
@@ -59,10 +61,11 @@ pub(crate) fn rendered_fixture(srgb: &[[u8; 3]]) -> CameraImage {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     })
 }
 /// An untouched edit of a rendered file reproduces it (on the CPU): deep shadows, mid
-/// tones, saturated colours and near-white, where highlight recovery and the scene
+/// tones, saturated colors and near-white, where highlight recovery and the scene
 /// tone stage's toe and default black would otherwise act.
 #[test]
 fn a_rendered_file_at_its_defaults_renders_as_it_is() -> anyhow::Result<()> {
@@ -78,7 +81,7 @@ fn a_rendered_file_at_its_defaults_renders_as_it_is() -> anyhow::Result<()> {
     srgb.extend([[255, 250, 240], [255, 255, 200]]);
     let im = rendered_fixture(&srgb);
     let r = Recipe::for_rendered(&im.metadata);
-    let out = crate::develop::render(&im, &r.checked()?, 0)?;
+    let out = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     let mut off = Vec::new();
     for (got, want) in out.rgb8().chunks(3).zip(&srgb) {
         if (0..3).any(|c| (got[c] as i16 - want[c] as i16).abs() > 1) {
@@ -94,7 +97,7 @@ fn grey_ramp() -> CameraImage {
     rendered_fixture(&srgb)
 }
 fn rendered_levels(im: &CameraImage, r: &Recipe) -> anyhow::Result<Vec<[u8; 3]>> {
-    let out = crate::develop::render(im, &r.checked()?, 0)?;
+    let out = crate::develop::render(im, &r.checked()?, 0, Cancel::NEVER)?;
     Ok(out.rgb8().chunks(3).map(|p| [p[0], p[1], p[2]]).collect())
 }
 fn near(got: [u8; 3], want: [u8; 3], tolerance: i16) -> bool {
@@ -143,6 +146,162 @@ fn exposure_on_a_rendered_file_follows_lightroom() -> anyhow::Result<()> {
                 "Exposure {exposure}: {input} -> {got:?}, Lightroom {want}"
             );
         }
+    }
+    Ok(())
+}
+
+/// Camera Raw 18.7 renders of saturated sRGB primary, secondary and vivid patches in
+/// a rendered JPEG at Exposure −1, +1, +2 and +3: the Embedded profile's ACR3 tone
+/// curve (and `rendered::scene_from_rendered`'s inverse of it) uses PV2012's
+/// hue-ratio-preserving channel mixing rather than PV2010 DNG RGBTone.
+#[test]
+fn exposure_on_a_rendered_files_saturated_colours_follows_lightroom() -> anyhow::Result<()> {
+    let patches = [
+        [143u8, 1, 0], // red mid
+        [206, 0, 0],   // red bright
+        [0, 143, 1],   // green mid
+        [0, 0, 142],   // blue mid
+        [144, 143, 0], // yellow mid
+        [0, 143, 143], // cyan mid
+        [143, 0, 142], // magenta mid
+        [216, 108, 0], // orange vivid
+        [65, 0, 128],  // violet vivid
+    ];
+    let im = rendered_fixture(&patches);
+    for (exposure, expected) in [
+        (
+            -1.,
+            [
+                [92u8, 2, 2],
+                [139, 0, 0],
+                [0, 93, 0],
+                [0, 0, 92],
+                [94, 93, 0],
+                [0, 93, 93],
+                [93, 0, 92],
+                [150, 71, 0],
+                [39, 0, 82],
+            ],
+        ),
+        (
+            1.,
+            [
+                [211, 13, 13],
+                [255, 44, 44],
+                [48, 198, 48],
+                [30, 30, 197],
+                [197, 196, 46],
+                [93, 194, 194],
+                [199, 43, 198],
+                [255, 146, 66],
+                [100, 29, 184],
+            ],
+        ),
+        (
+            2.,
+            [
+                [255, 54, 54],
+                [255, 96, 95],
+                [117, 235, 117],
+                [76, 77, 237],
+                [232, 231, 112],
+                [171, 229, 229],
+                [238, 110, 236],
+                [255, 181, 130],
+                [138, 81, 229],
+            ],
+        ),
+        (
+            3.,
+            [
+                [255, 108, 108],
+                [255, 152, 152],
+                [179, 254, 179],
+                [133, 133, 255],
+                [250, 250, 176],
+                [221, 247, 247],
+                [255, 174, 255],
+                [255, 213, 185],
+                [178, 143, 253],
+            ],
+        ),
+    ] {
+        let r = Recipe {
+            exposure,
+            ..Recipe::for_rendered(&im.metadata)
+        };
+        let out = rendered_levels(&im, &r)?;
+        for (i, want) in expected.into_iter().enumerate() {
+            let got = out[i];
+            assert!(
+                near(got, want, 2),
+                "Exposure {exposure}: patch {i} ({:?}) -> {got:?}, Camera Raw {want:?}",
+                patches[i]
+            );
+        }
+    }
+    Ok(())
+}
+
+/// An HDR master render (`r.hdr.enabled = true`) keeps `CurveSet::rendered_tone == false`
+/// and GPU `P_RENDERED_TONE == 0`, while the SDR base of an HDR rendered file
+/// (`r.hdr.enabled = false`) matches opening the plain SDR image and reproduces its base
+/// within ±1/255.
+#[test]
+fn hdr_master_leaves_rendered_tone_disabled() -> anyhow::Result<()> {
+    use rawmakase_model::camera_data::{HdrSource, Source};
+    use rawmakase_model::camera_profiles::RGB_TO_PRO;
+    use rawmakase_model::color::hdr_output::HdrTransfer;
+    let srgb = [[206u8, 0, 0], [0, 143, 1], [216, 108, 0]];
+    let decode = |v: u8| {
+        let v = v as f32 / 255.;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let linear_pro: Vec<[f32; 3]> = srgb
+        .iter()
+        .map(|p| crate::color::mul(RGB_TO_PRO, p.map(decode)))
+        .collect();
+    let im = crate::develop::rendered::to_scene(CameraImage {
+        recovered: Default::default(),
+        width: srgb.len() as u32,
+        height: 1,
+        pixels: linear_pro.into(),
+        metadata: Metadata {
+            width: srgb.len() as u32,
+            height: 1,
+            source: Source::Rendered,
+            hdr_source: Some(HdrSource {
+                peak: 4.0,
+                transfer: HdrTransfer::Pq,
+                gain_map: false,
+            }),
+            wb: [1.; 3],
+            daylight_wb: [1.; 3],
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    });
+    // HDR master path: rendered_tone stays false and GPU P_RENDERED_TONE stays 0.
+    let mut r_hdr = Recipe::for_rendered(&im.metadata);
+    r_hdr.hdr.enabled = true;
+    let camera_hdr = camera_stage(&im.metadata, &r_hdr);
+    let lut_hdr = CurveSet::with_photo_measures((&im).into(), &r_hdr, camera_hdr);
+    assert!(!lut_hdr.rendered_tone);
+    assert!(lut_hdr.hdr.is_some());
+    let gpu_hdr = super::pixel_params::pixel_params_hdr((&im).into(), &r_hdr).expect("supported");
+    assert_eq!(gpu_hdr.get(super::pixel_params::slot::RENDERED_TONE), &[0.]);
+    // SDR base rendition reproduces the SDR base within ±1/255.
+    let r_sdr = Recipe::for_rendered(&im.metadata);
+    let out = rendered_levels(&im, &r_sdr)?;
+    for (got, want) in out.into_iter().zip(srgb) {
+        assert!(near(got, want, 1), "{want:?} -> {got:?}");
     }
     Ok(())
 }
@@ -196,7 +355,7 @@ fn white_balance_on_a_rendered_file_follows_lightroom() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lightroom white-balances a rendered file's colours by a matrix, not channel gains
+/// Lightroom white-balances a rendered file's colors by a matrix, not channel gains
 /// (sky at Temp −35 is 30 levels redder than gains give), and in the cool magenta
 /// corner takes blue to 0. There red is 5 levels high: the matrix leaves ProPhoto blue
 /// below 0 there, which the tone stage carries and Lightroom's apparently does not.
@@ -284,9 +443,9 @@ fn a_rendered_file_at_its_defaults_renders_as_it_is_in_16_bits() -> anyhow::Resu
     srgb.extend([[200, 30, 40], [20, 160, 60], [30, 60, 220], [255, 250, 240]]);
     let im = rendered_fixture(&srgb);
     let r = Recipe::for_rendered(&im.metadata);
-    let out = crate::develop::render(&im, &r.checked()?, 0)?;
+    let out = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     for (got, want) in out.pixels.iter().zip(&srgb) {
-        // Saturated colours get a wider tolerance than greys: the f32 rounding of the
+        // Saturated colors get a wider tolerance than greys: the f32 rounding of the
         // round trip (about 1e-7 relative in ProPhoto, not the inverse table's error) is
         // amplified by the ProPhoto to sRGB conversion, whose large opposing
         // coefficients and sRGB's steep slope at dark channels turn it into up to ~3
@@ -327,8 +486,8 @@ fn engine_and_operator_settings_of_earlier_releases_are_dropped() -> anyhow::Res
     assert_eq!(old.unknown.keys().collect::<Vec<_>>(), ["a_later_setting"]);
     assert!(serde_json::to_value(&old)?.get("engine").is_none());
     assert_eq!(
-        crate::develop::render(&im, &old.checked()?, 0)?.pixels,
-        crate::develop::render(&im, &plain.checked()?, 0)?.pixels
+        crate::develop::render(&im, &old.checked()?, 0, Cancel::NEVER)?.pixels,
+        crate::develop::render(&im, &plain.checked()?, 0, Cancel::NEVER)?.pixels
     );
     // A recipe saved now has none of them.
     let saved: Recipe = serde_json::from_value(serde_json::to_value(&plain)?)?;
@@ -352,13 +511,17 @@ fn switched_off_panels_render_as_if_at_their_defaults() -> anyhow::Result<()> {
         exposure: 0.3,
         ..Default::default()
     };
-    let pixels = |r: &Recipe| crate::develop::render(&im, &r.checked()?, 0).map(|out| out.pixels);
+    let pixels = |r: &Recipe| {
+        crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER).map(|out| out.pixels)
+    };
     assert_ne!(pixels(&edited)?, pixels(&plain)?);
     assert_eq!(pixels(&off)?, pixels(&plain)?);
     // Through the preview renderer too, which the editor and thumbnails use.
     let mut renderer = crate::develop::PreviewRenderer::with_processor(Err(anyhow::anyhow!("CPU")));
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let preview = renderer.render(&im, &off, 0, None, &cancel)?.pixels;
+    let preview = renderer
+        .render(&im, &off, 0, None, Cancel::new(&cancel))?
+        .pixels;
     assert_eq!(preview, pixels(&plain)?);
     Ok(())
 }
@@ -552,7 +715,7 @@ fn viewport_matches_full_export_with_detail_and_geometry() -> Result<()> {
     r.effects.shadow_tint = 0.3;
     r.curve.insert([0.4, 0.5]);
     r.effects.channels[0].insert([0.6, 0.7]);
-    let full = render(&im, &r.checked()?, 0)?;
+    let full = render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     let tile = render_region(&im, &r.checked()?, [1, 2, 4, 5])?;
     for y in 0..5 {
         for x in 0..4 {
@@ -602,7 +765,7 @@ fn clipped_channels_do_not_make_magenta_highlights() -> Result<()> {
             exposure,
             ..Recipe::for_metadata(&im.metadata)
         };
-        let p = render(&im, &r.checked()?, 0)?.pixels[0];
+        let p = render(&im, &r.checked()?, 0, Cancel::NEVER)?.pixels[0];
         assert!(
             (p[0] - p[1]).abs() < 0.0001 && (p[1] - p[2]).abs() < 0.0001,
             "{p:?}"
@@ -610,7 +773,7 @@ fn clipped_channels_do_not_make_magenta_highlights() -> Result<()> {
     }
     Ok(())
 }
-/// The photo's maximum is measured with the camera's as-shot colour: a Temperature
+/// The photo's maximum is measured with the camera's as-shot color: a Temperature
 /// change under a profile whose matrices follow the illuminant leaves it in place.
 #[test]
 fn temperature_leaves_the_photos_maximum_in_place() -> anyhow::Result<()> {
@@ -641,6 +804,30 @@ fn temperature_leaves_the_photos_maximum_in_place() -> anyhow::Result<()> {
     };
     assert_eq!(maximum(3000.), maximum(7500.));
     Ok(())
+}
+/// Under a profile without forward matrices, whose matrix follows Tint as well as
+/// Temperature (`CameraProfile::camera_matrix_at`), a Tint change leaves the photo's
+/// maximum in place too.
+#[test]
+fn tint_leaves_the_photos_maximum_in_place_without_forward_matrices() {
+    let mut im = fixture();
+    for p in im.pixels.iter_mut().step_by(3) {
+        *p = [0.9, 0.5, 0.2];
+    }
+    im.metadata.cam_xyz = [[1.2, -0.1, -0.1], [-0.2, 1.1, 0.1], [0.0, 0.2, 0.9]];
+    let profile = crate::camera_profiles::open::standard(&im.metadata).unwrap();
+    let maximum = |tint: f32| {
+        let r = Recipe {
+            profile: Some(std::sync::Arc::new(profile.clone())),
+            tint,
+            ..Recipe::for_metadata(&im.metadata)
+        };
+        let camera = camera_stage(&im.metadata, &r);
+        CurveSet::with_photo_measures((&im).into(), &r, camera)
+            .measures
+            .max
+    };
+    assert_eq!(maximum(-60.), maximum(60.));
 }
 /// The level the default black follows is the photo's 0.1th percentile of luminance:
 /// a few dark pixels (a darkened red-eye pupil) move the minimum, which Blacks reads,
@@ -701,10 +888,13 @@ fn the_display_render_replays_the_stages_after_the_scene_stage() {
         let pos = [(i % 12) as f32, (i / 12) as f32];
         let shown = process_pixel(*p, &r, &lut, camera, pos, None);
         let scene = process_pixel(*p, &r, &tap, camera, pos, None);
-        assert_eq!(shown, color_stage(profile_stage(scene, &r), &r, &lut, None));
+        assert_eq!(
+            shown,
+            color_stage(profile_stage(scene, &r, &lut), &r, &lut, None)
+        );
     }
 }
-/// A camera without colour data (no matrix, no profile) renders through no profile:
+/// A camera without color data (no matrix, no profile) renders through no profile:
 /// its camera RGB as sRGB through a luminance shoulder, on the CPU only. Pinned so
 /// a fitted default (Camera Look) can only change it on purpose.
 #[test]
@@ -714,7 +904,8 @@ fn a_camera_without_colour_data_renders_through_no_profile() {
     assert!(r.profile.is_none());
     assert!(!super::pixel_params::supported(&r));
     let pro = mul(crate::camera_profiles::RGB_TO_PRO, [0.4, 0.2, 0.1]);
-    let out = profile_stage(pro, &r);
+    let lut = CurveSet::new(&r);
+    let out = profile_stage(pro, &r, &lut);
     let y = crate::color::luminance([0.4, 0.2, 0.1]);
     let k = 1. / (y + 0.82);
     for (got, want) in out.iter().zip([0.4 * k, 0.2 * k, 0.1 * k]) {
@@ -736,7 +927,7 @@ fn the_camera_input_stage_is_before_highlight_reconstruction() -> anyhow::Result
         &im,
         &r,
         crate::develop::quality::Stage::CameraInput,
-        &std::sync::atomic::AtomicBool::new(false),
+        Cancel::NEVER,
     )?;
     assert_eq!([camera.width, camera.height], [12, 8]);
     for (got, p) in camera.pixels.iter().zip(&im.pixels) {
@@ -746,11 +937,10 @@ fn the_camera_input_stage_is_before_highlight_reconstruction() -> anyhow::Result
             "{got:?} {want:?}"
         );
     }
-    let recovered =
-        crate::develop::quality::recovered(&im, &std::sync::atomic::AtomicBool::new(false))?;
+    let recovered = crate::develop::quality::recovered(&im, Cancel::NEVER)?;
     assert_ne!(
         recovered.pixels[13], im.pixels[13],
-        "the bright colour is reconstructed"
+        "the bright color is reconstructed"
     );
     Ok(())
 }
@@ -764,7 +954,7 @@ fn settings_after_the_scene_stage_leave_it_unchanged() -> anyhow::Result<()> {
             &im,
             r,
             crate::develop::quality::Stage::SceneOutput,
-            &std::sync::atomic::AtomicBool::new(false),
+            Cancel::NEVER,
         )
     };
     let base = scene_stage_recipe();
@@ -848,26 +1038,6 @@ fn hue_bands_wrap_without_discontinuity() {
     }
 }
 #[test]
-fn monotonic_curve() {
-    let k = ToneCurve {
-        points: vec![[0., 0.], [0.25, 0.1], [0.5, 0.4], [0.75, 0.8], [1., 1.]],
-        smooth: true,
-        natural: false,
-    };
-    let mut prev = 0.;
-    for i in 0..=1000 {
-        let v = k.evaluate(i as f32 / 1000.);
-        assert!(v >= prev);
-        prev = v;
-    }
-}
-#[test]
-fn matrix_preserves_negative_and_headroom() {
-    let p = mul([[2., -1., 0.], [0., 1., 0.], [0., 0., 1.]], [0.1, 1.3, 2.]);
-    assert!(p[0] < 0. && p[2] > 1.);
-}
-
-#[test]
 fn neutral_color_fast_path_matches_general_processing() {
     let metadata = Metadata {
         wb: [2., 1., 1.5],
@@ -899,7 +1069,7 @@ fn neutral_color_fast_path_matches_general_processing() {
 fn builtin_lens_correction_brightens_corners_and_keeps_regions_consistent() {
     use crate::optics::{LensCorrection, Radial};
     let mut im = fixture();
-    im.pixels = vec![[0.1; 3]; 96];
+    im.pixels = vec![[0.1; 3]; 96].into();
     im.metadata.lens = Some(LensCorrection {
         source: "test".into(),
         default_on: true,
@@ -922,14 +1092,14 @@ fn builtin_lens_correction_brightens_corners_and_keeps_regions_consistent() {
         ..on.clone()
     };
     let lum = |p: [f32; 3]| p.iter().sum::<f32>();
-    let a = render(&im, &on.checked().unwrap(), 0).unwrap();
-    let b = render(&im, &off.checked().unwrap(), 0).unwrap();
+    let a = render(&im, &on.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+    let b = render(&im, &off.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     let corner = |r: &Rendered| lum(r.pixels[0]);
     let centre = |r: &Rendered| lum(r.pixels[(4 * r.width + 6) as usize]);
     assert!(corner(&a) > corner(&b) + 0.01);
     assert!(corner(&a) > centre(&a) && (corner(&b) - centre(&b)).abs() < 1e-5);
     let region = render_region(&im, &on.checked().unwrap(), [3, 2, 4, 3]).unwrap();
-    let full = render(&im, &on.checked().unwrap(), 0).unwrap();
+    let full = render(&im, &on.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     for y in 0..3 {
         for x in 0..4 {
             let p = region.pixels[(y * 4 + x) as usize];
@@ -944,7 +1114,7 @@ fn builtin_lens_correction_brightens_corners_and_keeps_regions_consistent() {
 fn opcode_gain_maps_scale_each_channel_where_the_grid_says() {
     use crate::optics::{GainGrid, LensCorrection};
     let mut im = fixture();
-    im.pixels = vec![[0.1; 3]; 96];
+    im.pixels = vec![[0.1; 3]; 96].into();
     let w = im.width as f32;
     // Two columns of points: gain 1 on the first column of pixels; on the last, red 2,
     // green 1.5, blue 1.
@@ -994,8 +1164,8 @@ fn opcode_gain_maps_scale_each_channel_where_the_grid_says() {
         ..on.clone()
     };
     let lum = |p: [f32; 3]| p.iter().sum::<f32>();
-    let a = render(&im, &on.checked().unwrap(), 0).unwrap();
-    let b = render(&im, &off.checked().unwrap(), 0).unwrap();
+    let a = render(&im, &on.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+    let b = render(&im, &off.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     let at = |r: &Rendered, x: u32| lum(r.pixels[(4 * r.width + x) as usize]);
     assert!(at(&a, a.width - 1) > at(&a, 0) + 0.05);
     assert!((at(&b, b.width - 1) - at(&b, 0)).abs() < 1e-5);
@@ -1005,7 +1175,7 @@ fn opcode_gain_maps_scale_each_channel_where_the_grid_says() {
 fn measurement_copies_carry_the_gain_map() {
     use crate::optics::{GainGrid, LensCorrection};
     let mut im = fixture();
-    im.pixels = vec![[0.1; 3]; 96];
+    im.pixels = vec![[0.1; 3]; 96].into();
     im.metadata.lens = Some(LensCorrection {
         source: "DNG opcodes".into(),
         default_on: true,
@@ -1018,7 +1188,7 @@ fn measurement_copies_carry_the_gain_map() {
         }),
         ..Default::default()
     });
-    let copy = measurement_source((&im).into(), 4);
+    let copy = measurement_source((&im).into(), 4, true);
     let (w, row) = (copy.width as usize, copy.width as usize);
     let (left, right) = (copy.pixels[row], copy.pixels[row + w - 1]);
     assert!(
@@ -1028,8 +1198,402 @@ fn measurement_copies_carry_the_gain_map() {
     // Without a GainMap the copy is the photo reduced.
     im.metadata.lens = None;
     assert_eq!(
-        measurement_source((&im).into(), 4).pixels,
+        measurement_source((&im).into(), 4, true).pixels,
         preview_source((&im).into(), 4).pixels
+    );
+}
+/// The copy the photo is measured on carries a DNG's OpcodeList3 FixVignetteRadial
+/// about its optical centre, with the GainMap when there is one. Vignetting Camera Raw
+/// is not known to measure after (a maker's own table, OpcodeList2's opcode) is not on
+/// the copy.
+#[test]
+fn measurement_copies_carry_a_dngs_opcode_list3_vignette() {
+    use crate::optics::{GainGrid, LensCorrection, Radial};
+    let mut im = fixture();
+    im.pixels = vec![[0.1; 3]; 96].into();
+    let lens = LensCorrection {
+        source: "DNG opcodes".into(),
+        default_on: true,
+        vignetting: Radial::new(vec![0., 2.], vec![1., 3.]),
+        vignetting_measured: true,
+        centre: [0., 0.5],
+        ..Default::default()
+    };
+    im.metadata.lens = Some(lens.clone());
+    let copy = measurement_source((&im).into(), 4, true);
+    let (w, h) = (copy.width as usize, copy.height as usize);
+    let half = (w as f32).hypot(h as f32) * 0.5;
+    for (i, p) in copy.pixels.iter().enumerate() {
+        let (x, y) = ((i % w) as f32 + 0.5, (i / w) as f32 + 0.5);
+        let gain = 1. + x.hypot(y - h as f32 * 0.5) / half;
+        assert!(
+            (p[0] - 0.1 * gain).abs() < 1e-6 && p[0] == p[2],
+            "{i}: {p:?}"
+        );
+    }
+    // With a GainMap both apply.
+    let mut both = lens.clone();
+    both.gain_map = Some(GainGrid {
+        gains: vec![2.],
+        ..Default::default()
+    });
+    im.metadata.lens = Some(both);
+    let doubled = measurement_source((&im).into(), 4, true);
+    for (p, q) in doubled.pixels.iter().zip(&copy.pixels) {
+        assert!((p[1] - 2. * q[1]).abs() < 1e-6);
+    }
+    im.metadata.lens = Some(LensCorrection {
+        vignetting_measured: false,
+        ..lens
+    });
+    assert_eq!(
+        measurement_source((&im).into(), 4, true).pixels,
+        preview_source((&im).into(), 4).pixels
+    );
+}
+/// The file's own correction switched off (`Recipe::lens_file_correction`) leaves
+/// it off the measurement copy too: the copy is the photo's without it.
+#[test]
+fn measurement_copies_leave_the_files_correction_out_when_it_is_off() {
+    use crate::optics::{GainGrid, LensCorrection, Radial};
+    let mut im = fixture();
+    im.metadata.lens = Some(LensCorrection {
+        source: LensCorrection::DNG_OPCODES.into(),
+        default_on: true,
+        vignetting: Radial::new(vec![0., 2.], vec![1., 3.]),
+        vignetting_measured: true,
+        gain_map: Some(GainGrid {
+            gains: vec![2.],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let plain = preview_source((&im).into(), 4).pixels;
+    assert_ne!(measurement_source((&im).into(), 4, true).pixels, plain);
+    assert_eq!(measurement_source((&im).into(), 4, false).pixels, plain);
+}
+/// Optical black corners that a camera's built-in barrel-distortion correction crops
+/// away must not pollute the measurement copy (or drag Shadows/Highlights' dark floor
+/// down), while in-frame pixels stay untouched.
+#[test]
+fn measurement_copies_clamp_corners_cropped_by_builtin_distortion() {
+    use crate::optics::{LensCorrection, Radial};
+    let (w, h) = (64u32, 48u32);
+    // Strong barrel distortion (k < 1 at outer radii) pulls corners inward.
+    let lens = LensCorrection {
+        source: "Panasonic built-in".into(),
+        default_on: true,
+        distortion: Radial::new(vec![0., 0.5, 1., 1.5], vec![1., 0.92, 0.78, 0.65]),
+        ..Default::default()
+    };
+    let mut pixels = vec![[0.2; 3]; (w * h) as usize];
+    // Black optical corners outside the built-in crop.
+    for y in 0..6u32 {
+        for x in 0..6u32 {
+            pixels[(y * w + x) as usize] = [0.; 3];
+            pixels[(y * w + (w - 1 - x)) as usize] = [0.; 3];
+            pixels[((h - 1 - y) * w + x) as usize] = [0.; 3];
+            pixels[((h - 1 - y) * w + (w - 1 - x)) as usize] = [0.; 3];
+        }
+    }
+    let im = CameraImage {
+        width: w,
+        height: h,
+        pixels: pixels.into(),
+        metadata: crate::camera_data::Metadata {
+            width: w,
+            height: h,
+            wb: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            lens: Some(lens),
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    let copy = measurement_source((&im).into(), 64, true);
+    assert!(
+        copy.pixels[0][1] > 0.15,
+        "optical black corner was not clamped away: {:?}",
+        copy.pixels[0]
+    );
+    // Centre pixel stays untouched.
+    assert_eq!(copy.pixels[(24 * w + 32) as usize], [0.2; 3]);
+}
+/// Optical-black margins outside the camera's default crop (`crop_left/top/width/height`,
+/// e.g. Sony A7R VI raw borders) must not leak into the measurement copy.
+#[test]
+fn measurement_copies_clamp_optical_black_outside_default_crop() {
+    let (w, h) = (64u32, 48u32);
+    let mut pixels = vec![[0.; 3]; (w * h) as usize];
+    for y in 2..40u32 {
+        for x in 4..56u32 {
+            pixels[(y * w + x) as usize] = [0.25; 3];
+        }
+    }
+    let im = CameraImage {
+        width: w,
+        height: h,
+        pixels: pixels.into(),
+        metadata: crate::camera_data::Metadata {
+            width: w,
+            height: h,
+            crop_left: 4,
+            crop_top: 2,
+            crop_width: 52,
+            crop_height: 38,
+            wb: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    for max in [64, 32] {
+        let copy = measurement_source((&im).into(), max, true);
+        for p in copy.pixels.iter() {
+            assert!(
+                (p[1] - 0.25).abs() < 1e-6,
+                "optical black leaked at max={max}: {p:?}"
+            );
+        }
+    }
+    // Non-power-of-two full-res frame (`47x502`, where `(1/47)*47 < 1` in f32) and
+    // reduced decode with odd crop offset must also never leak optical-black edges.
+    let (nw, nh) = (47u32, 502u32);
+    let mut npix = vec![[0.; 3]; (nw * nh) as usize];
+    for y in 1..501u32 {
+        for x in 1..46u32 {
+            npix[(y * nw + x) as usize] = [0.25; 3];
+        }
+    }
+    let non_pow2 = CameraImage {
+        width: nw,
+        height: nh,
+        pixels: npix.into(),
+        metadata: Metadata {
+            width: nw,
+            height: nh,
+            crop_left: 1,
+            crop_top: 1,
+            crop_width: 45,
+            crop_height: 500,
+            wb: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    let copy_np = measurement_source((&non_pow2).into(), 512, true);
+    assert!(
+        copy_np.pixels.iter().all(|p| (p[1] - 0.25).abs() < 1e-6),
+        "optical black leaked on non-power-of-two default crop"
+    );
+    // Half-size decode (`32x24` of `64x48`) with odd raw `crop_left = 11`: inner rect
+    // must round inward to `x0 = 6`, not outward to `5`.
+    let half = CameraImage {
+        width: 32,
+        height: 24,
+        pixels: vec![[0.25; 3]; 32 * 24].into(),
+        metadata: Metadata {
+            width: 64,
+            height: 48,
+            crop_left: 11,
+            crop_top: 5,
+            crop_width: 42,
+            crop_height: 38,
+            ..Default::default()
+        },
+        fast: true,
+        scale_factor: 0.5,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    assert_eq!(
+        crate::develop::local_tone::inner_crop_rect(&half),
+        Some([6, 3, 26, 21])
+    );
+}
+/// Built-in barrel-distortion corner clamping must only replace genuinely dark optical
+/// black corners (>3 stops darker than the rectified edge), leaving illuminated outer
+/// pixels and Sony's user-resettable `camera_crop` margins intact.
+#[test]
+fn measurement_copies_preserve_illuminated_outer_borders_and_sony_camera_crop() {
+    use crate::optics::{LensCorrection, Radial};
+    let (w, h) = (64u32, 48u32);
+    let mut pixels = vec![[0.2; 3]; (w * h) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            if x < 12 || x >= w - 12 || y < 6 || y >= h - 6 {
+                pixels[(y * w + x) as usize] = [0.35; 3];
+            }
+        }
+    }
+    let im = CameraImage {
+        width: w,
+        height: h,
+        pixels: pixels.clone().into(),
+        metadata: crate::camera_data::Metadata {
+            make: "SONY".into(),
+            width: w,
+            height: h,
+            camera_crop: Some([1. / 6., 0., 5. / 6., 1.]),
+            wb: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            lens: Some(LensCorrection {
+                source: LensCorrection::SONY_BUILTIN.into(),
+                default_on: true,
+                distortion: Radial::new(vec![0., 0.5, 1., 1.5], vec![1., 0.96, 0.92, 0.88]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    let copy = measurement_source((&im).into(), 64, true);
+    assert_eq!(copy.pixels[0], [0.35; 3]);
+    assert_eq!(copy.pixels[(24 * w + 2) as usize], [0.35; 3]);
+}
+/// A non-empty `CameraImage` with zero-sized metadata (`Metadata::default()`) must not
+/// produce a `NaN` inset or panic in `measurement_source` or `active_crop_rect`.
+#[test]
+fn zero_metadata_dimensions_do_not_panic_in_crop_helpers() {
+    let im = CameraImage {
+        width: 16,
+        height: 12,
+        pixels: vec![[0.2; 3]; 16 * 12].into(),
+        metadata: Metadata::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    assert_eq!(crate::develop::local_tone::active_crop_rect(&im), None);
+    let copy = measurement_source((&im).into(), 16, true);
+    assert_eq!((copy.width, copy.height), (16, 12));
+}
+/// Cached (`PreviewRenderer`) and uncached (`develop::render`) renders must agree on a
+/// cropped-sensor photo with Shadows/Highlights active (`MapBase::with_crop`).
+#[test]
+fn cached_and_uncached_renders_match_on_cropped_sensor_with_shadows_and_highlights() {
+    let (w, h) = (64u32, 48u32);
+    let mut pixels = vec![[0.; 3]; (w * h) as usize];
+    for y in 4..40u32 {
+        for x in 6..54u32 {
+            let v = 0.01 + 0.5 * ((x - 6) as f32 / 48.) * ((y - 4) as f32 / 36.);
+            pixels[(y * w + x) as usize] = [v, v * 0.9, v * 0.8];
+        }
+    }
+    let im = CameraImage {
+        width: w,
+        height: h,
+        pixels: pixels.into(),
+        metadata: Metadata {
+            width: w,
+            height: h,
+            crop_left: 6,
+            crop_top: 4,
+            crop_width: 48,
+            crop_height: 36,
+            wb: [1.; 3],
+            daylight_wb: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+        recovered: Default::default(),
+    };
+    let r = Recipe {
+        shadows: 0.7,
+        highlights: -0.6,
+        ..Default::default()
+    };
+    let valid = r.checked().unwrap();
+    let uncached = crate::develop::render(&im, &valid, 0, Cancel::NEVER).unwrap();
+    let mut renderer = crate::develop::PreviewRenderer::default();
+    let cached = renderer.render(&im, &r, 0, None, Cancel::NEVER).unwrap();
+    assert_eq!(cached.pixels, uncached.pixels);
+}
+/// Shadows' `default_black` key shift must sample map cells at their exact centers, so
+/// the shifted black curve is invariant to the source image resolution.
+#[test]
+fn shadows_default_black_shift_is_resolution_invariant() {
+    let make = |w: u32, h: u32| {
+        let mut pixels = vec![[0.02; 3]; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f32 / w as f32;
+                let v = if u < 0.05 { 0.002 } else { 0.02 + 0.5 * u };
+                pixels[(y * w + x) as usize] = [v; 3];
+            }
+        }
+        CameraImage {
+            width: w,
+            height: h,
+            pixels: pixels.into(),
+            metadata: Metadata {
+                width: w,
+                height: h,
+                wb: [1.; 3],
+                daylight_wb: [1.; 3],
+                matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                ..Default::default()
+            },
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+            recovered: Default::default(),
+        }
+    };
+    let small_im = Arc::new(make(64, 48));
+    let large_im = make(256, 192);
+    let r = Recipe {
+        shadows: 1.0,
+        ..Default::default()
+    };
+    let c_small = CurveSet::for_image(
+        Source {
+            measured: Some(&small_im),
+            ..Source::new(&small_im)
+        },
+        &r,
+        camera_stage(&small_im.metadata, &r),
+        false,
+    );
+    let c_large = CurveSet::for_image(
+        Source {
+            measured: Some(&small_im),
+            ..Source::new(&large_im)
+        },
+        &r,
+        camera_stage(&large_im.metadata, &r),
+        false,
+    );
+    let a = c_small.scene.global.apply([0.005; 3])[0];
+    let b = c_large.scene.global.apply([0.005; 3])[0];
+    assert!(
+        (a - b).abs() < 1e-5,
+        "default_black shift varied with source resolution: {a} vs {b}"
     );
 }
 /// Before a per-channel warp (lateral chromatic aberration), each channel reads the
@@ -1038,7 +1602,7 @@ fn measurement_copies_carry_the_gain_map() {
 fn gain_maps_before_a_warp_follow_each_channels_source() {
     use crate::optics::{GainGrid, LensCorrection, Radial};
     let mut im = fixture();
-    im.pixels = vec![[0.1; 3]; 96];
+    im.pixels = vec![[0.1; 3]; 96].into();
     let w = im.width as f32;
     im.metadata.lens = Some(LensCorrection {
         source: "DNG opcodes".into(),
@@ -1068,7 +1632,7 @@ fn gain_maps_before_a_warp_follow_each_channels_source() {
     let (x, y) = (w - 1., 3.);
     let red_before = {
         let warp = LensWarp::new(&im, &r).unwrap();
-        let p = warp.sample(Source::new(&im), x, y, &r, 0.);
+        let p = warp.sample(Source::new(&im), x, y, 0.);
         let m = &warp.map;
         let ([dx, dy], scale) = m.scales(x, y);
         let field = warp.gain_map.as_ref().unwrap();
@@ -1090,7 +1654,7 @@ fn gain_maps_before_a_warp_follow_each_channels_source() {
         l.gain_map.as_mut().unwrap().after_warp = true;
     }
     let warp = LensWarp::new(&im, &r).unwrap();
-    let p = warp.sample(Source::new(&im), x, y, &r, 0.);
+    let p = warp.sample(Source::new(&im), x, y, 0.);
     let m = &warp.map;
     let ([dx, dy], _) = m.scales(x, y);
     let g = warp
@@ -1107,9 +1671,9 @@ fn gain_maps_before_a_warp_follow_each_channels_source() {
 fn transform_scales_and_fills_uncovered_area_with_white() {
     let im = fixture();
     let mut r = Recipe::for_metadata(&im.metadata);
-    let plain = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let plain = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     r.transform.scale = 0.5;
-    let small = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let small = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     assert_eq!((small.width, small.height), (plain.width, plain.height));
     // Halving the scale leaves the corners uncovered and keeps the centre.
     assert_eq!(small.pixels[0], [1.; 3]);
@@ -1124,7 +1688,7 @@ fn transform_scales_and_fills_uncovered_area_with_white() {
         ..Default::default()
     };
     assert!(r.validate().is_ok());
-    let full = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let full = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     let region = render_region(&im, &r.checked().unwrap(), [2, 1, 5, 4]).unwrap();
     for y in 0..4 {
         for x in 0..5 {
@@ -1135,6 +1699,46 @@ fn transform_scales_and_fills_uncovered_area_with_white() {
     }
     r.transform.scale = 2.;
     assert!(r.validate().is_err());
+}
+/// Where a DNG's transparency mask says the file has no image (a panorama's
+/// empty corners), the render is white whatever the edit, as Lightroom shows
+/// it and as an area a transform leaves uncovered; the rest renders as
+/// without a mask. A mask at another size than the image (the photo's, over a
+/// reduced copy) marks the same area.
+#[test]
+fn a_transparency_mask_renders_its_empty_area_white() {
+    let plain = fixture();
+    let mut r = Recipe::for_metadata(&plain.metadata);
+    r.exposure = -1.5;
+    let r = r.checked().unwrap();
+    let without = render(&plain, &r, 0, Cancel::NEVER).unwrap();
+    for scale in [1, 2] {
+        let (w, h) = (12 * scale, 8 * scale);
+        let values = (0..w * h)
+            .map(|i| if i % w < 4 * scale { 0 } else { 255 })
+            .collect();
+        let mut im = fixture();
+        im.metadata.coverage = Some(std::sync::Arc::new(
+            crate::camera_data::Coverage::new(w, h, values).unwrap(),
+        ));
+        let out = render(&im, &r, 0, Cancel::NEVER).unwrap();
+        let region = render_region(&im, &r, [0, 0, 12, 8]).unwrap();
+        for y in 0..8 {
+            for x in 0..12 {
+                let i = (y * 12 + x) as usize;
+                if x < 4 {
+                    assert_eq!(out.pixels[i], [1.; 3], "({x}, {y}) of a {w} × {h} mask");
+                    assert_eq!(region.pixels[i], [1.; 3]);
+                } else if x >= 6 {
+                    let (p, q) = (out.pixels[i], without.pixels[i]);
+                    assert!(
+                        (0..3).all(|c| (p[c] - q[c]).abs() < 0.02),
+                        "({x}, {y}): {p:?} {q:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 #[test]
 fn fringe_selector_reaches_the_hue_defringe_tests() {
@@ -1150,9 +1754,102 @@ fn fringe_selector_reaches_the_hue_defringe_tests() {
     }
 }
 
-/// Refine Saturation 0 keeps each colour's channel spread (encoded ProPhoto, before the
-/// point curve) and takes its luma from the curved colour; other amounts blend, and
-/// amounts above 1 render as 1 (Camera Raw 18.7 on the synthetic chart).
+/// Camera Raw 18.7's master point curve on saturated colors uses a C1-smooth
+/// hue-preserving secant (not plain RGBTone) and Refine Saturation 0 takes its
+/// Photoshop luma (`0.30 R + 0.59 G + 0.11 B`) from the per-channel curved color
+/// rather than the master-curved color.
+#[test]
+fn strong_s_master_curve_and_refine_saturation_match_camera_raw_18_7() {
+    use crate::camera_profiles::{PRO_TO_RGB, RGB_TO_PRO};
+    let recipe = Recipe {
+        curve: ToneCurve {
+            points: vec![
+                [0., 0.],
+                [64. / 255., 28. / 255.],
+                [128. / 255., 128. / 255.],
+                [192. / 255., 228. / 255.],
+                [1., 1.],
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let render_pro = |enc_pro: [f32; 3], amount: f32| {
+        let mut r = recipe.clone();
+        r.curve_saturation = amount;
+        let lin_rgb = mul(PRO_TO_RGB, enc_pro.map(srgb_decode));
+        let out_rgb = apply_reference_curves(lin_rgb, &r, &CurveSet::new(&r), None);
+        mul(RGB_TO_PRO, out_rgb).map(|v| srgb_encode(v.clamp(0., 1.)))
+    };
+
+    // Measured Camera Raw 18.7 encoded ProPhoto outputs on synthetic-d65 strong S-curve
+    // at Refine Saturation = 100: #270 (ColorChecker 7), #92 (saturated purple),
+    // #75 (dark orange), and #242 (wide-gamut red with clipped endpoints).
+    let cases_100: [([f32; 3], [f32; 3]); 4] = [
+        ([0.8330, 0.6445, 0.2894], [0.9909, 0.6985, 0.1475]),
+        ([0.4987, 0.2109, 0.8231], [0.4860, 0.0488, 0.9788]),
+        ([0.5186, 0.3253, 0.0246], [0.5044, 0.3070, 0.0000]),
+        ([0.9126, 0.2808, 0.0000], [1.0000, 0.3077, 0.0000]),
+    ];
+    for (input, want) in cases_100 {
+        let got = render_pro(input, 1.);
+        for c in 0..3 {
+            assert!(
+                (got[c] - want[c]).abs() < 0.002,
+                "100% {input:?}: got {got:?}, want {want:?}"
+            );
+        }
+    }
+
+    // Measured Camera Raw 18.7 encoded ProPhoto outputs at Refine Saturation = 0 and 50
+    // for #270 and #75: 0% takes target luma [0.30, 0.59, 0.11] from per-channel f(RGB),
+    // and 50% blends linearly between 0% and 100%.
+    let cases_refine: [([f32; 3], [f32; 3], [f32; 3]); 2] = [
+        (
+            [0.8330, 0.6445, 0.2894],
+            [0.9178, 0.7294, 0.3742],
+            [0.9543, 0.7139, 0.2608],
+        ),
+        (
+            [0.5186, 0.3253, 0.0246],
+            [0.4228, 0.2573, 0.0000],
+            [0.4636, 0.2821, 0.0000],
+        ),
+    ];
+    let luma = |p: [f32; 3]| 0.30 * p[0] + 0.59 * p[1] + 0.11 * p[2];
+    let lut = CurveLut::new(&recipe.curve);
+    for (input, want_0, want_50) in cases_refine {
+        let none = render_pro(input, 0.);
+        let half = render_pro(input, 0.5);
+        let full = render_pro(input, 1.);
+        let per_ch = input.map(|v| lut.evaluate(v));
+        assert!(
+            (luma(none) - luma(per_ch)).abs() < 1e-3,
+            "0% luma {input:?}: got {} vs per-channel {}",
+            luma(none),
+            luma(per_ch)
+        );
+        for c in 0..3 {
+            assert!(
+                (none[c] - want_0[c]).abs() < 0.002,
+                "0% {input:?}: got {none:?}, want {want_0:?}"
+            );
+            assert!(
+                (half[c] - want_50[c]).abs() < 0.002,
+                "50% {input:?}: got {half:?}, want {want_50:?}"
+            );
+            assert!(
+                (half[c] - 0.5 * (none[c] + full[c])).abs() < 1e-3,
+                "50% blend {input:?}: got {half:?}, none={none:?}, full={full:?}"
+            );
+        }
+    }
+}
+
+/// Refine Saturation 0 keeps each color's channel spread (encoded ProPhoto, before the
+/// point curve) and takes its Photoshop luma (`0.30 R + 0.59 G + 0.11 B`) from the
+/// per-channel curved color; other amounts blend linearly, and amounts above 1 render as
+/// 1 (Camera Raw 18.7 on the synthetic chart).
 #[test]
 fn refine_saturation_zero_keeps_the_colours_saturation_through_the_point_curve() {
     let mut recipe = Recipe {
@@ -1166,8 +1863,10 @@ fn refine_saturation_zero_keeps_the_colours_saturation_through_the_point_curve()
     let spread = |p: [f32; 3]| {
         p.iter().copied().fold(f32::MIN, f32::max) - p.iter().copied().fold(f32::MAX, f32::min)
     };
-    let luma = |p: [f32; 3]| 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2];
+    let luma = |p: [f32; 3]| 0.30 * p[0] + 0.59 * p[1] + 0.11 * p[2];
     let input = [0.25, 0.08, 0.04];
+    let lut = CurveLut::new(&recipe.curve);
+    let per_channel = pro(input).map(|v| lut.evaluate(v));
     let render = |amount: f32| {
         let mut r = recipe.clone();
         r.curve_saturation = amount;
@@ -1176,7 +1875,7 @@ fn refine_saturation_zero_keeps_the_colours_saturation_through_the_point_curve()
     let (full, none, half) = (render(1.), render(0.), render(0.5));
     assert!((spread(none) - spread(pro(input))).abs() < 1e-3, "{none:?}");
     assert!(spread(full) > spread(none) + 0.05, "{full:?} {none:?}");
-    assert!((luma(none) - luma(full)).abs() < 1e-3);
+    assert!((luma(none) - luma(per_channel)).abs() < 1e-3);
     for c in 0..3 {
         assert!(
             (half[c] - (full[c] + none[c]) / 2.).abs() < 1e-3,
@@ -1201,11 +1900,12 @@ fn constrain_crop_renders_no_white() {
         recovered: Default::default(),
         width: 90,
         height: 60,
-        pixels: vec![[0.1; 3]; 90 * 60],
+        pixels: vec![[0.1; 3]; 90 * 60].into(),
         metadata: m,
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let mut r = Recipe::default();
     r.transform.vertical = 0.6;
@@ -1216,17 +1916,18 @@ fn constrain_crop_renders_no_white() {
             .filter(|p| p.iter().all(|v| *v > 0.99))
             .count()
     };
-    let free = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let free = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     assert!(white(&free) > 100, "{}", white(&free));
     r.constrain_crop = true;
-    let constrained = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let constrained = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     assert_eq!(white(&constrained), 0);
     let aspect = constrained.width as f32 / constrained.height as f32;
     assert!((aspect - 1.5).abs() < 0.06, "{aspect}");
     assert!(constrained.width < free.width && constrained.width > 45);
 }
-/// A look's RGB table goes after the colour controls: a fully desaturated gray still
-/// takes the table's tint, and Monochrome still makes it gray.
+/// A look's RGB table goes after the color controls: a fully desaturated gray still
+/// takes the table's tint, and so does a black & white photo's gray, as Camera Raw 18.7
+/// renders a color look under black and white (#1187).
 #[test]
 fn rgb_tables_follow_the_colour_controls() {
     let m = Metadata {
@@ -1244,18 +1945,59 @@ fn rgb_tables_follow_the_colour_controls() {
         ..Default::default()
     };
     let spread = |r: &Recipe| {
-        let out = color_stage([0.05, 0.2, 0.1], r, &CurveSet::new(r), None);
+        let lut = CurveSet::new(r);
+        let rgb = profile_stage([0.05, 0.2, 0.1], r, &lut);
+        let out = color_stage(rgb, r, &lut, None);
         out.iter().fold(0f32, |a, v| a.max(*v)) - out.iter().fold(1f32, |a, v| a.min(*v))
     };
     assert!(spread(&r) > 0.01);
-    // Monochrome comes after the table and stays gray.
+    // Black & white comes before the table, which tints the gray.
     let mut mono = r;
     mono.effects.monochrome = true;
-    assert!(spread(&mono) < 1e-3);
+    assert!(spread(&mono) > 0.01, "{}", spread(&mono));
+}
+/// Black & white converts to gray before color grading, so grading tones the gray
+/// in SDR and in an HDR master, as Camera Raw 18.7 renders split toning on black and
+/// white (#1187).
+#[test]
+fn grading_tones_black_and_white() {
+    let m = Metadata {
+        make: "Test".into(),
+        model: "Camera".into(),
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+        ..Default::default()
+    };
+    let profile = crate::camera_profiles::CameraProfile::camera_matrix_default(&m).unwrap();
+    let mut r = Recipe {
+        profile: Some(Arc::new(profile)),
+        ..Default::default()
+    };
+    r.effects.monochrome = true;
+    let spread =
+        |v: [f32; 3]| v.iter().fold(0f32, |a, x| a.max(*x)) - v.iter().fold(1f32, |a, x| a.min(*x));
+    let sdr = |r: &Recipe| color_stage([0.05, 0.2, 0.1], r, &CurveSet::new(r), None);
+    let hdr = |r: &Recipe| {
+        let lut = CurveSet::new(r);
+        lut.hdr
+            .as_ref()
+            .unwrap()
+            .finish([0.05, 0.2, 0.1], r, &lut, None)
+    };
+    assert!(spread(sdr(&r)) < 1e-3, "{:?}", sdr(&r));
+    // Shadows toward blue.
+    r.grading[0] = [210. / 360., 0.5, 0.];
+    let toned = sdr(&r);
+    assert!(toned[2] > toned[0] + 0.01, "{toned:?}");
+    r.hdr.enabled = true;
+    r.hdr.limit = 4.;
+    let toned = hdr(&r);
+    assert!(toned[2] > toned[0] * 1.05, "{toned:?}");
+    r.grading[0] = [0.; 3];
+    assert!(spread(hdr(&r)) < 1e-4, "{:?}", hdr(&r));
 }
 /// A `.cube` imports as a look whose RGB table is the cube: an identity cube at 100%
 /// renders as the base profile does, within the table's 16-bit rounding, at 0% exactly
-/// as it does, and a cube that changes colour changes it.
+/// as it does, and a cube that changes color changes it.
 #[test]
 fn an_identity_cube_renders_as_its_base_profile() {
     let m = Metadata {
@@ -1333,7 +2075,9 @@ fn point_colors_render_in_color_only_and_round_trip() -> anyhow::Result<()> {
         range: 1.,
         ..PointColor::sampled([2., 0.5, 0.2])
     }];
-    let pixels = |r: &Recipe| crate::develop::render(&im, &r.checked()?, 0).map(|out| out.pixels);
+    let pixels = |r: &Recipe| {
+        crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER).map(|out| out.pixels)
+    };
     assert_ne!(pixels(&edited)?, pixels(&plain)?);
     // Camera Raw leaves Point Color out of black & white.
     let mono = |r: &Recipe| {
@@ -1361,7 +2105,9 @@ fn point_colors_dropper_samples_the_photo_as_rendered() -> anyhow::Result<()> {
         ..Default::default()
     };
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let pick = |r: &Recipe| crate::develop::quality::point_color_pick(&im, r, 0.05, 0.5, &cancel);
+    let pick = |r: &Recipe| {
+        crate::develop::quality::point_color_pick(&im, r, 0.05, 0.5, Cancel::new(&cancel))
+    };
     let before = pick(&plain)?;
     // A mask brightening the left of the photo: the dropper sees it, as the photo
     // shows it.
@@ -1401,7 +2147,7 @@ fn visualize_range_leaves_what_it_does_not_select_gray_under_grading() -> anyhow
     // A magenta swatch, which none of the fixture's greens is.
     r.point_colors = vec![PointColor::sampled([5., 0.8, 0.3])];
     r.point_colors = visualize_range(&r.point_colors, 0).unwrap();
-    let out = crate::develop::render(&im, &r.checked()?, 0)?;
+    let out = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     for p in &out.pixels {
         assert!(
             (p[0] - p[1]).abs() < 2e-3 && (p[1] - p[2]).abs() < 2e-3,
@@ -1417,7 +2163,7 @@ fn visualize_range_leaves_color_range_masks_selecting_the_photo() -> anyhow::Res
     use crate::model::point_color::{PointColor, visualize_range};
     let im = fixture();
     // Without sharpening, which works on luminance across neighbours and so differs
-    // between a gray and the colours it grays.
+    // between a gray and the colors it grays.
     let mut r = Recipe {
         sharpening: 0.,
         ..Default::default()
@@ -1425,10 +2171,12 @@ fn visualize_range_leaves_color_range_masks_selecting_the_photo() -> anyhow::Res
     // A magenta swatch, which none of the fixture's greens is.
     r.point_colors = vec![PointColor::sampled([5., 0.8, 0.3])];
     // A Color Range mask on the fixture's own green brightens it.
-    let green = crate::develop::render(&im, &r.checked()?, 0)?.pixels[40];
+    let green = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?.pixels[40];
     r.masks.push(MaskGroup {
         components: vec![MaskComponent::new(MaskShape::ColorRange {
-            samples: vec![srgb_to_lab(green.map(srgb_decode))],
+            samples: vec![crate::model::masks::ColorSample::point(srgb_to_lab(
+                green.map(srgb_decode),
+            ))],
             amount: 0.5,
         })],
         adjust: LocalAdjust {
@@ -1437,10 +2185,10 @@ fn visualize_range_leaves_color_range_masks_selecting_the_photo() -> anyhow::Res
         },
         ..Default::default()
     });
-    let shown = crate::develop::render(&im, &r.checked()?, 0)?;
+    let shown = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     let mut visualized = r.clone();
     visualized.point_colors = visualize_range(&r.point_colors, 0).unwrap();
-    let gray = crate::develop::render(&im, &visualized.checked()?, 0)?;
+    let gray = crate::develop::render(&im, &visualized.checked()?, 0, Cancel::NEVER)?;
     // The mask still brightens the greens: Visualize Range only grays them.
     for (a, b) in shown.pixels.iter().zip(&gray.pixels) {
         let expected = visualize(*a, 0.);
@@ -1479,6 +2227,7 @@ fn targeted_adjustments_sample_the_photo_where_each_control_sees_it() -> anyhow:
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let r = Recipe {
         ..Default::default()
@@ -1486,11 +2235,11 @@ fn targeted_adjustments_sample_the_photo_where_each_control_sees_it() -> anyhow:
     let cancel = std::sync::atomic::AtomicBool::new(false);
     let u = |patch: usize| (patch as f32 * 10. + 5.) / 40.;
     let sample = |r: &Recipe, patch| {
-        crate::develop::quality::targeted_sample(&im, r, u(patch), 0.5, &cancel)
+        crate::develop::quality::targeted_sample(&im, r, u(patch), 0.5, Cancel::new(&cancel))
     };
     // The rendered patch, encoded sRGB.
     let shown = |r: &Recipe, patch: usize| -> anyhow::Result<[f32; 3]> {
-        let out = crate::develop::render(&im, &r.checked()?, 0)?;
+        let out = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
         Ok(out.pixels[5 * out.width as usize + patch * 10 + 5])
     };
     let luma = |p: [f32; 3]| crate::color::luminance(p);
@@ -1572,11 +2321,12 @@ fn lens_photo() -> CameraImage {
         recovered: Default::default(),
         width: 90,
         height: 60,
-        pixels: vec![[0.1; 3]; 90 * 60],
+        pixels: vec![[0.1; 3]; 90 * 60].into(),
         metadata: m,
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     }
 }
 fn profile_recipe(setup: crate::lens::choice::LensProfileSetup, filename: &str) -> Recipe {
@@ -1661,7 +2411,7 @@ fn lens_profile_amounts_scale_the_correction() {
     );
     // As rendered: corners brighten with the amount, and 0 matches no profile.
     let lum = |r: &Recipe| {
-        let out = render(&im, &r.checked().unwrap(), 0).unwrap();
+        let out = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
         out.pixels[0].iter().sum::<f32>()
     };
     let none = lum(&Recipe::default());
@@ -1684,11 +2434,14 @@ fn lens_profile_distortion_with_constrain_crop_renders_no_white() {
         lens_distortion: 2.,
         ..profile_recipe(LensProfileSetup::Custom, OTHER)
     };
-    assert_eq!(white(&render(&im, &r.checked().unwrap(), 0).unwrap()), 0);
+    assert_eq!(
+        white(&render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap()),
+        0
+    );
     r.transform.vertical = 0.6;
-    assert!(white(&render(&im, &r.checked().unwrap(), 0).unwrap()) > 100);
+    assert!(white(&render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap()) > 100);
     r.constrain_crop = true;
-    let constrained = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let constrained = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     assert_eq!(white(&constrained), 0);
     let aspect = constrained.width as f32 / constrained.height as f32;
     assert!((aspect - 1.5).abs() < 0.06, "{aspect}");
@@ -1707,8 +2460,10 @@ fn lens_corrections_panel_off_bypasses_the_chosen_profile() {
     assert!(r.as_rendered().lens_correction(&im.metadata).is_none());
     assert_eq!(r.lens_profile_choice.setup, LensProfileSetup::Custom);
     assert_eq!(
-        render(&im, &r.checked().unwrap(), 0).unwrap().pixels,
-        render(&im, &Recipe::default().checked().unwrap(), 0)
+        render(&im, &r.checked().unwrap(), 0, Cancel::NEVER)
+            .unwrap()
+            .pixels,
+        render(&im, &Recipe::default().checked().unwrap(), 0, Cancel::NEVER)
             .unwrap()
             .pixels
     );
@@ -1793,22 +2548,15 @@ fn contrast_and_the_scene_stage_are_measured_on_the_photo_alone() {
     assert!((pivot - TYPICAL_PIVOT).abs() > 0.01, "{pivot}");
     assert_ne!(plain.measures, Default::default());
     let gpu = pixel_params::pixel_params((&im).into(), &r).unwrap();
-    assert_eq!(gpu.get("LOCAL_PIVOT"), [pivot]);
+    assert_eq!(gpu.get(pixel_params::slot::LOCAL_PIVOT), [pivot]);
     let map_pass = CurveSet::with_photo_measures((&im).into(), &r, camera);
     assert_eq!(map_pass.photo, plain.photo);
     assert_eq!(map_pass.measures, plain.measures);
-    assert_eq!(
-        map_pass.basic.as_ref().map(|b| &b.lut),
-        plain.basic.as_ref().map(|b| &b.lut)
-    );
+    assert_eq!(map_pass.basic.as_ref(), plain.basic.as_ref());
     // The measured Texture, which makes a new image, does not move them.
-    let textured = crate::develop::texture::TextureDetail::of(
-        &im,
-        1.,
-        &std::sync::atomic::AtomicBool::new(false),
-    )
-    .unwrap()
-    .apply(&im, 1.);
+    let textured = crate::develop::texture::TextureDetail::of(&im, 1., Cancel::NEVER)
+        .unwrap()
+        .apply(&im, 1.);
     let source = Source {
         untextured: Some(&im),
         ..Source::new(&textured)
@@ -1818,29 +2566,204 @@ fn contrast_and_the_scene_stage_are_measured_on_the_photo_alone() {
     assert_eq!(textured.measures, plain.measures);
 }
 
-/// A rendered file's Contrast pivots higher than a raw photo's of the same scene, as
-/// Lightroom's does on JPEGs (`basic_tone::RENDERED_PIVOT_OFFSET`).
+/// An HDR edit's Contrast pivots where its SDR rendition's does, as Camera Raw's does:
+/// the pivot is measured on the default SDR rendering, never on the HDR master.
 #[test]
-fn a_rendered_photos_contrast_pivots_higher_than_a_raws() {
+fn hdr_contrast_pivots_where_its_sdr_rendition_does() {
+    let mut im = fixture();
+    im.metadata.cam_xyz = [
+        [1.1434, -0.4948, -0.121],
+        [-0.3746, 1.2042, 0.1903],
+        [-0.0666, 0.1479, 0.52],
+    ];
+    for (i, p) in im.pixels.iter_mut().enumerate() {
+        *p = if i % 7 == 0 {
+            [0.95; 3]
+        } else {
+            p.map(|v| v * 0.4)
+        };
+    }
+    let profile =
+        crate::camera_profiles::CameraProfile::camera_matrix_default(&im.metadata).unwrap();
+    let mut r = Recipe {
+        profile: Some(std::sync::Arc::new(profile)),
+        contrast: -0.6,
+        ..Default::default()
+    };
+    let camera = camera_stage(&im.metadata, &r);
+    let sdr = CurveSet::for_image((&im).into(), &r, camera, false);
+    r.hdr.enabled = true;
+    r.hdr.limit = 4.;
+    let hdr = CurveSet::for_image((&im).into(), &r, camera, false);
+    assert_eq!(hdr.photo, sdr.photo);
+    assert!(hdr.hdr.as_ref().is_some_and(|h| h.has_contrast()));
+}
+
+/// An HDR rendered file's Contrast pivot still matches its SDR rendition under strong
+/// white balance, even though the HDR master leaves the camera stage's pre-matrix clip
+/// unclipped (`camera_stage`).
+#[test]
+fn hdr_rendered_contrast_pivots_where_its_sdr_rendition_does() {
+    let srgb: Vec<[u8; 3]> = (0..96u8)
+        .map(|i| if i % 5 == 0 { [240; 3] } else { [50 + i; 3] })
+        .collect();
+    let im = rendered_fixture(&srgb);
+    let mut sdr_recipe = Recipe {
+        incremental_temperature: -50.,
+        incremental_tint: 100.,
+        contrast: 0.6,
+        ..Recipe::for_rendered(&im.metadata)
+    };
+    sdr_recipe.update_wb(&im.metadata);
+    let sdr_camera = camera_stage(&im.metadata, &sdr_recipe);
+    let sdr = CurveSet::for_image((&im).into(), &sdr_recipe, sdr_camera, false);
+
+    let mut hdr_recipe = sdr_recipe.clone();
+    hdr_recipe.hdr.enabled = true;
+    hdr_recipe.hdr.limit = 4.;
+    let hdr_camera = camera_stage(&im.metadata, &hdr_recipe);
+    assert_ne!(hdr_camera.clip, sdr_camera.clip);
+    let hdr = CurveSet::for_image((&im).into(), &hdr_recipe, hdr_camera, false);
+    assert_eq!(hdr.photo, sdr.photo);
+}
+
+/// A rendered file's Contrast pivot keeps its Lightroom-calibrated offset above the
+/// post-profile rendered block rule (`basic_tone::RENDERED_PIVOT_OFFSET`), while a raw
+/// photo's Contrast pivot is measured directly on the linear scene input and stays
+/// invariant to Exposure, Dehaze, Whites, Blacks, Shadows, Highlights, ProfileToneCurve
+/// and non-negative Crop.
+#[test]
+fn a_rendered_photos_contrast_keeps_its_rendered_pivot_offset() {
     use crate::develop::basic_tone::RENDERED_PIVOT_OFFSET;
-    // Dark with a few bright pixels, so neither pivot is at its bounds.
+    // Dark with a few bright pixels, so the rendered pivot stays away from its bounds.
     let srgb: Vec<[u8; 3]> = (0..96u8)
         .map(|i| if i % 9 == 0 { [240; 3] } else { [40 + i; 3] })
         .collect();
     let rendered = rendered_fixture(&srgb);
-    let mut raw = rendered.clone();
-    raw.metadata.source = rawmakase_model::camera_data::Source::Raw;
     let r = Recipe {
         contrast: 0.6,
         ..Recipe::for_rendered(&rendered.metadata)
     };
     let camera = camera_stage(&rendered.metadata, &r);
-    let measures = CurveSet::with_photo_measures((&rendered).into(), &r, camera).measures;
-    let pivot = |im: &CameraImage| tone::contrast_pivot(im.into(), &r, camera, &measures, None);
-    let (rendered, raw) = (pivot(&rendered), pivot(&raw));
+    let rendered_set = CurveSet::with_photo_measures((&rendered).into(), &r, camera);
+    let blocks = crate::develop::basic_tone::blocks(
+        &rendered
+            .pixels
+            .iter()
+            .map(|p| {
+                tone_stage(
+                    *p,
+                    &Recipe {
+                        exposure: 0.,
+                        whites: 0.,
+                        blacks: 0.,
+                        saturation: 0.,
+                        vibrance: 0.,
+                        ..r.clone()
+                    },
+                    &rendered_set,
+                    camera,
+                    [0., 0.],
+                    None,
+                )
+                .map(|v| srgb_encode(v.clamp(0., 1.)))
+            })
+            .collect::<Vec<_>>(),
+        rendered.width as usize,
+        rendered.height as usize,
+    );
+    let base_rendered = crate::develop::basic_tone::photo_pivot(&blocks);
     assert!(
-        (rendered - raw - RENDERED_PIVOT_OFFSET).abs() < 1e-6,
-        "rendered {rendered}, raw {raw}"
+        (rendered_set.photo.contrast_pivot - base_rendered - RENDERED_PIVOT_OFFSET).abs() < 1e-6,
+        "rendered {}, base {}",
+        rendered_set.photo.contrast_pivot,
+        base_rendered
+    );
+}
+
+/// Camera Raw 18.7 measures a raw photo's Contrast pivot on the linear ProPhoto scene
+/// input: scale-invariant across exposure, invariant to Dehaze, tone sliders, and user
+/// crop, and using signed below-black averages so high-ISO shadow read noise does not
+/// rectify upward and pull the pivot down.
+#[test]
+fn raw_contrast_pivot_is_scene_invariant_and_uses_signed_shadows() {
+    let mut im = fixture();
+    im.width = 256;
+    im.height = 256;
+    let mut pixels = Vec::with_capacity(256 * 256);
+    for y in 0..256 {
+        for x in 0..256 {
+            let v = if x < 64 && y < 64 {
+                // Dark shadow with zero-mean read noise crossing below zero.
+                let noise = if (x + y) % 2 == 0 { 0.008 } else { -0.008 };
+                0.0005 + noise
+            } else if x >= 192 && y >= 192 {
+                0.80
+            } else {
+                0.05
+            };
+            pixels.push([v; 3]);
+        }
+    }
+    im.pixels = pixels.into();
+    im.metadata.source = rawmakase_model::camera_data::Source::Raw;
+    im.metadata.wb = [1., 1., 1.];
+    im.metadata.matrix = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+
+    let base_r = Recipe {
+        contrast: 0.75,
+        ..Default::default()
+    };
+    let cam = camera_stage(&im.metadata, &base_r);
+    let base_p = CurveSet::with_photo_measures((&im).into(), &base_r, cam)
+        .photo
+        .contrast_pivot;
+
+    // Scale invariance: scaling the entire linear raw scene by 4× keeps the same pivot.
+    let mut bright = im.clone();
+    bright.pixels = im
+        .pixels
+        .iter()
+        .map(|p| p.map(|v| v * 4.))
+        .collect::<Vec<_>>()
+        .into();
+    let bright_p = CurveSet::with_photo_measures((&bright).into(), &base_r, cam)
+        .photo
+        .contrast_pivot;
+    assert!(
+        (base_p - bright_p).abs() < 1e-4,
+        "base={base_p} bright={bright_p}"
+    );
+
+    // Invariant to Exposure, Dehaze, Whites, Blacks, Shadows, Highlights, and user Crop.
+    let mut edited = base_r.clone();
+    edited.exposure = 1.5;
+    edited.effects.dehaze = 0.6;
+    edited.whites = 0.5;
+    edited.blacks = -0.5;
+    edited.shadows = 0.4;
+    edited.highlights = -0.4;
+    edited.crop = [0.25, 0.25, 0.75, 0.75];
+    let edited_p = CurveSet::with_photo_measures((&im).into(), &edited, cam)
+        .photo
+        .contrast_pivot;
+    assert_eq!(base_p, edited_p);
+
+    // Signed shadow preservation: clamping the negative noise to 0 rectifies the dark
+    // quadrant upward (~0.004 instead of 0.0005), which lowers `t` and the pivot.
+    let mut clamped = im.clone();
+    clamped.pixels = im
+        .pixels
+        .iter()
+        .map(|p| crate::develop::color_noise::clip_at_black(*p))
+        .collect::<Vec<_>>()
+        .into();
+    let clamped_p = CurveSet::with_photo_measures((&clamped).into(), &base_r, cam)
+        .photo
+        .contrast_pivot;
+    assert!(
+        base_p > clamped_p + 0.03,
+        "signed={base_p} should sit well above rectified={clamped_p}"
     );
 }
 
@@ -1848,7 +2771,7 @@ fn a_rendered_photos_contrast_pivots_higher_than_a_raws() {
 /// renders it.
 #[test]
 fn a_looks_parametric_curve_follows_the_users() {
-    use crate::develop::parametric::ParametricCurve;
+    use crate::develop::parametric::curve;
     let mut m = fixture().metadata;
     m.cam_xyz = [
         [1.1434, -0.4948, -0.121],
@@ -1864,8 +2787,8 @@ fn a_looks_parametric_curve_follows_the_users() {
         ..Default::default()
     };
     r.effects.parametric = [0., 0.3, 0., 0.];
-    let user = ParametricCurve::new([0., 0.3, 0., 0.], [0.25, 0.5, 0.75]).unwrap();
-    let own = ParametricCurve::new([0., -0.15, -0.2, -0.33], [0.25, 0.5, 0.75]).unwrap();
+    let user = curve([0., 0.3, 0., 0.], [0.25, 0.5, 0.75]).unwrap();
+    let own = curve([0., -0.15, -0.2, -0.33], [0.25, 0.5, 0.75]).unwrap();
     let layered = r.with_profile_adjustments().into_owned();
     assert_eq!(layered.effects.parametric, [0., 0.3, 0., 0.]);
     let curve = CurveSet::new(&layered).parametric.unwrap();
@@ -1877,11 +2800,11 @@ fn a_looks_parametric_curve_follows_the_users() {
 #[test]
 fn measured_manual_vignetting_darkens_the_photo_not_the_crop() {
     let mut im = fixture();
-    im.pixels = vec![[0.1; 3]; 96];
+    im.pixels = vec![[0.1; 3]; 96].into();
     let mut r = Recipe::for_metadata(&im.metadata);
     r.effects.lens_vignette = -0.5;
     let lum = |p: [f32; 3]| p.iter().sum::<f32>();
-    let full = render(&im, &r.checked().unwrap(), 0).unwrap();
+    let full = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     let at = |im: &Rendered, x: u32, y: u32| lum(im.pixels[(y * im.width + x) as usize]);
     let (corner, centre) = (at(&full, 11, 0), at(&full, 6, 4));
     assert!(corner < centre * 0.9, "{corner} {centre}");
@@ -1893,13 +2816,19 @@ fn measured_manual_vignetting_darkens_the_photo_not_the_crop() {
         },
         ..r.clone()
     };
-    assert!(at(&render(&im, &lighter.checked().unwrap(), 0).unwrap(), 11, 0) > centre * 1.1);
+    assert!(
+        at(
+            &render(&im, &lighter.checked().unwrap(), 0, Cancel::NEVER).unwrap(),
+            11,
+            0
+        ) > centre * 1.1
+    );
     // The gain belongs to the whole photo: a crop keeps each pixel's.
     let cropped = Recipe {
         crop: [0.5, 0., 1., 1.],
         ..r
     };
-    let half = render(&im, &cropped.checked().unwrap(), 0).unwrap();
+    let half = render(&im, &cropped.checked().unwrap(), 0, Cancel::NEVER).unwrap();
     assert!((at(&half, half.width - 1, 0) - corner).abs() < 1e-3);
 }
 
@@ -1930,18 +2859,19 @@ fn new_edits_render_grain_at_camera_raw_strength() -> anyhow::Result<()> {
         recovered: Default::default(),
         width,
         height,
-        pixels: vec![[0.18; 3]; (width * height) as usize],
+        pixels: vec![[0.18; 3]; (width * height) as usize].into(),
         metadata: m.clone(),
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let mut r = Recipe::with_profiles(&m, &[]);
     r.sharpening = 0.;
     r.noise_chroma = 0.;
-    let flat = crate::develop::render(&im, &r.checked()?, 0)?;
+    let flat = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     r.effects.grain = 0.5;
-    let grain = crate::develop::render(&im, &r.checked()?, 0)?;
+    let grain = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     let lightness = |p: &[f32; 3]| {
         let v = p[1];
         let y = if v <= 0.04045 {
@@ -1963,7 +2893,7 @@ fn new_edits_render_grain_at_camera_raw_strength() -> anyhow::Result<()> {
     Ok(())
 }
 /// New edits start at Lightroom's Color noise reduction of 25, which takes out a
-/// flat's colour noise as Camera Raw does on photos.
+/// flat's color noise as Camera Raw does on photos.
 #[test]
 fn new_edits_reduce_colour_noise_as_camera_raw() -> anyhow::Result<()> {
     let (width, height) = (160, 120);
@@ -1997,12 +2927,13 @@ fn new_edits_reduce_colour_noise_as_camera_raw() -> anyhow::Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let mut r = Recipe::with_profiles(&m, &[]);
     assert_eq!(r.noise_chroma, 0.25);
     r.sharpening = 0.;
     let chroma_noise = |r: &Recipe| -> anyhow::Result<f32> {
-        let out = crate::develop::render(&im, &r.checked()?, 0)?;
+        let out = crate::develop::render(&im, &r.checked()?, 0, Cancel::NEVER)?;
         let ab: Vec<[f32; 2]> = out
             .pixels
             .iter()
@@ -2027,7 +2958,7 @@ fn new_edits_reduce_colour_noise_as_camera_raw() -> anyhow::Result<()> {
     assert!(ratio < 0.15, "{ratio}");
     Ok(())
 }
-/// Issue 465: at ISO 2000 a photo's colour noise, demosaiced, forms blotches several
+/// Issue 465: at ISO 2000 a photo's color noise, demosaiced, forms blotches several
 /// pixels across, which Lightroom's default Color noise reduction takes out. They are
 /// taken out; the noise is measured in the photo, so a photo four times as noisy loses
 /// as much of it.
@@ -2075,10 +3006,11 @@ fn colour_blotches_are_taken_out() -> anyhow::Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
-    // The colour noise of 8×8 block averages: the blotches, without the finest noise.
+    // The color noise of 8×8 block averages: the blotches, without the finest noise.
     let blotches = |im: &CameraImage, r: &Recipe| -> anyhow::Result<f32> {
-        let out = crate::develop::render(im, &r.checked()?, 0)?;
+        let out = crate::develop::render(im, &r.checked()?, 0, Cancel::NEVER)?;
         let blocks: Vec<[f32; 2]> = (0..(width / 8) * (height / 8))
             .map(|b| {
                 let (bx, by) = (b % (width / 8) * 8, b / (width / 8) * 8);
@@ -2165,9 +3097,9 @@ fn luminance_noise_reduces_coarse_capture_noise() -> Result<()> {
         let mean = means.iter().sum::<f32>() / means.len() as f32;
         means.iter().map(|v| (v - mean).powi(2)).sum::<f32>()
     };
-    let baseline = energy(&render(&im, &r.checked()?, 0)?);
+    let baseline = energy(&render(&im, &r.checked()?, 0, Cancel::NEVER)?);
     r.noise_luma = 0.5;
-    let reduced = energy(&render(&im, &r.checked()?, 0)?);
+    let reduced = energy(&render(&im, &r.checked()?, 0, Cancel::NEVER)?);
     let retained = (reduced / baseline).sqrt();
     assert!(retained < 0.65, "coarse noise retained: {retained}");
     Ok(())
@@ -2183,9 +3115,9 @@ fn color_detail_does_not_control_luminance_noise_reduction() -> Result<()> {
         ..Recipe::for_metadata(&im.metadata)
     };
     r.effects.chroma_detail = 0.;
-    let low = render(&im, &r.checked()?, 0)?;
+    let low = render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     r.effects.chroma_detail = 1.;
-    let high = render(&im, &r.checked()?, 0)?;
+    let high = render(&im, &r.checked()?, 0, Cancel::NEVER)?;
     assert_eq!(low.pixels, high.pixels);
     Ok(())
 }
@@ -2242,7 +3174,7 @@ fn lens_ca_stripe_error(period: f32, phase: f32) -> f32 {
     let mut error = 0f32;
     for y in 75..113 {
         for x in 30..162 {
-            let p = warp.sample((&im).into(), x as f32, y as f32, &r, 0.);
+            let p = warp.sample((&im).into(), x as f32, y as f32, 0.);
             error = error.max((p[0] / p[1] - 1.08).abs());
         }
     }
@@ -2317,8 +3249,8 @@ fn stripe_ca_guard_keeps_isolated_edges_resolved_colour_and_noise() {
                 if case == 4 && x < 68 {
                     continue;
                 }
-                let p = a.sample((&im).into(), x as f32, y as f32, &r, 0.);
-                let q = b.sample((&unguarded).into(), x as f32, y as f32, &r, 0.);
+                let p = a.sample((&im).into(), x as f32, y as f32, 0.);
+                let q = b.sample((&unguarded).into(), x as f32, y as f32, 0.);
                 if case == 3 {
                     changed += usize::from(p.iter().zip(q).any(|(a, b)| (a - b).abs() > 1e-5));
                 } else {
@@ -2337,16 +3269,16 @@ fn stripe_ca_guard_keeps_isolated_edges_resolved_colour_and_noise() {
 fn a_lensfun_choice_reaches_the_warp_and_the_gpu() {
     use crate::lens::lensfun::fixture;
     let metadata = fixture::photo();
-    assert!(metadata.lensfun.get().is_none());
     let im = CameraImage {
         width: metadata.width,
         height: metadata.height,
-        pixels: vec![[0.2; 3]; (metadata.width * metadata.height) as usize],
+        pixels: vec![[0.2; 3]; (metadata.width * metadata.height) as usize].into(),
         metadata,
         recovered: Default::default(),
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let mut r = Recipe {
         lens_profile: true,
@@ -2366,4 +3298,1084 @@ fn a_lensfun_choice_reaches_the_warp_and_the_gpu() {
     // Switched off, the edit renders no Lensfun correction.
     r.lens_profile = false;
     assert!(LensWarp::new(&im, &r).is_none_or(|w| !w.map.lens.source.starts_with("Lensfun")));
+}
+/// A render uses a small part of a worker's stack. Rayon can run another render's
+/// task on a thread that waits inside a render, so renders nest on one stack: with
+/// each render's curve tables on its stack (over 768 KiB for this one), two or three
+/// of them overflowed Rayon's 2 MiB threads in the color tests. An overflow aborts
+/// the test binary and names this test's thread.
+#[test]
+fn a_render_fits_in_an_eighth_of_a_worker_stack() -> anyhow::Result<()> {
+    let curve = ToneCurve {
+        points: vec![[0., 0.], [0.25, 0.3], [0.75, 0.7], [1., 1.]],
+        ..Default::default()
+    };
+    // An HDR edit with every point curve holds the most curve tables: its master
+    // and its SDR rendition (which `render` gives) are both checked.
+    let mut im = fixture();
+    im.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let mut r = Recipe {
+        profile: crate::camera_profiles::CameraProfile::camera_matrix_default(&im.metadata)
+            .map(std::sync::Arc::new),
+        exposure: 0.4,
+        contrast: 0.3,
+        ..Default::default()
+    };
+    r.hdr.enabled = true;
+    r.curve = curve.clone();
+    r.effects.channels = [curve.clone(), curve.clone(), curve];
+    let r = r.checked()?;
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(256 * 1024)
+        .thread_name(|_| "a_render_fits_in_an_eighth_of_a_worker_stack".into())
+        .build()?;
+    pool.install(|| {
+        crate::develop::render(&im, &r, 0, Cancel::NEVER)?;
+        crate::develop::render_hdr(&im, &r, None, 0, Cancel::NEVER)
+    })?;
+    Ok(())
+}
+
+/// Masked Texture applies the same positive-channel guard as global `TextureDetail::apply`
+/// so a whole-photo Texture mask renders signed below-black pixels identically to the
+/// global Texture slider without amplifying negative noise.
+#[test]
+fn masked_texture_matches_global_texture_on_signed_pixels() -> anyhow::Result<()> {
+    use crate::model::masks::{LocalAdjust, MaskComponent, MaskGroup, MaskShape};
+
+    let (w, h) = (32u32, 32u32);
+    let mut im = fixture();
+    im.width = w;
+    im.height = h;
+    im.metadata.width = w;
+    im.metadata.height = h;
+    im.pixels = (0..(w * h) as usize)
+        .map(|i| {
+            let (x, y) = (i % w as usize, i / w as usize);
+            let checker = if (x + y) % 2 == 0 { 0.04 } else { 0.002 };
+            if y < 12 {
+                [-0.015 * ((x % 3) as f32 + 1.), checker - 0.01, -0.008]
+            } else {
+                [checker, checker * 0.8, checker * 1.1]
+            }
+        })
+        .collect::<Vec<_>>()
+        .into();
+
+    let plain = crate::develop::render(&im, &Recipe::default().checked()?, 0, Cancel::NEVER)?;
+
+    let mut global_recipe = Recipe::default();
+    global_recipe.effects.texture = 0.8;
+    let global = crate::develop::render(&im, &global_recipe.checked()?, 0, Cancel::NEVER)?;
+    assert_ne!(global.pixels, plain.pixels);
+
+    let mut masked_recipe = Recipe::default();
+    masked_recipe.masks.push(MaskGroup {
+        components: vec![MaskComponent::new(MaskShape::Linear {
+            from: [0.5, 2.0],
+            to: [0.5, 3.0],
+        })],
+        adjust: LocalAdjust {
+            texture: 0.8,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let masked = crate::develop::render(&im, &masked_recipe.checked()?, 0, Cancel::NEVER)?;
+
+    assert_eq!(global.pixels, masked.pixels);
+    Ok(())
+}
+
+/// Camera Raw 18.7 runs RAW SDR Saturation before `ProfileLookTable` and RAW SDR
+/// Vibrance between `ProfileLookTable` and `ProfileToneCurve`.
+#[test]
+fn raw_sdr_saturation_precedes_profile_look_and_vibrance_follows_it() {
+    let m = Metadata {
+        make: "Test".into(),
+        model: "Camera".into(),
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+        ..Default::default()
+    };
+    let profile = Arc::new(
+        crate::camera_profiles::CameraProfile::camera_matrix_default(&m)
+            .unwrap()
+            .with_test_tables(),
+    );
+    let pro = [0.42, 0.24, 0.14];
+    let r = Recipe {
+        profile: Some(profile.clone()),
+        saturation: 0.6,
+        vibrance: -0.5,
+        ..Default::default()
+    };
+    let lut = CurveSet::new(&r);
+    let actual = profile_stage(pro, &r, &lut);
+    let sat = crate::develop::color_mixer::apply_raw_saturation(pro, 0.6);
+    let vib = crate::develop::color_mixer::RawVibrance::new(-0.5).unwrap();
+    let expected = profile.finish_with(sat, |p| vib.apply(p));
+    assert_eq!(actual, expected);
+    // Swapping Saturation after the profile's look tables produces a visibly different color.
+    let wrong_order = profile.finish_with(pro, |p| {
+        vib.apply(crate::develop::color_mixer::apply_raw_saturation(p, 0.6))
+    });
+    let diff: f32 = actual
+        .iter()
+        .zip(&wrong_order)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0., f32::max);
+    assert!(
+        diff > 1e-3,
+        "expected look-table ordering difference, got {diff}"
+    );
+}
+
+/// A positive photo of scene exposures within the synthetic film's range: smooth
+/// gradients across about 1.9 decades, some saturated, and a grey patch.
+fn film_scene() -> CameraImage {
+    crate::develop::negative::tests::image(48, 32, |x, y| {
+        if (20..28).contains(&x) && (12..20).contains(&y) {
+            return [0.18; 3];
+        }
+        let (x, y) = (x as f32 / 47., y as f32 / 31.);
+        [
+            10f32.powf(-1.9 + 1.85 * x),
+            10f32.powf(-1.9 + 1.85 * y),
+            10f32.powf(-1.9 + 1.85 * (1. - x) * (0.5 + 0.5 * y)),
+        ]
+    })
+}
+/// The synthetic colour film's scan of [`film_scene`], and the recipes that render
+/// the positive and the scan with its conversion: the same but for it.
+fn scanned_scene(plain: Recipe) -> (CameraImage, CameraImage, Recipe, Recipe) {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = film_scene();
+    let negative = COLOUR.scanned(&positive);
+    let converted = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        ..plain.clone()
+    };
+    (positive, negative, plain, converted)
+}
+
+/// A scanned negative with its conversion gives back the positive it was made from:
+/// the scene tone stage's input, the photo's measures and white point, and what the
+/// controls that read the photo measure of it (Shadows and Highlights' map, Dehaze's
+/// haze, Contrast's pivot, which a raw's measures take on the scene tone stage's
+/// input), as the conversion gives the scene back within the film's range. What it
+/// renders as, a print, is
+/// `a_converted_negatives_neutral_scale_renders_linear_up_to_white`'s.
+#[test]
+fn a_converted_negative_renders_as_its_positive() {
+    let (positive, negative, plain, converted) = scanned_scene(scene_stage_recipe());
+    let close = |a: f32, b: f32, tolerance: f32| (a - b).abs() <= tolerance;
+    let tap = |im: &CameraImage, r: &Recipe| {
+        let camera = camera_stage(&im.metadata, r);
+        let mut lut = CurveSet::with_photo_measures(im.into(), r, camera);
+        lut.output = PixelOutput::SceneInput;
+        let pixels: Vec<[f32; 3]> = im
+            .pixels
+            .iter()
+            .map(|p| process_pixel(*p, r, &lut, camera, [0., 0.], None))
+            .collect();
+        (lut.measures, pixels)
+    };
+    let (want, scene) = tap(&positive, &plain);
+    let (got, converted_scene) = tap(&negative, &converted);
+    for (a, b) in scene.iter().zip(&converted_scene) {
+        assert!(
+            (0..3).all(|c| close(a[c], b[c], 2e-3 * a[c].abs().max(1e-3))),
+            "{a:?} {b:?}"
+        );
+    }
+    // In stops. The white is the conversion's, at 1 as the positive's sensor clips:
+    // the scan's own clip is its film base.
+    for (name, a, b) in [
+        ("sensor white", want.sensor_white, got.sensor_white),
+        ("max", want.max, got.max),
+        ("min", want.min, got.min),
+        ("dark", want.dark, got.dark),
+        ("p99", want.p99, got.p99),
+        ("whites p99", want.whites_p99, got.whites_p99),
+        ("contrast pivot", want.contrast_pivot, got.contrast_pivot),
+    ] {
+        assert!(close(a, b, 0.01), "{name}: {a} {b}");
+    }
+    let prepared = |im: &CameraImage, r: &Recipe| {
+        let camera = camera_stage(&im.metadata, r);
+        CurveSet::for_image(im.into(), r, camera, false)
+    };
+    let (want, got) = (prepared(&positive, &plain), prepared(&negative, &converted));
+    let (a, b) = (want.local.as_ref().unwrap(), got.local.as_ref().unwrap());
+    for (i, p) in scene.iter().enumerate() {
+        let (x, y) = ((i % 48) as f32, (i / 48) as f32);
+        let lum = crate::develop::scene_tone::luminance(*p);
+        let (a, b) = (a.gain(x, y, lum), b.gain(x, y, lum));
+        assert!(close(a, b, 2e-3 * a), "map at {x} {y}: {a} {b}");
+    }
+    let (a, b) = (want.scene.haze.unwrap().air, got.scene.haze.unwrap().air);
+    assert!(
+        (0..3).all(|c| close(a[c], b[c], 2e-3 * a[c])),
+        "{a:?} {b:?}"
+    );
+    // And without its conversion, the scan renders as the negative it is.
+    let shown =
+        |im: &CameraImage, r: &Recipe| render(im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+    assert_ne!(
+        shown(&negative, &plain).pixels,
+        shown(&negative, &converted).pixels
+    );
+}
+
+/// A converted negative's white is its own brightest, but no lower than the
+/// conversion's `dmax` at 1: highlights the film holds above `dmax` (Auto places the
+/// midtones, not the densest film) roll off into the white point as a photo's do
+/// below its sensor's clip, rather than clipping at 1.
+#[test]
+fn a_converted_negatives_white_follows_its_highlights_above_dmax() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let measures = |gain: f32| {
+        let mut positive = film_scene();
+        for p in positive.pixels.iter_mut() {
+            *p = p.map(|v| v * gain);
+        }
+        let negative = COLOUR.scanned(&positive);
+        let r = Recipe {
+            negative: Some(COLOUR.conversion(FilmType::Colour)),
+            ..Default::default()
+        };
+        let camera = camera_stage(&negative.metadata, &r);
+        CurveSet::with_photo_measures((&negative).into(), &r, camera).measures
+    };
+    // Within `dmax`: the white is 1, as before.
+    let within = measures(1.);
+    assert!(within.sensor_white.abs() < 0.01, "{within:?}");
+    // Two stops above it: the white is the brightest, two stops up.
+    let above = measures(4.);
+    assert!((above.sensor_white - above.max).abs() < 1e-3, "{above:?}");
+    assert!(
+        (above.sensor_white - (within.max + 2.)).abs() < 0.05,
+        "{above:?} {within:?}"
+    );
+}
+
+/// A converted scan's white follows its highlights whether the scan is a RAW or a
+/// rendered file (a TIFF from a scanner): its light is the conversion's, not the
+/// file's, so a rendered file's own white (its pseudo-scene's) doesn't apply. The
+/// review's case: as a TIFF, a highlight 1.8 stops over `dmax` clipped with it at 1;
+/// it rolls off into white above `dmax`, which stays below it.
+#[test]
+fn a_converted_rendered_scans_white_follows_its_highlights() {
+    use crate::develop::quality::{Stage, render_stage};
+    use crate::model::negative::{FilmType, NegativeConversion};
+    let n = NegativeConversion {
+        film: FilmType::BlackWhite,
+        base: [0.5; 3],
+        dmin: [0.; 3],
+        dmax: [0.6; 3],
+    };
+    let out = |rendered: bool| {
+        let mut im = crate::develop::negative::tests::image(64, 64, |x, _| {
+            [0.5 * 10f32.powf(-if x < 32 { 0.6 } else { 0.9 }); 3]
+        });
+        if rendered {
+            im.metadata.source = crate::camera_data::Source::Rendered;
+            im = crate::develop::rendered::to_scene(im);
+        }
+        let mut r = if rendered {
+            Recipe::for_rendered(&im.metadata)
+        } else {
+            Recipe::default()
+        };
+        r.negative = Some(n.clone());
+        let shown = render_stage(&im, &r, Stage::SceneOutput, Cancel::NEVER).unwrap();
+        let at = |x: usize| shown.pixels[32 * 64 + x][1];
+        (at(16), at(48))
+    };
+    let (raw, tiff) = (out(false), out(true));
+    assert!(
+        raw.1 > raw.0 * 1.05 && raw.0 < 0.95 && raw.1 <= 1.,
+        "{raw:?}"
+    );
+    assert!(
+        (tiff.0 - raw.0).abs() < 0.02 && (tiff.1 - raw.1).abs() < 0.02,
+        "{tiff:?} against {raw:?}"
+    );
+}
+
+/// A converted rendered scan takes Highlights as a RAW scan does: its white is
+/// re-measured after them, and their map is a RAW's, not a rendered file's whose white
+/// is pinned at 1. The review's case: the TIFF kept its white from before Highlights,
+/// and the rendered file's near-white trim on Highlights up.
+#[test]
+fn a_converted_rendered_scan_takes_highlights_as_a_raw_scan() {
+    use crate::develop::quality::{Stage, render_stage};
+    use crate::model::negative::{FilmType, NegativeConversion};
+    let n = NegativeConversion {
+        film: FilmType::BlackWhite,
+        base: [0.5; 3],
+        dmin: [0.; 3],
+        dmax: [0.6; 3],
+    };
+    let out = |rendered: bool, highlights: f32| {
+        let mut im = crate::develop::negative::tests::image(64, 64, |x, y| {
+            let d = 0.3 + 0.9 * (x as f32 / 63.) * (0.5 + 0.5 * y as f32 / 63.);
+            [0.5 * 10f32.powf(-d); 3]
+        });
+        if rendered {
+            im.metadata.source = crate::camera_data::Source::Rendered;
+            im = crate::develop::rendered::to_scene(im);
+        }
+        let mut r = if rendered {
+            Recipe::for_rendered(&im.metadata)
+        } else {
+            Recipe::default()
+        };
+        r.negative = Some(n.clone());
+        r.highlights = highlights;
+        render_stage(&im, &r, Stage::SceneOutput, Cancel::NEVER)
+            .unwrap()
+            .pixels
+    };
+    // What Highlights does, apart from how either scan renders at 0: the file's own
+    // rendering differs from the RAW's by about a percent.
+    let (raw0, tiff0) = (out(false, 0.), out(true, 0.));
+    for highlights in [-1., -0.5, 0.5, 1.] {
+        let (raw, tiff) = (out(false, highlights), out(true, highlights));
+        let worst = (0..raw.len())
+            .map(|i| {
+                let effect = |a: &[[f32; 3]], at0: &[[f32; 3]]| a[i][1] / at0[i][1].max(1e-3);
+                (effect(&raw, &raw0) - effect(&tiff, &tiff0)).abs()
+            })
+            .fold(0f32, f32::max);
+        assert!(worst < 0.004, "Highlights {highlights}: {worst}");
+    }
+}
+
+/// Black & white film converts to equal channels before white balance: a scan of a
+/// toned base renders as greys at neutral white balance.
+#[test]
+fn a_converted_black_and_white_negative_renders_grey() {
+    use crate::develop::negative::synthetic::BLACK_WHITE;
+    use crate::model::negative::FilmType;
+    let im = BLACK_WHITE.scanned(&film_scene());
+    let r = Recipe {
+        negative: Some(BLACK_WHITE.conversion(FilmType::BlackWhite)),
+        ..Default::default()
+    };
+    let camera = camera_stage(&im.metadata, &r);
+    let mut lut = CurveSet::with_photo_measures((&im).into(), &r, camera);
+    lut.output = PixelOutput::SceneInput;
+    for p in &im.pixels {
+        let out = process_pixel(*p, &r, &lut, camera, [0., 0.], None);
+        let spread =
+            out.iter().copied().fold(0., f32::max) - out.iter().copied().fold(1., f32::min);
+        assert!(spread < 1e-4 * out[1].max(1e-3), "{out:?}");
+    }
+}
+
+/// A neutral scale from deep shadow to two stops above the synthetic film's `dmax`
+/// (scene 1.0), its greys a 64th of the range apart, under a camera matrix so a
+/// profile can be derived from it.
+fn grey_scale() -> CameraImage {
+    let mut im = crate::develop::negative::tests::image(64, 4, |x, _| {
+        [0.004 * (1000f32).powf(x as f32 / 63.); 3]
+    });
+    im.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    im
+}
+/// The camera profile a recipe for `im` renders through: none (the default shoulder
+/// without one) or the camera matrix's, with the DNG default tone curve.
+fn profiles_of(im: &CameraImage) -> [Option<Arc<crate::camera_profiles::CameraProfile>>; 2] {
+    [
+        None,
+        Some(Arc::new(
+            crate::camera_profiles::CameraProfile::camera_matrix_default(&im.metadata).unwrap(),
+        )),
+    ]
+}
+/// A converted negative renders as a print, not as a photo of a scene: its neutral
+/// scale is linear up to white, without the camera profile's tone curve (or the
+/// shoulder a photo without a profile gets) or the scene tone stage's default white
+/// point and black, and above white it rolls off instead of clipping.
+#[test]
+fn a_converted_negatives_neutral_scale_renders_linear_up_to_white() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = grey_scale();
+    let negative = COLOUR.scanned(&positive);
+    for profile in profiles_of(&positive) {
+        let r = Recipe {
+            negative: Some(COLOUR.conversion(FilmType::Colour)),
+            profile: profile.clone(),
+            ..Default::default()
+        };
+        let camera = camera_stage(&negative.metadata, &r);
+        let mut tap = CurveSet::with_photo_measures((&negative).into(), &r, camera);
+        tap.output = PixelOutput::SceneInput;
+        let shown = render(&negative, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+        let named = profile.as_ref().map_or("none", |p| p.name.as_str());
+        let mut previous = 0f32;
+        let mut above = Vec::new();
+        for x in 0..64 {
+            let scene = crate::develop::scene_tone::luminance(process_pixel(
+                negative.pixels[x],
+                &r,
+                &tap,
+                camera,
+                [x as f32, 0.],
+                None,
+            ));
+            let out = crate::color::luminance(shown.pixels[x].map(srgb_decode));
+            assert!(
+                out >= previous - 1e-4,
+                "{named}: not monotone at {scene}: {out}"
+            );
+            previous = out;
+            if scene <= 0.75 {
+                assert!(
+                    (out - scene).abs() <= 0.015 * scene + 2e-4,
+                    "{named}: scene {scene} renders at {out}"
+                );
+            } else if scene > 1. {
+                above.push((scene, out));
+            }
+        }
+        // Above white the brightest still reach white, and get there gradually.
+        let (&(_, first), &(_, last)) = (above.first().unwrap(), above.last().unwrap());
+        assert!(above.len() > 8, "{named}: {above:?}");
+        assert!(last > 0.98 && first < last - 0.03, "{named}: {above:?}");
+    }
+}
+/// A print renders film that let almost no light through (a holder's edge, the film
+/// past the frame) as plain paper white: such film converts to values far above
+/// white whose channels differ by the scan's noise, and they go to neutral white
+/// together rather than each clipping on its own into coloured speckles. What lies
+/// below white is untouched by them.
+#[test]
+fn a_converted_negatives_unlit_border_renders_neutral_white() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let (w, h) = (64u32, 32u32);
+    let border = |x: u32| !(4..60).contains(&x);
+    let positive = {
+        let mut im = crate::develop::negative::tests::image(w, h, |x, y| match (x / 14, y / 16) {
+            (0, 0) => [0.18; 3],
+            (1, 0) => [0.4, 0.1, 0.05],
+            (2, 0) => [0.05, 0.3, 0.1],
+            (3, 0) => [0.08, 0.1, 0.45],
+            (0, 1) => [0.6; 3],
+            (1, 1) => [0.02; 3],
+            (2, 1) => [0.7, 0.55, 0.1],
+            _ => [0.3, 0.2, 0.25],
+        });
+        im.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+        im
+    };
+    let clean = COLOUR.scanned(&positive);
+    // The border recorded next to no light: film denser than `dmax` by one to four
+    // stops of scene exposure, in each channel by its own noise.
+    let mut noisy = clean.clone();
+    for (i, p) in noisy.pixels.iter_mut().enumerate() {
+        if border(i as u32 % w) {
+            let n =
+                |k: u32| 2f32.powf(1. + 3. * ((i as u32 * 7919 + k * 104_729) % 97) as f32 / 96.);
+            *p = COLOUR.scan([n(1), n(2), n(3)]);
+        }
+    }
+    let [_, profile] = profiles_of(&positive);
+    // Without sharpening and noise reduction, which reach across the border's edge.
+    let r = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        profile,
+        sharpening: 0.,
+        noise_chroma: 0.,
+        ..Default::default()
+    };
+    let shown = |im: &CameraImage| {
+        render(im, &r.checked().unwrap(), 0, Cancel::NEVER)
+            .unwrap()
+            .pixels
+            .into_iter()
+            .map(|p| p.map(srgb_decode))
+            .collect::<Vec<[f32; 3]>>()
+    };
+    let (with, without) = (shown(&noisy), shown(&clean));
+    let scene = crate::develop::quality::render_stage(
+        &clean,
+        &r,
+        crate::develop::quality::Stage::SceneInput,
+        Cancel::NEVER,
+    )
+    .unwrap()
+    .pixels;
+    for (i, p) in with.iter().enumerate() {
+        let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+        if border(i as u32 % w) {
+            assert!(lo > 0.95 && hi - lo < 0.02, "border at {i}: {p:?}");
+        } else if scene[i].iter().all(|v| *v < 0.75) {
+            // Below the shoulder's knee nothing changes for the border's sake, but for
+            // the white curves' sampling (0.2% of the value), whose top follows the
+            // frame's brightest.
+            let q = without[i];
+            assert!(
+                (0..3).all(|c| (p[c] - q[c]).abs() <= 2e-3 * q[c].max(0.1)),
+                "{i}: {p:?} {q:?}"
+            );
+        }
+    }
+}
+/// Settings that push a print far past the white its shoulder was measured for (an
+/// extreme white balance, Exposure, Whites down) still take what they push two stops
+/// or more above white to neutral white, whatever its colour. Highlights works before
+/// the shoulder, so what it brings back under white keeps its colour, as on a photo;
+/// and a saturated colour below white can clip in one channel on leaving the output's
+/// gamut, as any photo's does.
+#[test]
+fn a_print_pushed_past_its_white_clips_to_neutral_white() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = crate::develop::negative::tests::image(64, 8, |x, y| {
+        let v = 0.004 * (1000f32).powf(x as f32 / 63.);
+        match y % 4 {
+            0 => [v; 3],
+            1 => [v, 0.4 * v, 0.2 * v],
+            2 => [0.3 * v, v, 0.5 * v],
+            _ => [0.2 * v, 0.4 * v, v],
+        }
+    });
+    let mut positive = positive;
+    positive.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let negative = COLOUR.scanned(&positive);
+    let [_, profile] = profiles_of(&positive);
+    let base = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        profile,
+        sharpening: 0.,
+        noise_chroma: 0.,
+        ..Default::default()
+    };
+    let cases = [
+        (
+            "warm",
+            Recipe {
+                temperature: 2000.,
+                tint: 60.,
+                ..base.clone()
+            },
+        ),
+        (
+            "cool",
+            Recipe {
+                temperature: 40000.,
+                tint: -60.,
+                ..base.clone()
+            },
+        ),
+        (
+            "exposure +3",
+            Recipe {
+                exposure: 3.,
+                ..base.clone()
+            },
+        ),
+        (
+            "whites -50",
+            Recipe {
+                whites: -0.5,
+                exposure: 2.,
+                ..base
+            },
+        ),
+    ];
+    for (name, r) in cases {
+        let shown = render(&negative, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+        let scene = crate::develop::quality::render_stage(
+            &negative,
+            &r,
+            crate::develop::quality::Stage::SceneInput,
+            Cancel::NEVER,
+        )
+        .unwrap();
+        let mut above = 0;
+        for (p, s) in shown.pixels.iter().zip(&scene.pixels) {
+            let p = p.map(srgb_decode);
+            let (lo, hi) = (p[0].min(p[1]).min(p[2]), p[0].max(p[1]).max(p[2]));
+            // A sixteenth of the way left two stops above white, a 256th four stops.
+            let x = s.iter().copied().fold(0f32, f32::max);
+            if x >= 4. {
+                above += 1;
+                let spread = if x >= 16. { 0.01 } else { 0.1 };
+                assert!(
+                    lo > 0.9 && hi - lo < spread,
+                    "{name}: {s:?} renders at {p:?}"
+                );
+            }
+        }
+        assert!(above > 0, "{name}");
+    }
+}
+/// A print without a camera profile finishes as one through the camera matrix's
+/// profile does: its ProPhoto values held to 0–1 before they turn into display RGB,
+/// so a colour Whites, Saturation or Vibrance takes out of range lands where it does
+/// under a profile. (The GPU port renders only recipes with a profile.)
+#[test]
+fn a_print_without_a_profile_finishes_as_one_with_the_matrix_profile() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let im = grey_scale();
+    let [none, matrix] = profiles_of(&im);
+    let print = |profile| Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        profile,
+        ..Default::default()
+    };
+    let (bare, profiled) = (print(none), print(matrix));
+    let (a, b) = (CurveSet::new(&bare), CurveSet::new(&profiled));
+    assert!(a.print && b.print);
+    for pro in [
+        [1.4, -0.2, 0.5],
+        [0.3, 1.2, -0.05],
+        [-0.1, 0.2, 0.9],
+        [0.5; 3],
+    ] {
+        let (x, y) = (
+            profile_stage(pro, &bare, &a),
+            profile_stage(pro, &profiled, &b),
+        );
+        assert!(
+            (0..3).all(|c| (x[c] - y[c]).abs() < 1e-5),
+            "{pro:?}: {x:?} {y:?}"
+        );
+    }
+}
+/// A print has no default black, so Shadows, which moves the dark key the default
+/// black follows, leaves its white curves as the measures make them, globally and in
+/// masks; nothing is measured for it.
+#[test]
+fn shadows_leave_a_prints_white_curves_as_measured() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = grey_scale();
+    let negative = COLOUR.scanned(&positive);
+    let [_, profile] = profiles_of(&positive);
+    let r = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        profile,
+        shadows: 0.6,
+        ..Default::default()
+    };
+    let camera = camera_stage(&negative.metadata, &r);
+    for masked in [false, true] {
+        let lut = CurveSet::for_image((&negative).into(), &r, camera, masked);
+        let measured = crate::develop::scene_tone::SceneTone::new(&r, &lut.measures, None);
+        assert_eq!(lut.scene.global, measured.global, "masked {masked}");
+        assert!(lut.scene.global.shadow_black_samples().is_none());
+    }
+}
+/// A photo keeps its photographic rendition: the profile's tone curve lifts its
+/// midtones, and the scene tone stage keeps its default black.
+#[test]
+fn a_photo_keeps_its_photographic_rendition() {
+    let im = grey_scale();
+    let [_, profile] = profiles_of(&im);
+    let r = Recipe {
+        profile,
+        ..Default::default()
+    };
+    let camera = camera_stage(&im.metadata, &r);
+    let lut = CurveSet::with_photo_measures((&im).into(), &r, camera);
+    assert!(lut.scene.global.default_black_samples().is_some());
+    let shown = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+    // The grey nearest 0.18 of the scene.
+    let x = (0..64)
+        .min_by(|&a, &b| {
+            let at = |x: usize| (im.pixels[x][1] - 0.18).abs();
+            at(a).total_cmp(&at(b))
+        })
+        .unwrap();
+    let out = crate::color::luminance(shown.pixels[x].map(srgb_decode));
+    assert!(out > 1.5 * im.pixels[x][1], "{out}");
+}
+/// The Basic panel works on a converted negative as on any photo: each control moves
+/// the print the way it moves a photo.
+#[test]
+fn basic_controls_act_on_a_converted_negative() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = grey_scale();
+    let negative = COLOUR.scanned(&positive);
+    let [_, profile] = profiles_of(&positive);
+    let base = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        profile,
+        ..Default::default()
+    };
+    let shown = |r: &Recipe| {
+        render(&negative, &r.checked().unwrap(), 0, Cancel::NEVER)
+            .unwrap()
+            .pixels
+            .iter()
+            .map(|p| crate::color::luminance(p.map(srgb_decode)))
+            .collect::<Vec<f32>>()
+    };
+    let plain = shown(&base);
+    // A deep shadow, a midtone, a light tone below white, and above white a bright
+    // tone and the brightest.
+    let (dark, mid, light, bright, top) = (8, 32, 45, 55, 63);
+    let at = |r: Recipe, x: usize| shown(&r)[x] / plain[x];
+    let cases: [(&str, Recipe, usize, bool); 8] = [
+        (
+            "Exposure +1",
+            Recipe {
+                exposure: 1.,
+                ..base.clone()
+            },
+            mid,
+            true,
+        ),
+        (
+            "Contrast +50",
+            Recipe {
+                contrast: 0.5,
+                ..base.clone()
+            },
+            dark,
+            false,
+        ),
+        (
+            "Contrast +50",
+            Recipe {
+                contrast: 0.5,
+                ..base.clone()
+            },
+            light,
+            true,
+        ),
+        (
+            "Highlights -80",
+            Recipe {
+                highlights: -0.8,
+                ..base.clone()
+            },
+            top,
+            false,
+        ),
+        (
+            "Shadows +80",
+            Recipe {
+                shadows: 0.8,
+                ..base.clone()
+            },
+            dark,
+            true,
+        ),
+        (
+            "Whites +50",
+            Recipe {
+                whites: 0.5,
+                ..base.clone()
+            },
+            light,
+            true,
+        ),
+        (
+            "Whites -50",
+            Recipe {
+                whites: -0.5,
+                ..base.clone()
+            },
+            bright,
+            false,
+        ),
+        (
+            "Blacks -50",
+            Recipe {
+                blacks: -0.5,
+                ..base
+            },
+            dark,
+            false,
+        ),
+    ];
+    for (name, r, x, brighter) in cases {
+        let ratio = at(r, x);
+        assert!(
+            if brighter { ratio > 1.01 } else { ratio < 0.99 },
+            "{name} at {x}: {ratio}"
+        );
+    }
+}
+
+/// A converted raw's HDR master is refused, as an HDR file's is, with an ordinary and
+/// with an HDR camera profile: the print renders in SDR only. Neither the CPU nor the
+/// GPU port renders the master, and the edit's SDR rendition is the print, its
+/// middle grey where the scene has it.
+#[test]
+fn a_converted_raws_hdr_master_is_refused_and_its_sdr_rendition_is_the_print() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = crate::develop::negative::tests::image(8, 4, |_, _| [0.18; 3]);
+    let mut negative = COLOUR.scanned(&positive);
+    negative.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let ordinary =
+        crate::camera_profiles::CameraProfile::camera_matrix_default(&negative.metadata).unwrap();
+    for profile in [ordinary.clone(), ordinary.as_hdr_for_test()] {
+        let hdr = profile.is_hdr();
+        let mut r = Recipe {
+            negative: Some(COLOUR.conversion(FilmType::Colour)),
+            profile: Some(Arc::new(profile)),
+            ..Default::default()
+        };
+        r.hdr.enabled = true;
+        let error = crate::develop::quality::render_hdr(
+            &negative,
+            &r.checked().unwrap(),
+            None,
+            0,
+            Cancel::NEVER,
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("negative conversion"),
+            "{hdr}: {error}"
+        );
+        let master = r.resolved_hdr(&negative.metadata).into_owned();
+        assert!(pixel_params::pixel_params_hdr((&negative).into(), &master).is_none());
+        let shown = render(&negative, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+        let grey = crate::color::luminance(shown.pixels[2 * 8 + 4].map(srgb_decode));
+        assert!((grey / 0.18 - 1.).abs() < 0.02, "{hdr}: {grey}");
+    }
+}
+
+/// The white balance picker reads a scanned negative's positive: picking a grey of the
+/// scene gives the gains picking it on the positive gives.
+#[test]
+fn the_neutral_picker_reads_the_converted_negative() {
+    let (mut positive, _, plain, converted) = scanned_scene(Recipe::default());
+    // A grey under warm light.
+    for (i, p) in positive.pixels.iter_mut().enumerate() {
+        if (8..24).contains(&(i / 48)) {
+            *p = [0.3, 0.2, 0.12];
+        }
+    }
+    let negative = crate::develop::negative::synthetic::COLOUR.scanned(&positive);
+    let want = neutral_pick(&positive, &plain, 0.5, 0.5);
+    let got = neutral_pick(&negative, &converted, 0.5, 0.5);
+    for c in 0..3 {
+        assert!((got[c] / want[c] - 1.).abs() < 2e-3, "{got:?} {want:?}");
+    }
+    assert!((want[0] - 2. / 3.).abs() < 1e-3 && (want[2] - 0.2 / 0.12).abs() < 1e-3);
+}
+
+/// Auto white balance and Auto tone measure a scanned negative through its
+/// conversion: Auto white balance chooses for it what it chooses for its positive, and
+/// Auto tone measures the print it renders as, whose midtones stay where the scene has
+/// them, where the photo's rendition through the profile's tone curve lifts them. Only
+/// what Auto tone measures is checked: the sliders it sets from it are fitted to
+/// photos (docs/negative-conversion.md#limits).
+#[test]
+fn auto_reads_a_converted_negatives_positive() {
+    let (mut positive, _, plain, converted) = scanned_scene(Recipe::default());
+    positive.metadata.cam_xyz = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    let [_, profile] = profiles_of(&positive);
+    let (plain, converted) = (
+        Recipe {
+            profile: profile.clone(),
+            ..plain
+        },
+        Recipe {
+            profile,
+            ..converted
+        },
+    );
+    // A cast for Auto white balance to find.
+    for p in positive.pixels.iter_mut() {
+        *p = [p[0] * 1.2, p[1], p[2] * 0.8];
+    }
+    let negative = crate::develop::negative::synthetic::COLOUR.scanned(&positive);
+    let want = crate::develop::auto_white_balance(&positive, &plain, Cancel::NEVER).unwrap();
+    let got = crate::develop::auto_white_balance(&negative, &converted, Cancel::NEVER).unwrap();
+    assert!(
+        (got.temperature - want.temperature).abs() < 20. && (got.tint - want.tint).abs() < 1.,
+        "{} {} against {} {}",
+        got.temperature,
+        got.tint,
+        want.temperature,
+        want.tint
+    );
+    assert_eq!(got.negative, converted.negative);
+    use crate::develop::quality::{Stage, render_stage};
+    // The grey patch's middle.
+    let at = 16 * 48 + 24;
+    let measured = |im: &CameraImage, r: &Recipe, stage: Stage| {
+        let r = crate::develop::auto_tone_basis(r);
+        render_stage(im, &r, stage, Cancel::NEVER).unwrap().pixels[at]
+    };
+    let scene =
+        crate::develop::scene_tone::luminance(measured(&negative, &converted, Stage::SceneInput));
+    let shown = |p: [f32; 3]| crate::color::luminance(p.map(srgb_decode));
+    let print = shown(measured(&negative, &converted, Stage::AutoBasis));
+    let photo = shown(measured(&positive, &plain, Stage::AutoBasis));
+    assert!((print / scene - 1.).abs() < 0.02, "{print} {scene}");
+    assert!(photo > 1.5 * print, "{photo} {print}");
+    let got = crate::develop::auto_tone(&negative, &converted, Cancel::NEVER).unwrap();
+    assert_eq!(got.negative, converted.negative);
+}
+
+/// The Auto black & white mix measures a scanned negative's positive: the same mix as
+/// for the positive it was made from, colours spread along the same axis.
+#[test]
+fn the_auto_black_and_white_mix_reads_a_converted_negatives_positive() {
+    use crate::model::measures::PhotoMeasures;
+    let (positive, negative, plain, converted) = scanned_scene(Recipe::default());
+    let want = crate::develop::Measures(&positive).auto_gray_mix(&plain, &positive.metadata);
+    let got = crate::develop::Measures(&negative).auto_gray_mix(&converted, &negative.metadata);
+    assert!(
+        (0..8).all(|band| (got[band] - want[band]).abs() < 0.015),
+        "{got:?} against {want:?}"
+    );
+}
+
+/// Point Color's dropper and the Targeted Adjustment Tool sample the positive, as the
+/// print renders it: below white and without a profile, the scene values themselves.
+#[test]
+fn panel_samples_read_a_converted_negatives_positive() {
+    use crate::develop::quality::{Stage, point_color_pick, render_stage, targeted_sample};
+    let (positive, negative, plain, converted) = scanned_scene(Recipe::default());
+    let scene = render_stage(&positive, &plain, Stage::SceneInput, Cancel::NEVER).unwrap();
+    // The 5 × 5 pixels the samples average.
+    let mean = |u: f32, v: f32, f: &dyn Fn([f32; 3]) -> [f32; 3]| {
+        let at = |t: f32, size: u32| ((t * size as f32) as u32).saturating_sub(2).min(size - 5);
+        let (x0, y0) = (at(u, 48), at(v, 32));
+        let mut sum = [0f32; 3];
+        for y in y0..y0 + 5 {
+            for x in x0..x0 + 5 {
+                let p = f(scene.pixels[(y * 48 + x) as usize].map(|v| v.max(0.)));
+                (0..3).for_each(|c| sum[c] += p[c] / 25.);
+            }
+        }
+        sum
+    };
+    for (u, v) in [(0.5, 0.5), (0.2, 0.7), (0.8, 0.3)] {
+        let [h, s, value] = crate::color::hsv::rgb_to_hsv(mean(u, v, &|p| p));
+        let want = [(h / std::f32::consts::TAU * 6.).rem_euclid(6.), s, value];
+        let got = point_color_pick(&negative, &converted, u, v, Cancel::NEVER).unwrap();
+        // A grey has no hue to compare.
+        let compared = if want[1] > 0.05 { 0..3 } else { 1..3 };
+        assert!(
+            compared
+                .into_iter()
+                .all(|c| (got[c] - want[c]).abs() < 0.01),
+            "{got:?} {want:?}"
+        );
+        let [red, green, blue] = mean(u, v, &|p| p.map(srgb_encode));
+        let want = 0.299 * red + 0.587 * green + 0.114 * blue;
+        let got = targeted_sample(&negative, &converted, u, v, Cancel::NEVER).unwrap();
+        assert!((got.tone - want).abs() < 0.01, "{} {}", got.tone, want);
+    }
+}
+
+/// A scanned TIFF or JPEG (a rendered file) converts its own linear values, as the
+/// conversion's film base is measured in them: a grey ramp's negative renders as a
+/// neutral ramp, brighter for a brighter scene.
+#[test]
+fn a_rendered_scan_renders_a_neutral_positive() {
+    use crate::develop::negative::synthetic::BLACK_WHITE;
+    use crate::model::negative::FilmType;
+    let greys: Vec<[f32; 3]> = (0..=20)
+        .map(|i| [10f32.powf(-2. * (1. - i as f32 / 20.)); 3])
+        .collect();
+    let mut im = crate::develop::negative::tests::image(greys.len() as u32, 1, |x, _| {
+        BLACK_WHITE.scan(greys[x as usize])
+    });
+    im.metadata.source = crate::camera_data::Source::Rendered;
+    let im = crate::develop::rendered::to_scene(im);
+    let mut r = Recipe::for_rendered(&im.metadata);
+    r.negative = Some(BLACK_WHITE.conversion(FilmType::BlackWhite));
+    let out = render(&im, &r.checked().unwrap(), 0, Cancel::NEVER).unwrap();
+    let mut last = -1f32;
+    for p in &out.pixels {
+        assert!(
+            (p[0] - p[1]).abs() < 0.01 && (p[1] - p[2]).abs() < 0.01,
+            "{p:?}"
+        );
+        assert!(p[1] >= last, "{:?}", out.pixels);
+        last = p[1];
+    }
+    assert!(
+        out.pixels[0][1] < 0.1 && out.pixels[20][1] > 0.8,
+        "{:?}",
+        out.pixels
+    );
+}
+
+/// The GPU port renders a RAW's conversion (`gpu::tests::gpu_develop_matches_cpu_pixel_stage`
+/// compares it with the CPU). A rendered file's, which reads the file's linear values,
+/// renders on the CPU; without a conversion the port's slot is off.
+#[test]
+fn the_gpu_port_takes_a_raws_conversion_and_leaves_a_rendered_files_to_the_cpu() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let mut im = film_scene();
+    im.metadata.cam_xyz = [[0.9, -0.3, -0.1], [-0.4, 1.2, 0.2], [-0.1, 0.2, 0.6]];
+    let profile =
+        crate::camera_profiles::CameraProfile::camera_matrix_default(&im.metadata).unwrap();
+    let positive = Recipe {
+        profile: Some(std::sync::Arc::new(profile)),
+        ..Default::default()
+    };
+    let params = pixel_params::pixel_params((&im).into(), &positive).unwrap();
+    assert_eq!(params.get(pixel_params::slot::NEGATIVE), [0.; 17]);
+    let converted = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        ..positive
+    };
+    let params = pixel_params::pixel_params((&im).into(), &converted).unwrap();
+    assert_eq!(params.get(pixel_params::slot::NEGATIVE)[0], 1.);
+    let rendered = rendered_fixture(&[[200, 120, 80], [20, 10, 5]]);
+    let mut r = Recipe::for_rendered(&rendered.metadata);
+    assert!(pixel_params::pixel_params((&rendered).into(), &r).is_some());
+    r.negative = converted.negative;
+    assert!(pixel_params::pixel_params((&rendered).into(), &r).is_none());
+}
+/// The GPU port renders a converted negative as the CPU does, as a print: without the
+/// profile's tone curve or the default black, and with the shoulder above white; a
+/// photo keeps both and gets no shoulder.
+#[test]
+fn the_gpu_port_renders_a_converted_negative_as_a_print() {
+    use crate::develop::negative::synthetic::COLOUR;
+    use crate::model::negative::FilmType;
+    let positive = grey_scale();
+    let negative = COLOUR.scanned(&positive);
+    let [_, profile] = profiles_of(&positive);
+    let photo = Recipe {
+        profile,
+        ..Default::default()
+    };
+    let converted = Recipe {
+        negative: Some(COLOUR.conversion(FilmType::Colour)),
+        ..photo.clone()
+    };
+    let tone = photo.profile.as_ref().unwrap().gpu_tables(0.).tone.len() as f32;
+    let params = pixel_params::pixel_params((&positive).into(), &photo).unwrap();
+    assert_eq!(params.get(pixel_params::slot::TONE_COUNT), [tone]);
+    assert_eq!(params.get(pixel_params::slot::PROFILE_TONE), [1.]);
+    assert_eq!(params.get(pixel_params::slot::SCENE_KEYS)[2], 1.);
+    assert_eq!(params.get(pixel_params::slot::SCENE_PRINT), [0.; 2]);
+    let params = pixel_params::pixel_params((&negative).into(), &converted).unwrap();
+    // The curve's points stay in the parameters, so nothing that reads them finds an
+    // empty table; the profile stage leaves the curve out.
+    assert_eq!(params.get(pixel_params::slot::TONE_COUNT), [tone]);
+    assert_eq!(params.get(pixel_params::slot::PROFILE_TONE), [0.]);
+    assert_eq!(params.get(pixel_params::slot::SCENE_KEYS)[2], 0.);
+    assert_eq!(params.get(pixel_params::slot::SCENE_DEFAULT_BLACK), [-1.]);
+    let [knee, curvature] = params.get(pixel_params::slot::SCENE_PRINT) else {
+        unreachable!()
+    };
+    assert_eq!(*knee, crate::develop::scene_tone::print::KNEE);
+    assert!(*curvature > 0., "{curvature}");
 }

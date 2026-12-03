@@ -63,11 +63,40 @@ CREATE TABLE IF NOT EXISTS collection_photos (
     position TEXT,
     PRIMARY KEY(collection,photo)
 );
+CREATE INDEX IF NOT EXISTS collection_photos_photo ON collection_photos(photo);
+
+-- A collection's sort, as Lightroom's sortType and sortDirection strings.
+-- A row is only written when a sort is chosen (or imported), so a missing
+-- one means "never chosen".
+CREATE TABLE IF NOT EXISTS collection_options (
+    collection INTEGER PRIMARY KEY REFERENCES collections(id),
+    sort TEXT NOT NULL,
+    direction TEXT NOT NULL
+);
+
+-- A smart collection's rules: `rules` in RAWmakase's JSON form of version
+-- `format` (JSON null when they could not be read), and `lightroom` the text
+-- Lightroom had, kept verbatim when imported.
+CREATE TABLE IF NOT EXISTS smart_collection_rules (
+    collection INTEGER PRIMARY KEY REFERENCES collections(id),
+    rules TEXT NOT NULL,
+    format INTEGER NOT NULL,
+    lightroom TEXT
+);
 
 CREATE TABLE IF NOT EXISTS keywords (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     parent INTEGER
+);
+
+-- A keyword's synonyms, as Lightroom keeps them; smart collections'
+-- keyword rules match them. `meta.keyword_synonyms` says whether they are
+-- known.
+CREATE TABLE IF NOT EXISTS keyword_synonyms (
+    keyword INTEGER NOT NULL REFERENCES keywords(id),
+    name TEXT NOT NULL,
+    PRIMARY KEY(keyword, name)
 );
 
 CREATE TABLE IF NOT EXISTS photo_keywords (
@@ -123,6 +152,15 @@ CREATE TABLE IF NOT EXISTS bitmaps (
     data BLOB NOT NULL
 );
 
+-- Camera profiles, Lensfun calibrations and looks' Lightroom settings stored once
+-- and named by content from saved recipes (see `storage::recipe_assets`); `data` is
+-- the zlib-compressed canonical JSON. Format 7 and later.
+CREATE TABLE IF NOT EXISTS recipe_assets (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    data BLOB NOT NULL
+);
+
 -- Camera settings and size of a photo, from the Lightroom catalog it came from
 -- or read from its file; a row of NULLs records a file that had none.
 CREATE TABLE IF NOT EXISTS photo_info (
@@ -149,6 +187,20 @@ CREATE TABLE IF NOT EXISTS photo_checksums (
 );
 CREATE INDEX IF NOT EXISTS photo_checksums_quick ON photo_checksums(size, quick_hash);
 
+-- Each master photo's editable preview (docs/editable-previews.md): a reduced
+-- copy of its original, built while the original was online, which Develop
+-- edits the photo from while it is offline. Virtual copies share their
+-- master's. The file is RAWmakase's own, in the catalog's copies folder;
+-- the catalog records it and never decodes it.
+CREATE TABLE IF NOT EXISTS editable_previews (
+    photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE, -- the master
+    file TEXT NOT NULL,            -- file name in the catalog's copies folder
+    format TEXT NOT NULL,          -- 'rawmakase-dng-1'; an importer adds its own
+    original TEXT NOT NULL,        -- the original's Identity JSON, as recorded
+    out_of_date INTEGER NOT NULL DEFAULT 0,
+    built_at TEXT NOT NULL
+);
+
 -- Where the photo falls in its camera's sequences (see `sequences`), read
 -- from the master's file in the background: a burst id, or a frame number
 -- (0 for a single shot); a row of NULLs records a file that said nothing.
@@ -164,23 +216,47 @@ CREATE TABLE IF NOT EXISTS photo_sequences (
     version INTEGER NOT NULL
 );
 
--- Which Add Photo Folder or Synchronize added each photo; Previous Import is
--- the newest batch.
+-- Which Add Photo Folder, Synchronize, Import Photos or Import from Another
+-- Catalog added each photo; Previous Import is the newest batch.
 CREATE TABLE IF NOT EXISTS import_batches (
     id INTEGER PRIMARY KEY,
     at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    kind TEXT NOT NULL            -- 'add' or 'sync'
+    kind TEXT NOT NULL            -- 'add', 'sync', 'copy' or 'catalog'
 );
 CREATE TABLE IF NOT EXISTS photo_imports (
     photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
     batch INTEGER NOT NULL REFERENCES import_batches(id)
 );
+CREATE INDEX IF NOT EXISTS photo_imports_batch ON photo_imports(batch);
 -- Batches added with Stack Camera Bursts on, whose bursts are not stacked
 -- yet: a row goes in the transaction that stacks them. `seconds` is the
 -- longest gap between frames a camera didn't number (continuous drive).
 CREATE TABLE IF NOT EXISTS import_burst_stacks (
     batch INTEGER PRIMARY KEY REFERENCES import_batches(id) ON DELETE CASCADE,
     seconds REAL NOT NULL
+);
+
+-- What a master photo was when it entered the catalog, for Import Photos'
+-- suspected duplicates and the Original filename token: its file's name then,
+-- its size and the capture time its file's EXIF gives. Written with the
+-- photo; `exif_captured` is filled in by the background read of capture times
+-- (`exif_read` 0 until read; 1 with a NULL `exif_captured` when the file has
+-- none). Kept apart from `photos.captured`, which the user and XMP may set.
+-- Photos added by releases before it have no row.
+CREATE TABLE IF NOT EXISTS photo_import_facts (
+    photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    original_name TEXT NOT NULL,
+    exif_captured TEXT,
+    size INTEGER,
+    exif_read INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS photo_import_facts_exif_read ON photo_import_facts(exif_read, photo);
+
+-- Numbers the catalog hands out once, by name: `import_number`, the last
+-- Import # an Import Photos run took.
+CREATE TABLE IF NOT EXISTS catalog_counters (
+    name TEXT PRIMARY KEY,
+    value INTEGER NOT NULL
 );
 
 -- Facts about the catalog itself, by name.
@@ -192,7 +268,8 @@ CREATE TABLE IF NOT EXISTS meta (
 -- Descriptive metadata set in RAWmakase or imported, per photo: a virtual copy
 -- keeps its own rows, never its master's. A field with no row is the file's
 -- own. Rows go with their photo, also when a release that does not know these
--- tables removes it, so a later photo reusing the id inherits nothing.
+-- tables removes it, so a photo an older release gives the id to inherits
+-- nothing (this release never gives a photo's id out again: `photo_id_high`).
 
 -- Whether a field (title, caption, creator, copyright) is set or cleared.
 CREATE TABLE IF NOT EXISTS photo_fields (
@@ -241,6 +318,14 @@ CREATE TABLE IF NOT EXISTS photo_location (
     cleared INTEGER NOT NULL DEFAULT 0
 );
 
+-- A photo's note: text for the photographer, kept in the catalog only and
+-- never written to an exported file or a sidecar. A virtual copy has its own.
+-- No row when there is none.
+CREATE TABLE IF NOT EXISTS photo_notes (
+    photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    text TEXT NOT NULL
+);
+
 -- Keywords are looked up by parent and name; not unique, as Lightroom
 -- catalogs can hold duplicates.
 CREATE INDEX IF NOT EXISTS keywords_parent_name ON keywords(parent, name);
@@ -252,6 +337,14 @@ CREATE TABLE IF NOT EXISTS keyword_export (
     keyword INTEGER PRIMARY KEY REFERENCES keywords(id) ON DELETE CASCADE,
     include INTEGER NOT NULL,
     parents INTEGER NOT NULL
+);
+
+-- When a keyword was last given to a photo by hand, as Lightroom's
+-- `lastApplied`: a number that grows with each, so Recent Keywords lists the
+-- latest. New without a format change; older releases ignore it.
+CREATE TABLE IF NOT EXISTS keyword_applied (
+    keyword INTEGER PRIMARY KEY REFERENCES keywords(id) ON DELETE CASCADE,
+    applied INTEGER NOT NULL
 );
 
 -- Where each computer finds the catalog's folders (see `locations`). The
@@ -360,3 +453,27 @@ CREATE TABLE IF NOT EXISTS stack_photos (
     position INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS stack_photos_stack ON stack_photos(stack);
+
+-- A photo's own id, for extensions and other catalogs (`PhotoUuid`): a
+-- random UUID made once for it (a virtual copy gets its own), lowercase and
+-- hyphenated, never changed or given to another photo, where a release that
+-- ignores `photo_id_high` may give a removed photo's `photos.id` to another. It stays with its row, as the
+-- edit does: Set Copy as Master moves none. Copies of a catalog file share
+-- them. Photos a release before it adds have none until the next open
+-- gives them theirs; the row goes with its photo in every release.
+CREATE TABLE IF NOT EXISTS photo_uuids (
+    photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    uuid TEXT NOT NULL UNIQUE
+);
+
+-- Master photos whose metadata changed while automatic XMP sidecar writing
+-- is enabled, waiting to be written to disk. `seq` comes from the monotonic
+-- `sidecar_seq` counter in `catalog_counters` and is never reused, so a
+-- compare-and-swap delete never drops a newer edit. `fields` is a bitmask
+-- of changed field groups (`SidecarFields`), OR-ed on conflict so automatic
+-- writes patch only fields changed in RAWmakase.
+CREATE TABLE IF NOT EXISTS sidecar_pending (
+    photo INTEGER PRIMARY KEY REFERENCES photos(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    fields INTEGER NOT NULL
+);

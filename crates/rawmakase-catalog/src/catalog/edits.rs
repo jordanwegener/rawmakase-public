@@ -3,27 +3,49 @@
 use super::db::{Reads, Write, sql};
 use super::value::row;
 use super::{Catalog, PhotoId};
-use crate::edits::{SavedEdit, local_edits};
+use crate::edits::{Original, SavedEdit, local_edits};
+use crate::storage::Identity;
 use crate::{export_settings::ExportOptions, model::recipe::Recipe};
 use anyhow::{Context, Result};
-use std::path::Path;
 
 /// One photo's change for [`Catalog::change_edits`].
 pub enum EditChange<'a, 'b> {
     Save(&'b EditToSave<'a>),
-    Clear { id: PhotoId },
+    Clear(EditToClear<'a>),
+}
+
+/// One photo's edit to clear, checked as a save is: refused when `original`
+/// can't be read or is no longer the photo `source` names, or when its stored
+/// edit was saved for another photo, so a clear never removes a protected edit.
+#[derive(Clone, Copy)]
+pub struct EditToClear<'a> {
+    pub id: PhotoId,
+    /// The photo's original, as for [`EditToSave::original`].
+    pub original: Original<'a>,
+    /// The file the clear is meant for: for a Sync's Undo, the file the Sync
+    /// read before writing its settings.
+    pub source: &'a Identity,
 }
 
 /// One photo's edit for [`Catalog::save_edits`].
 pub struct EditToSave<'a> {
     pub id: PhotoId,
-    pub path: &'a Path,
+    /// The photo's original: its file, read when the edit is checked, and for a
+    /// photo opened from its editable preview, the identity recorded for that
+    /// preview, which stands in for the file only while nothing is at its path.
+    pub original: Original<'a>,
+    /// The file the edit was made for, as read when its photo was opened or its
+    /// settings read: a save to an original that is no longer the same photo
+    /// ([`Identity::same_photo`]) is refused, even with no saved edit there to
+    /// protect.
+    pub source: &'a Identity,
     pub recipe: &'a Recipe,
     pub export: &'a ExportOptions,
     pub history: super::HistoryUpdate<'a>,
 }
 
 impl Catalog {
+    #[cfg(any(test, feature = "test-support"))]
     /// Stores `bitmap` once and returns the hash that refers to it.
     pub fn put_bitmap(&mut self, bitmap: &crate::storage::bitmaps::Bitmap) -> Result<String> {
         let hash = bitmap.hash();
@@ -39,17 +61,19 @@ impl Catalog {
         data.map(|d| crate::storage::bitmaps::Bitmap::decompress(&d))
             .transpose()
     }
-    pub fn save_edit(
+    pub fn save_edit<'a>(
         &mut self,
         id: PhotoId,
-        path: &Path,
+        original: impl Into<Original<'a>>,
+        source: &Identity,
         recipe: &Recipe,
         export: &ExportOptions,
         history: super::HistoryUpdate<'_>,
     ) -> Result<()> {
         self.save_edits(&[EditToSave {
             id,
-            path,
+            original: original.into(),
+            source,
             recipe,
             export,
             history,
@@ -70,48 +94,43 @@ impl Catalog {
             .collect::<Result<Vec<_>>>()?;
         // One time for the whole change, as a Sync to many photos is one edit.
         let edited_at = rawmakase_model::time::now_text();
-        let write = |w: &mut super::db::Write<'_>| {
+        self.db.write(|w| {
             for change in &checked {
                 super::edit_rows::write_edit(w, change, &edited_at)?;
             }
             Ok(())
-        };
-        // Saving a recipe upgrades an earlier catalog with the write, to the format
-        // for Lensfun lenses when the edit or any state of its History names one;
-        // clearing stores none.
-        if changes.iter().any(|c| matches!(c, EditChange::Save(_))) {
-            let recipes = changes.iter().flat_map(|c| match c {
-                EditChange::Save(e) => {
-                    let history = match e.history {
-                        super::HistoryUpdate::Replace(h) => Some(h),
-                        super::HistoryUpdate::Keep => None,
-                    };
-                    std::iter::once(e.recipe)
-                        .chain(history.map(|h| &h.origin))
-                        .chain(
-                            history
-                                .into_iter()
-                                .flat_map(|h| h.steps.iter().map(|s| &s.recipe)),
-                        )
-                        .collect::<Vec<_>>()
-                }
-                EditChange::Clear { .. } => Vec::new(),
-            });
-            self.write_recipes(super::format_upgrade::Stores::of(recipes), write)?;
-        } else {
-            self.db.write(write)?;
-        }
+        })?;
         checked.iter().for_each(|change| change.committed());
         Ok(())
+    }
+    /// Photo `id`'s file was saved again by another program (Edit In's
+    /// external editor): its saved edit, bound to the version `was` names, is
+    /// bound to the version `now` names, so it is neither protected nor
+    /// refused as an edit of another photo. An edit saved for another photo
+    /// stays bound to it. Whether an edit was bound again.
+    pub fn follow_rewritten_file(
+        &mut self,
+        id: PhotoId,
+        was: &Identity,
+        now: &Identity,
+    ) -> Result<bool> {
+        let refreshed = self
+            .db
+            .write(|w| super::edit_rows::refresh_identity(w, id, was, now))?;
+        Ok(refreshed == super::edit_rows::Refresh::Done)
     }
     /// The photo's spots and masks, saved apart from its recipe.
     fn local_edits(&self, id: PhotoId) -> Result<crate::model::recipe::LocalEdits> {
         local_edits(local_text(&self.db, id)?.as_deref())
     }
     /// The photo's saved RAWmakase edit, if it has one; an error when it can't be
-    /// read or its file changed since it was saved.
-    pub fn load_edit(&self, id: PhotoId, path: &Path) -> Result<Option<SavedEdit>> {
-        self.edit_record(id)?.saved(path)
+    /// read or its original ([`Original`]) changed since it was saved.
+    pub fn load_edit<'a>(
+        &self,
+        id: PhotoId,
+        original: impl Into<Original<'a>>,
+    ) -> Result<Option<SavedEdit>> {
+        self.edit_record(id)?.saved(original)
     }
     /// When each edited photo was last edited, as "YYYY-MM-DD HH:MM:SS"
     /// UTC: in RAWmakase, or else in Lightroom, whose history counts seconds
@@ -178,9 +197,11 @@ impl Catalog {
             &[&id],
         )
     }
-    /// The saved RAWmakase recipe (JSON, with its spots and masks) and Lightroom
-    /// develop text, if any.
-    pub fn edit_texts(&self, id: PhotoId) -> Result<(Option<String>, Option<String>)> {
+    /// The edit the photo's previews are rendered from: its saved RAWmakase
+    /// recipe with its spots and masks (read, or why it can't be), else its
+    /// Lightroom develop text. Unlike [`Catalog::load_edit`] the recipe is not
+    /// checked against its file.
+    pub fn preview_edit(&self, id: PhotoId) -> Result<PreviewEdit> {
         row! {
             struct Texts {
                 recipe: Option<String>,
@@ -191,16 +212,31 @@ impl Catalog {
             sql!("SELECT recipe, lightroom_develop FROM photos WHERE id=?"),
             &[&id],
         )?;
-        let local = self.local_edits(id)?;
-        let recipe = match texts.recipe {
-            Some(text) if !local.is_empty() => {
-                let recipe: Recipe = serde_json::from_str(&text)?;
-                Some(serde_json::to_string(&recipe.with_local(local))?)
-            }
-            other => other,
-        };
-        Ok((recipe, texts.lightroom))
+        Ok(match (texts.recipe, texts.lightroom) {
+            (Some(text), _) => PreviewEdit::Saved(
+                (|| -> Result<Box<Recipe>> {
+                    let recipe = crate::model::stored_recipe::from_text(
+                        &super::recipe_assets::ReadsSource(&self.db),
+                        &text,
+                    )?;
+                    Ok(Box::new(recipe.with_local(self.local_edits(id)?)))
+                })()
+                .map_err(|e| format!("{e:#}")),
+            ),
+            (None, Some(lightroom)) => PreviewEdit::Lightroom(lightroom),
+            (None, None) => PreviewEdit::None,
+        })
     }
+}
+
+/// What [`Catalog::preview_edit`] finds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PreviewEdit {
+    /// A saved RAWmakase recipe, with its spots and masks, or why it can't be read.
+    Saved(Result<Box<Recipe>, String>),
+    /// Lightroom develop settings from an imported catalog.
+    Lightroom(String),
+    None,
 }
 
 /// Stores a compressed bitmap under `hash`, in `w`'s transaction, unless

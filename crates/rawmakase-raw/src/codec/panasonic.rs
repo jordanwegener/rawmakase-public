@@ -5,16 +5,16 @@
 //! - Packed blocks hold ⌊128 / bits⌋ samples of `bits` bits, the block read as
 //!   a little-endian 128-bit number from its lowest bit up.
 //! - Delta blocks (raw format 4 and older) hold 14 samples, the block read
-//!   from its highest bit down. Pixels alternate between two colours. Before
+//!   from its highest bit down. Pixels alternate between two colors. Before
 //!   pixels 2, 5, 8 and 11 a 2-bit scale `s` sets the step `m` (1, 2, 4 or
-//!   16) of the next three. A colour's first pixel is a seed (8 high bits, 4
+//!   16) of the next three. A color's first pixel is a seed (8 high bits, 4
 //!   low bits); a zero high part of a seed before pixel 12 is a pixel of 0
-//!   without low bits, and the colour's next pixel is its seed instead. Every
-//!   later pixel is an 8-bit code `j` against the colour's last value `p`:
+//!   without low bits, and the color's next pixel is its seed instead. Every
+//!   later pixel is an 8-bit code `j` against the color's last value `p`:
 //!   `j = 0` keeps `p`; else `p + (j − 128)·m` when `s < 3` and `p ≥ 128·m`,
 //!   else `j·m + p mod m`.
 //! - Seeded delta blocks (raw format 6) are read from the highest bit down
-//!   too: two seeds of `bits` bits (one per colour), then groups of a 2-bit
+//!   too: two seeds of `bits` bits (one per color), then groups of a 2-bit
 //!   scale and three codes, as in delta blocks with the codes' midpoint `h`
 //!   for 128: 12-bit samples have four groups of 8-bit codes (14 samples),
 //!   14-bit samples three groups of 10-bit codes (11 samples, the last 4 bits
@@ -31,8 +31,8 @@
 //! Sources: our own measurements, comparing the decoded samples with
 //! LibRaw's recorded output on our test dataset.
 use crate::error::{Error, Result, corrupt};
+use rawmakase_cancel::Cancel;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const CHUNK: usize = 0x4000;
 const ROTATION: usize = 0x1ff8;
@@ -51,7 +51,7 @@ pub(crate) enum Block {
 
 impl Block {
     /// Samples per block.
-    pub fn per(self) -> usize {
+    pub(crate) fn per(self) -> usize {
         match self {
             Block::Packed { bits } => (128 / bits.clamp(1, 16)) as usize,
             Block::Delta => 14,
@@ -81,7 +81,7 @@ pub(crate) fn decode(
     rotated: bool,
     width: u32,
     height: u32,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Vec<u16>> {
     let n = crate::io::samples(width, height, 1)?;
     let need = usize::try_from(len(block, width, height)).map_err(|_| corrupt("RAW size"))?;
@@ -96,7 +96,7 @@ pub(crate) fn decode(
     out.par_chunks_mut(CHUNK / 16 * per)
         .enumerate()
         .try_for_each(|(c, out)| {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             let start = c * CHUNK;
@@ -126,7 +126,7 @@ pub(crate) fn decode(
 
 /// Decodes `width × height` 12-bit samples from the high bits of 16-bit
 /// little-endian words in `src`.
-pub(crate) fn words(src: &[u8], width: u32, height: u32, cancel: &AtomicBool) -> Result<Vec<u16>> {
+pub(crate) fn words(src: &[u8], width: u32, height: u32, cancel: Cancel<'_>) -> Result<Vec<u16>> {
     let n = crate::io::samples(width, height, 1)?;
     let (words, _) = src.as_chunks::<2>();
     let words = words
@@ -137,7 +137,7 @@ pub(crate) fn words(src: &[u8], width: u32, height: u32, cancel: &AtomicBool) ->
     out.par_chunks_mut(row * 64)
         .zip(words.par_chunks(row * 64))
         .try_for_each(|(out, words)| {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             for (o, w) in out.iter_mut().zip(words) {
@@ -241,6 +241,7 @@ fn seeded(block: &[u8; 16], bits: u32, out: &mut [u16]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     /// A block written from its highest bit down: (value, bits) fields.
     fn block_down(fields: &[(u32, u32)]) -> [u8; 16] {
@@ -264,7 +265,7 @@ mod tests {
         f.extend([(2, 2), (128, 8), (128, 8), (128, 8)]);
         let mut out = [0u16; 14];
         delta(&block_down(&f), &mut out);
-        // Worked by hand: colour a at even pixels, b at odd ones.
+        // Worked by hand: color a at even pixels, b at odd ones.
         let want = [
             0x123,
             0x456,
@@ -287,7 +288,7 @@ mod tests {
 
     #[test]
     fn a_zero_seed_is_a_dark_pixel_and_defers_the_seed() {
-        // Colour a's first seed is 0: pixel 0 is 0 and pixel 2 is its seed.
+        // Color a's first seed is 0: pixel 0 is 0 and pixel 2 is its seed.
         let f = [(0, 8), (0x45, 8), (0x6, 4), (0, 2), (0x12, 8), (0x3, 4)];
         let mut out = [0u16; 14];
         delta(&block_down(&f), &mut out);
@@ -339,26 +340,26 @@ mod tests {
             c.copy_from_slice(&(i as u16).to_le_bytes());
         }
         let block = Block::Packed { bits: 16 };
-        let out = decode(&src, block, true, 64, 128, &AtomicBool::new(false)).unwrap();
+        let out = decode(&src, block, true, 64, 128, Cancel::NEVER).unwrap();
         assert_eq!(out[0], (ROTATION / 2) as u16);
         assert_eq!(out[(CHUNK - ROTATION) / 2], 0);
-        let plain = decode(&src, block, false, 64, 128, &AtomicBool::new(false)).unwrap();
+        let plain = decode(&src, block, false, 64, 128, Cancel::NEVER).unwrap();
         assert_eq!(plain[5], 5);
     }
 
     #[test]
     fn words_hold_samples_in_their_high_bits() {
         let src = [0x30, 0x12, 0xf0, 0xff, 0x00];
-        let out = words(&src, 2, 1, &AtomicBool::new(false)).unwrap();
+        let out = words(&src, 2, 1, Cancel::NEVER).unwrap();
         assert_eq!(out, [0x123, 0xfff]);
-        assert!(words(&src, 3, 1, &AtomicBool::new(false)).is_err());
+        assert!(words(&src, 3, 1, Cancel::NEVER).is_err());
     }
 
     #[test]
     fn short_data_is_an_error() {
         let cancel = AtomicBool::new(false);
-        assert!(decode(&[0; 100], Block::Delta, true, 14, 10, &cancel).is_err());
-        assert!(decode(&[0; 160], Block::Delta, true, 14, 10, &cancel).is_ok());
-        assert!(decode(&[], Block::Delta, true, 0, 10, &cancel).is_err());
+        assert!(decode(&[0; 100], Block::Delta, true, 14, 10, Cancel::new(&cancel)).is_err());
+        assert!(decode(&[0; 160], Block::Delta, true, 14, 10, Cancel::new(&cancel)).is_ok());
+        assert!(decode(&[], Block::Delta, true, 0, 10, Cancel::new(&cancel)).is_err());
     }
 }

@@ -6,8 +6,9 @@ use super::grid::filter_caption;
 use super::selection::{Mark, Selection};
 use super::views::View;
 use super::{Action, Library, cell};
-use crate::app::design::{Tone, inset, radius, space, text};
-use crate::app::theme;
+use crate::app::develop::settings_transfer::{ButtonSize, TransferButtons, TransferClick};
+use crate::app::ui::design::{Tone, inset, radius, space, text};
+use crate::app::ui::theme;
 use crate::catalog::{Photo, PhotoId};
 use eframe::egui::{self, Color32, Vec2};
 
@@ -34,6 +35,8 @@ pub(crate) struct Outcome {
     pub pick: Option<Pick>,
     /// A rating, flag or label was changed from the strip.
     pub metadata_changed: bool,
+    /// Develop's Copy, Paste or Sync button was clicked.
+    pub transfer: Option<TransferClick>,
 }
 
 /// The strip's own state, beyond the scroll offset egui keeps.
@@ -90,7 +93,7 @@ impl Library {
     pub(crate) fn library_filmstrip(&mut self, ui: &mut egui::Ui) -> Action {
         self.prepare(ui.ctx());
         let active = self.selection.active;
-        match self.filmstrip_panel(ui, active, Module::Library).pick {
+        match self.filmstrip_panel(ui, active, Module::Library, None).pick {
             Some(pick) => self.filmstrip_pick(pick, ui.input(|i| i.modifiers)),
             None => Action::None,
         }
@@ -98,17 +101,18 @@ impl Library {
     /// The filmstrip's panel, at the bottom of the window. One panel and one
     /// scroll area serve every view, so the strip stays where it was when
     /// they change. `current` is the photo shown: Develop's, or the active
-    /// one.
+    /// one. Develop passes its Copy, Paste and Sync `buttons`.
     pub(crate) fn filmstrip_panel(
         &mut self,
         ui: &mut egui::Ui,
         current: Option<PhotoId>,
         module: Module,
+        buttons: Option<TransferButtons>,
     ) -> Outcome {
         egui::Panel::bottom(ID)
             .exact_size(HEIGHT)
             .frame(egui::Frame::new().fill(theme::palette(ui.ctx()).tone(Tone::BAR)))
-            .show(ui, |ui| self.filmstrip(ui, current, module))
+            .show(ui, |ui| self.filmstrip(ui, current, module, buttons))
             .inner
     }
     /// Whether the selection changed after the strip was drawn, as a click
@@ -148,6 +152,15 @@ impl Library {
     /// reaches them all, keeping the open photo active.
     pub(crate) fn develop_select_all(&mut self, open: Option<PhotoId>) {
         self.select_all();
+        self.keep_open(open);
+    }
+    /// Lightroom's Cmd+Alt+A in Develop's filmstrip: selects the shown picks, so
+    /// Sync reaches them, keeping the open photo active.
+    pub(crate) fn develop_select_flagged(&mut self, open: Option<PhotoId>) {
+        self.select_flagged();
+        self.keep_open(open);
+    }
+    fn keep_open(&mut self, open: Option<PhotoId>) {
         if let Some(open) = open {
             self.selection.selected.insert(open);
             self.selection.active = Some(open);
@@ -175,17 +188,20 @@ impl Library {
     }
     /// The photos in the current source, with `current` highlighted and,
     /// in the Library, the rest of the selection marked. With no photo
-    /// current the strip still shows them. Returns a photo chosen and
-    /// whether metadata changed.
+    /// current the strip still shows them. `buttons` lead the bar above it when
+    /// it has room. Returns a photo chosen, whether metadata changed and a button
+    /// clicked.
     pub(super) fn filmstrip(
         &mut self,
         ui: &mut egui::Ui,
         current: Option<PhotoId>,
         module: Module,
+        buttons: Option<TransferButtons>,
     ) -> Outcome {
         let palette = theme::palette(ui.ctx());
         let mut target = None;
         let mut changed = false;
+        let mut transfer = None;
         let library = module == Module::Library;
         if self.filmstrip_behind() {
             self.strip.drawn = (self.selection.clone(), self.shown_version);
@@ -194,7 +210,7 @@ impl Library {
         let position = current.and_then(|current| {
             self.visible
                 .iter()
-                .position(|i| self.session.photos[*i].id == current)
+                .position(|i| self.session.photos()[*i].id == current)
         });
         // The grid's edits cover its selection; elsewhere the photo shown.
         let whole_selection = library && self.view() == View::Grid;
@@ -204,7 +220,7 @@ impl Library {
         let side = if library {
             inset::BAR.left
         } else {
-            crate::app::workspace::PHOTO_MARGIN as i8
+            crate::app::shell::workspace::PHOTO_MARGIN as i8
         };
         egui::Frame::new()
             .inner_margin(egui::Margin::symmetric(side, space::XS as i8))
@@ -216,39 +232,75 @@ impl Library {
                 ui.allocate_ui_with_layout(
                     Vec2::new(
                         ui.available_width(),
-                        crate::app::photo_metadata::controls_height(ui),
+                        crate::app::library::photo_metadata::controls_height(ui),
                     ),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
-                        ui.label(
-                            egui::RichText::new(self.source_name())
-                                .size(text::SMALL)
-                                .color(palette.tone(Tone::SOFT)),
-                        );
+                        // Right-aligned by the width the controls took last frame, so
+                        // the row never runs past the window and widens the strip.
+                        let width_id = ui.id().with("controls-width");
+                        let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(250.);
+                        // Develop's buttons lead the row. Short of room, the captions
+                        // go first, then the buttons' labels, and last the buttons.
                         let selected = self.selection.selected.len();
-                        ui.label(filter_caption(
-                            &palette,
-                            &match position {
-                                Some(_) if selected > 1 => {
-                                    format!(
-                                        "{} of {} photos selected",
-                                        selected,
-                                        self.visible.len()
-                                    )
-                                }
-                                Some(at) => format!("{} of {} photos", at + 1, self.visible.len()),
-                                None => format!("{} photos", self.visible.len()),
-                            },
-                        ));
+                        let count = match position {
+                            Some(_) if selected > 1 => {
+                                format!("{} of {} photos selected", selected, self.visible.len())
+                            }
+                            Some(at) => format!("{} of {} photos", at + 1, self.visible.len()),
+                            None => format!("{} photos", self.visible.len()),
+                        };
+                        let filename = photo
+                            .as_ref()
+                            .map(|p| format!("{}{}", p.filename, cell::copy_suffix(p)));
+                        let source = self.source_name();
+                        // Measured from their text, whether they showed last frame or
+                        // not, so they come back once they fit.
+                        let captions = {
+                            let texts = [
+                                Some(source.as_str()),
+                                Some(count.as_str()),
+                                filename.as_deref(),
+                            ];
+                            let shown: Vec<f32> = texts
+                                .into_iter()
+                                .flatten()
+                                .map(|t| {
+                                    ui.painter()
+                                        .layout_no_wrap(
+                                            t.to_string(),
+                                            egui::FontId::proportional(text::SMALL),
+                                            egui::Color32::WHITE,
+                                        )
+                                        .size()
+                                        .x
+                                })
+                                .collect();
+                            let gaps = shown.len().saturating_sub(1) as f32;
+                            shown.iter().sum::<f32>() + gaps * ui.spacing().item_spacing.x
+                        };
+                        let (size, show_captions) = layout(
+                            ui,
+                            buttons,
+                            if photo.is_some() { width } else { 0. },
+                            captions,
+                        );
+                        if let (Some(buttons), Some(size)) = (buttons, size) {
+                            ui.scope(|ui| transfer = buttons.show(ui, size));
+                            ui.add_space(space::L);
+                        }
+                        if show_captions {
+                            ui.label(
+                                egui::RichText::new(source)
+                                    .size(text::SMALL)
+                                    .color(palette.tone(Tone::SOFT)),
+                            );
+                            ui.label(filter_caption(&palette, &count));
+                            if let Some(filename) = &filename {
+                                ui.label(filter_caption(&palette, filename));
+                            }
+                        }
                         if let Some(p) = &photo {
-                            ui.label(filter_caption(
-                                &palette,
-                                &format!("{}{}", p.filename, cell::copy_suffix(p)),
-                            ));
-                            // Right-aligned by the width the controls took last frame, so
-                            // the row never runs past the window and widens the strip.
-                            let width_id = ui.id().with("controls-width");
-                            let width = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(250.);
                             ui.add_space((ui.available_width() - width).max(space::M));
                             let start = ui.cursor().left();
                             changed = self.metadata_controls(ui, p.id, whole_selection);
@@ -316,7 +368,7 @@ impl Library {
                     redraw(ui.ctx(), "filmstrip scrolled past a shorter list");
                 }
                 for n in cells {
-                    let photo = self.session.photos[self.visible[n]].clone();
+                    let photo = self.session.photos()[self.visible[n]].clone();
                     let mark = if current == Some(photo.id) {
                         Mark::Active
                     } else if self.selection.selected.contains(&photo.id) {
@@ -339,6 +391,7 @@ impl Library {
         Outcome {
             pick: target,
             metadata_changed: changed,
+            transfer,
         }
     }
     /// One photo in the strip, with its menu. Returns a photo chosen and
@@ -394,24 +447,49 @@ impl Library {
             self.drag_source(ui, &response, photo);
         }
         let available = self.is_available(&photo.path);
-        let single = self.menu_single(photo.id, whole_selection);
+        let target = self.menu_target(photo.id, whole_selection);
         let stacks = self.filters.shows_stacks();
-        let menu = cell::photo_menu(&response, photo, available, single, module, stacks)
-            .or(badge_clicked.then_some(cell::PhotoAction::StackBadge));
+        let presence = cell::Presence {
+            available,
+            copy: self
+                .editable_preview(photo.id)
+                .is_some_and(|copy| !copy.out_of_date),
+        };
+        let collections = self.collection_tree();
+        let menu = cell::photo_menu(
+            &response,
+            photo,
+            presence,
+            target,
+            module,
+            stacks,
+            cell::MenuCollections {
+                tree: &collections,
+                photo: &self.photo_collections(photo.id),
+                remove_from: self.collection_removal(),
+                editors: &self.external_editors,
+            },
+        )
+        .or(badge_clicked.then_some(cell::PhotoAction::StackBadge));
         if let Some(menu) = menu {
             if matches!(menu, cell::PhotoAction::SetReference) {
                 return (Some(Pick::Reference(photo.id)), false);
             }
+            // These can change the photos shown, so the strip stops drawing
+            // the list it started with.
             let edited = matches!(
                 menu,
                 cell::PhotoAction::Edit(_)
                     | cell::PhotoAction::Stack(_)
                     | cell::PhotoAction::StackBadge
+                    | cell::PhotoAction::GoToCollection(_)
+                    | cell::PhotoAction::AddToCollection(_)
+                    | cell::PhotoAction::RemoveFromCollection
             );
             let develop = self.photo_action(ui.ctx(), photo, menu, whole_selection);
             return (develop.map(Pick::Develop), edited);
         }
-        let context = crate::app::widgets::context_clicked(&response);
+        let context = crate::app::ui::widgets::context_clicked(&response);
         let clicked = response
             .on_hover_text(format!("{}{}", photo.filename, cell::copy_suffix(photo)))
             .clicked();
@@ -442,6 +520,33 @@ impl Library {
     }
 }
 
+/// What Develop's buttons and the captions fit in the bar `ui` lays out, beside the
+/// metadata controls `controls` wide: the buttons with their labels and the
+/// captions `captions` wide; short of room the captions go, then the buttons'
+/// labels, and last the buttons themselves, when the captions come back. Returns
+/// the buttons' size, if they show, and whether the captions do.
+fn layout(
+    ui: &egui::Ui,
+    buttons: Option<TransferButtons>,
+    controls: f32,
+    captions: f32,
+) -> (Option<ButtonSize>, bool) {
+    let Some(buttons) = buttons else {
+        return (None, true);
+    };
+    let room = ui.available_width() - controls - space::M;
+    let labelled = buttons.width(ui, ButtonSize::Labelled) + space::L;
+    if room >= labelled + captions {
+        (Some(ButtonSize::Labelled), true)
+    } else if room >= labelled {
+        (Some(ButtonSize::Labelled), false)
+    } else if room >= buttons.width(ui, ButtonSize::Icons) + space::L {
+        (Some(ButtonSize::Icons), false)
+    } else {
+        (None, true)
+    }
+}
+
 /// A strip cell: the preview over a row for its flag and stars, tinted by
 /// its label, with the same cues as the grid. Returns where the preview is,
 /// or the space it will fill while there is none.
@@ -462,7 +567,7 @@ fn paint_cell(
         Mark::None if hovered => Tone::HOVER,
         Mark::None => Tone::FIELD,
     });
-    let fill = crate::app::photo_metadata::label_color(palette, &photo.label)
+    let fill = crate::app::library::photo_metadata::label_color(palette, &photo.label)
         .map_or(base, |label| {
             base.lerp_to_gamma(label, if mark == Mark::None { 0.25 } else { 0.35 })
         });
@@ -491,7 +596,7 @@ fn paint_cell(
     let y = cell.bottom() - strip / 2. - 2.;
     let mut x = cell.left() + 6.;
     if photo.flag != 0 {
-        crate::app::photo_metadata::flag_icon(
+        crate::app::library::photo_metadata::flag_icon(
             painter,
             palette,
             egui::pos2(x + 4., y),

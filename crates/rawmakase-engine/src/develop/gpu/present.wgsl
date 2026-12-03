@@ -70,7 +70,7 @@ fn sharpen(@builtin(global_invocation_id) id: vec3<u32>) {
     pixels[3u * i + 2u] = result.b;
 }
 
-// `effects::hash`: integer hash to [-1, 1].
+// `grain::hash`: integer hash to [-1, 1].
 fn hash(x: i32, y: i32, seed: u32) -> f32 {
     var v = (bitcast<u32>(x) * 0x9e3779b9u) ^ (bitcast<u32>(y) * 0x85ebca6bu) ^ seed;
     v ^= v >> 16u;
@@ -113,7 +113,7 @@ fn power(base: f32, exponent: f32) -> f32 {
     if base <= 0.0 { return 0.0; }
     return pow(base, exponent);
 }
-// `color_math::srgb_decode` and `srgb_encode`.
+// `rawmakase_model::color::srgb_decode` and `srgb_encode`.
 fn decode(v: f32) -> f32 {
     if v <= 0.04045 { return v / 12.92; }
     return pow((v + 0.055) / 1.055, 2.4);

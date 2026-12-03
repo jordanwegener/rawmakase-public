@@ -33,7 +33,7 @@ fn a7ii_native_neutral_matches_adobe_as_shot() {
         }
         let gains = p.white_balance(actual[0], actual[1], &m).unwrap();
         assert!(gains.iter().all(|v| (v - 1.).abs() < 0.0005));
-        let mut dng = m.clone();
+        let mut dng = m;
         dng.baseline_exposure = Some(0.35);
         dng.dng_neutral_calibration = Some(crate::camera_data::NeutralCalibration {
             gains: [1.01, 1., calibration_blue],
@@ -195,6 +195,31 @@ fn reference_tone_preserves_neutrals_and_channel_order() {
     assert!(color[0] > color[1] && color[1] > color[2]);
     assert!(color.iter().all(|v| v.is_finite()));
 }
+/// Without its tone curve a profile finishes as with a straight one: its look's table
+/// and curve, and what goes between them, stay.
+#[test]
+fn a_finish_without_the_tone_curve_keeps_the_look() {
+    let looked = CameraProfile::creative_for_test(&x100f());
+    let mut straight = looked.clone();
+    straight.tone = vec![[0., 0.], [1., 1.]];
+    let lift = |p: [f32; 3]| p.map(|v| v * 1.1);
+    for pro in [
+        [0.18; 3],
+        [0.3, 0.15, 0.05],
+        [0.9, 1.2, 0.4],
+        [0.02, 0.05, 0.6],
+    ] {
+        let (a, b) = (
+            looked.finish_without_tone(pro, lift),
+            straight.finish_with(pro, lift),
+        );
+        assert!((0..3).all(|c| (a[c] - b[c]).abs() < 1e-5), "{a:?} {b:?}");
+    }
+    assert_ne!(
+        looked.finish_without_tone([0.3, 0.15, 0.05], lift),
+        looked.finish_with([0.3, 0.15, 0.05], lift)
+    );
+}
 
 #[test]
 #[ignore = "Needs a published DCP; set RAWMAKASE_TEST_DCP"]
@@ -234,6 +259,127 @@ fn camera_matrix_default_keeps_neutrals_and_uses_dng_tone() {
     assert!(rgb.iter().all(|v| (v - 0.18).abs() < 0.001), "{rgb:?}");
     assert!(p.as_shot_white_balance(&m).is_some());
     assert!(CameraProfile::camera_matrix_default(&Metadata::default()).is_none());
+}
+
+#[test]
+fn white_balance_darkens_no_raw_channel() {
+    // At 2000 K red is the camera white's largest channel, at 50000 K blue.
+    let m = x100f();
+    let p = CameraProfile::camera_matrix_default(&m).unwrap();
+    for t in [2000., 5000., 50000.] {
+        let wb = p.white_balance(t, 0., &m).unwrap();
+        let least = (0..3).map(|c| wb[c] * m.wb[c]).fold(f32::MAX, f32::min);
+        assert!((least - 1.).abs() < 1e-4, "{t} K: {wb:?}");
+    }
+}
+
+#[test]
+fn camera_matrix_adapts_the_chosen_white_to_d50_by_bradford() {
+    // A color lit by the chosen white, white balanced, comes out as its XYZ adapted from
+    // that white to D50, as the DNG SDK renders a profile without forward matrices.
+    let m = x100f();
+    let p = CameraProfile::camera_matrix_default(&m).unwrap();
+    let cm = p.color1.unwrap();
+    let xyz = |[x, y]: [f32; 2]| [x / y, 1., (1. - x - y) / y];
+    let patch = [0.3, 0.2, 0.1];
+    for (t, tint) in [(3000., 0.), (6500., 20.), (12000., -50.)] {
+        let white = xyz(temperature::xy(t, tint));
+        let (camera, neutral) = (mul(cm, patch), mul(cm, white));
+        let balanced: [f32; 3] = std::array::from_fn(|c| camera[c] / neutral[c]);
+        let got = mul(p.camera_matrix_at(t, tint), balanced);
+        let adapt = crate::model::white_balance::map_white(white, xyz([0.3457, 0.3585]));
+        let want = mul(XYZ_TO_PRO, mul(adapt, patch));
+        assert!(
+            (0..3).all(|c| (got[c] - want[c]).abs() < 1e-3),
+            "{t} K: {got:?} {want:?}"
+        );
+    }
+}
+
+#[test]
+fn looks_and_saved_edits_keep_their_bases_white_adaptation() {
+    // A look composed on RAWmakase Standard (a .cube or Creative look takes the look's
+    // name), RAWmakase Color, a fitted Camera Look and a profile read back from a saved
+    // edit adapt the chosen white as their base does; a fitted look's grey tint stays
+    // in front of the adaptation.
+    let m = x100f();
+    let standard = open::standard(&m).unwrap();
+    let cube = "LUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n0.9 0.95 1\n";
+    let look = standard.with_cube_for_test(cube).unwrap();
+    assert_ne!(look.name, standard.name);
+    let fitted = fitted::with_look(&standard, &fitted::FittedLook::identity()).unwrap();
+    let saved: CameraProfile =
+        serde_json::from_str(&serde_json::to_string(&look).unwrap()).unwrap();
+    let gains = [1.02, 0.97, 1.01];
+    let tinted = fitted::with_grey_gains(&fitted, gains);
+    for (t, tint) in [(2800., 0.), (12000., -40.)] {
+        let base = standard.camera_matrix_at(t, tint);
+        assert_ne!(
+            base,
+            standard.camera_matrix(t),
+            "{t} K adapts its own white"
+        );
+        for p in [&look, &open::color(&m).unwrap(), &fitted, &saved] {
+            assert_eq!(p.camera_matrix_at(t, tint), base, "{} at {t} K", p.name);
+        }
+        // Linear ProPhoto grey from camera neutral, tinted by the grey gains.
+        let grey = |m: Matrix| mul(m, [1.; 3]);
+        let (want, got) = (grey(base), grey(tinted.camera_matrix_at(t, tint)));
+        for c in 0..3 {
+            assert!(
+                (got[c] / want[c] - gains[c]).abs() < 1e-4,
+                "{t} K: {got:?} {want:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[allow(clippy::approx_constant)] // Exact matrix coefficients, not mathematical constants.
+fn profiles_with_forward_matrices_keep_them_at_every_white() {
+    // A single-illuminant DCP's ForwardMatrix, from a published profile, beside the
+    // ColorMatrix it was made with.
+    let mut p = CameraProfile::camera_matrix_default(&x100f()).unwrap();
+    p.name = "RAWmakase Standard".into();
+    let forward = [
+        [0.7978, 0.1352, 0.0313],
+        [0.288, 0.7119, 0.0001],
+        [0., 0., 0.8251],
+    ];
+    (p.forward1, p.forward2) = (forward, forward);
+    for (t, tint) in [(2800., 0.), (6504., 0.), (12000., -40.)] {
+        assert_eq!(p.camera_matrix_at(t, tint), p.camera_matrix(t));
+    }
+}
+
+#[test]
+fn fitted_matrix_bases_and_their_looks_keep_their_forward_matrix() {
+    // A fitted matrix base derives its ColorMatrix from its forward matrix, so the
+    // ColorMatrix at D65 gives back that forward matrix: still a forward matrix of its
+    // own, kept at every white, under a look and from a saved edit.
+    let m = Metadata {
+        wb: [2., 1., 1.5],
+        ..x100f()
+    };
+    let forward = [
+        [0.7978, 0.1352, 0.0313],
+        [0.288, 0.7119, 0.0001],
+        [0., 0., 0.8251],
+    ];
+    let base = fitted::matrix_base(&m, forward).unwrap();
+    let look = fitted::with_look(&base, &fitted::FittedLook::identity()).unwrap();
+    let saved: CameraProfile =
+        serde_json::from_str(&serde_json::to_string(&look).unwrap()).unwrap();
+    for p in [&base, &look, &saved] {
+        for (t, tint) in [(3000., 0.), (12000., -40.)] {
+            assert_eq!(
+                p.camera_matrix_at(t, tint),
+                p.camera_matrix(t),
+                "{}",
+                p.name
+            );
+        }
+    }
 }
 
 #[test]
@@ -500,7 +646,7 @@ fn the_embedded_profile_renders_with_camera_raws_default_tone_curve() {
             [0.9, 0.2, 0.05],
             [1.0, 1.0, 1.0],
         ] {
-            // camera_color, as pixel.rs runs S1: the colour is linear ProPhoto as it is.
+            // camera_color, as pixel.rs runs S1: the color is linear ProPhoto as it is.
             let rgb = p.camera_color(v, p.camera_matrix(6500.), 6500.);
             let pro = mul(RGB_TO_PRO, rgb);
             for c in 0..3 {
@@ -543,4 +689,166 @@ fn linear_dng_analog_balance_scales_the_camera_neutral() {
     for c in 0..3 {
         assert!((a[c] - b[c]).abs() < 1e-4, "{a:?} {b:?}");
     }
+}
+
+/// A look whose curve is the identity applies no curve in HDR, as Camera Raw 18.7
+/// renders a `.cube` look's: light above four stops over white is not held at 16, as
+/// a curve that ends at white holds it.
+#[test]
+fn an_identity_look_curve_leaves_hdr_light_above_sixteen() {
+    let base = CameraProfile::camera_matrix_default(&x100f()).unwrap();
+    let identity = base
+        .clone()
+        .with_test_look(1, |_| 1., &[[0., 0.], [1., 1.]]);
+    assert_eq!(identity.hdr_look(), None);
+    let tone = identity.hdr_tone().unwrap();
+    let plain = base.finish_hdr([40.; 3], &tone, None);
+    let looked = identity.finish_hdr([40.; 3], &tone, identity.hdr_look().as_ref());
+    assert!(
+        looked
+            .iter()
+            .zip(plain)
+            .all(|(a, b)| (a - b).abs() < 1e-3 * b),
+        "{looked:?} {plain:?}"
+    );
+    assert!(looked.iter().all(|v| *v > 20.), "{looked:?}");
+    let lifting = base.with_test_look(1, |_| 1., &[[0., 0.], [0.5, 0.6], [1., 1.]]);
+    assert!(lifting.hdr_look().is_some());
+}
+
+/// An ordinary profile's sRGB-encoded look table renders in HDR as in SDR below white,
+/// and keeps light above it (Camera Raw 18.7's HDR render of the Leica D-Lux 7's Adobe
+/// Standard); an HDR profile's looks up the sRGB encoding of the overrange-encoded
+/// value (its render of Nikon's Camera Standard HDR on the Z5 II and Z50 II,
+/// docs/records/hdr-stage1-results.md#srgb-encoded-tables).
+#[test]
+fn srgb_encoded_tables_render_in_hdr() {
+    let profile = CameraProfile::camera_matrix_default(&x100f())
+        .unwrap()
+        .with_test_srgb_look();
+    let tone = profile.hdr_tone().unwrap();
+    let below = [0.2, 0.15, 0.1];
+    let hdr = profile.finish_hdr(below, &tone, None);
+    assert!(hdr.iter().all(|v| v.is_finite() && *v > 0.), "{hdr:?}");
+    let bright = profile.finish_hdr([6., 5., 4.], &tone, None);
+    assert!(
+        bright.iter().all(|v| v.is_finite() && *v > 2.),
+        "{bright:?}"
+    );
+    let hdr = profile.as_hdr_for_test();
+    let tone = hdr.hdr_tone().unwrap();
+    let plain = CameraProfile {
+        look: None,
+        ..hdr.clone()
+    };
+    for p in [below, [6., 5., 4.]] {
+        let table = hdr.look.as_ref().unwrap();
+        // The table's own lookup (of the sRGB-encoded value) on the overrange encoding,
+        // then the rest of the finish.
+        let looked = table
+            .apply(p.map(overrange::encode), None, 0.)
+            .map(overrange::decode);
+        let expected = plain.finish_hdr(looked, &tone, None);
+        let got = hdr.finish_hdr(p, &tone, None);
+        assert!(
+            got.iter()
+                .zip(expected)
+                .all(|(a, b)| (a - b).abs() <= 1e-4 * b.abs().max(1.)),
+            "{p:?}: {got:?} {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn profile_table_clamps_negative_channels_before_hue_conversion() {
+    let profile = CameraProfile::camera_matrix_default(&x100f())
+        .unwrap()
+        .with_test_srgb_look();
+    let table = profile.look.as_ref().unwrap();
+    for p in [
+        [-0.08, 0.04, 0.01],
+        [0.05, -0.03, 0.02],
+        [0.02, 0.01, -0.06],
+        [-0.05, -0.02, -0.01],
+    ] {
+        let got = table.apply(p, None, 0.);
+        let want = table.apply(p.map(|v| v.max(0.)), None, 0.);
+        assert_eq!(got, want, "{p:?}");
+        assert!(got.iter().all(|v| v.is_finite() && *v >= 0.), "{got:?}");
+    }
+}
+
+#[test]
+fn default_tone_inv_at_inverts_default_tone_at() {
+    assert_eq!(default_tone_inv_at(0.), 0.);
+    assert_eq!(default_tone_inv_at(1.), 1.);
+    assert_eq!(default_tone_inv_at(-0.5), 0.);
+    assert_eq!(default_tone_inv_at(1.5), 1.);
+    assert_eq!(default_tone_inv_at(f32::NAN), 0.);
+    for i in 0..=2048 {
+        let x = i as f32 / 2048.;
+        let y = default_tone_at(x);
+        let back = default_tone_inv_at(y);
+        assert!((back - x).abs() <= 1e-5, "{x} -> {y} -> {back}");
+        let y2 = default_tone_at(back);
+        assert!((y2 - y).abs() <= 1e-6, "{y} -> {back} -> {y2}");
+    }
+}
+
+#[test]
+fn pv2012_tone_is_permutation_symmetric_clamps_before_mid_and_inverts_exactly() {
+    // Linear curve is the exact identity.
+    for p in [[0.8, 0.35, 0.05], [0.1, 0.9, 0.4], [0.5, 0.5, 0.5]] {
+        let got = pv2012_tone(p, |x| x);
+        for c in 0..3 {
+            assert!((got[c] - p[c]).abs() < 1e-6, "{p:?} -> {got:?}");
+        }
+    }
+    // Exact channel permutation symmetry and hue-ratio preservation.
+    let base = [0.78_f32, 0.27, 0.04];
+    let ref_out = pv2012_tone(base, default_tone_at);
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for perm in perms {
+        let q = [base[perm[0]], base[perm[1]], base[perm[2]]];
+        let out = pv2012_tone(q, default_tone_at);
+        for c in 0..3 {
+            assert!(
+                (out[c] - ref_out[perm[c]]).abs() < 1e-6,
+                "perm {perm:?}: {out:?} vs {ref_out:?}"
+            );
+        }
+        // Round-trip inversion with default_tone_inv_at.
+        let back = pv2012_tone(out, default_tone_inv_at);
+        for c in 0..3 {
+            assert!(
+                (back[c] - q[c]).abs() < 2e-5,
+                "{q:?} -> {out:?} -> {back:?}"
+            );
+        }
+    }
+    // Clamping order: extreme corner where unclamped o_lo < 0 clamps o_lo to 0 before mid.
+    let corner = [1.0_f32, 0.28125, 0.0];
+    let inv = pv2012_tone(corner, default_tone_inv_at);
+    assert_eq!(inv[2], 0.);
+    assert!((inv[1] - 0.28125 * inv[0]).abs() < 1e-6, "{inv:?}");
+    // Embedded profile finish_rendered matches pv2012_tone followed by PRO_TO_RGB,
+    // while finish stays on DNG RGBTone.
+    let embedded = CameraProfile::embedded(&Metadata::default());
+    let via_finish_rendered = embedded.finish_rendered(base);
+    let via_pv2012 = mul(PRO_TO_RGB, pv2012_tone(base, default_tone_at));
+    for c in 0..3 {
+        assert!((via_finish_rendered[c] - via_pv2012[c]).abs() < 1e-6);
+    }
+    let via_raw_finish = embedded.finish(base);
+    assert!(
+        (0..3).any(|c| (via_raw_finish[c] - via_finish_rendered[c]).abs() > 1e-3),
+        "finish_rendered should differ from DNG RGBTone finish on saturated input"
+    );
 }

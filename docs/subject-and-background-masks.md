@@ -15,7 +15,7 @@ either selection with Add/Subtract brushes and intersect it with existing ranges
 or gradients. Saved results work offline without a model or inference runtime.
 
 Ship this complete workflow first. Implementing all the work in
-[the preliminary research](retouching-and-ai.md) would not simplify it: removal,
+the preliminary research (never committed) would not simplify it: removal,
 depth, denoise and tagging each need different models, saved representations and
 rendering contracts. Share the raster and inference foundations, then extend them
 in the order described at the end of this plan.
@@ -46,8 +46,8 @@ split and catalog-only editing:
 | `crates/rawmakase-model/src/storage/bitmaps.rs` | Bounded compressed rasters; two FNV hashes form the content ID | Checked arithmetic, validated mask format and immutable decoded assets |
 | `crates/rawmakase-catalog/src/catalog/edits.rs` | Bitmap insertion; retrieval is test-only | Production batch retrieval and asset-aware saves |
 | `crates/rawmakase-catalog/src/catalog/edit_rows.rs` | Authoritative edit/history writes | Save raster dependencies with references in one transaction |
-| `src/edit_session/mod.rs` | Edits, history and dirty state coordinated by session operations | Atomic installation of generated masks and their in-memory assets |
-| `src/app/mask_tool.rs` | Creation, composition, corrections, sliders, overlay | Generation controls and result application |
+| `crates/rawmakase-editing/src/lib.rs` | Edits, history and dirty state coordinated by session operations | Atomic installation of generated masks and their in-memory assets |
+| `src/app/develop/tools/mask_tool.rs` | Creation, composition, corrections, sliders, overlay | Generation controls and result application |
 | `src/app/task.rs`, `src/app/worker/latest.rs` | Cancellation, generations and bounded worker patterns | Dedicated inference lifecycle using these patterns |
 | `crates/rawmakase-export/src/export/job.rs` | Captured image and recipe for export | Capture referenced asset IDs and unsaved leases; resolve before rendering |
 
@@ -142,12 +142,12 @@ asset-aware job source is necessary for Library workers:
 | Path | Required behavior |
 | --- | --- |
 | Develop After/Before, fit/regions, overlay and Reference View | Resolve the particular displayed recipe, including historical Before states |
-| Library thumbnails and edited previews (`src/app/library/previews.rs`) | Carry catalog identity and captured IDs; never substitute Defaults on an asset error |
+| Library thumbnails and edited previews (`src/app/library/previews/`) | Carry catalog identity and captured IDs; never substitute Defaults on an asset error |
 | Library Loupe (`src/app/library/stage.rs`, `src/app/library/screen.rs`) | Preserve typed asset errors through source selection and rendering |
-| Build Standard/1:1 Previews (`src/app/preview_build.rs`) | Resolve captured saved assets and report per-photo failure without publishing an incomplete preview |
+| Build Standard/1:1 Previews (`src/app/library/preview_build.rs`) | Resolve captured saved assets and report per-photo failure without publishing an incomplete preview |
 | Snapshot/history restore | Install recipe/IDs and history synchronously; resolve render assets asynchronously under the new revision |
 | Foreground/queued export, command outputs and headless CLI | Capture recipe/IDs together, lease unsaved assets and fail before output publication on missing assets |
-| Masking color sampler (`src/app/mask_tool.rs::developed_lab`) | Continue clearing masks deliberately; pass an empty asset set and test absence of local-mask feedback |
+| Masking color sampler (`src/app/develop/tools/mask_tool.rs::developed_lab`) | Continue clearing masks deliberately; pass an empty asset set and test absence of local-mask feedback |
 
 An asset-free render entry point must reject a recipe with unresolved bitmap
 references. Share decoded bytes using budgeted `Arc` leases, not per-worker copies.
@@ -516,22 +516,29 @@ identity, task generation, content-input epoch, canonical input key and a target
 guard. Do not use a
 bare component index as the identity of an asynchronous operation.
 
-For this release, use a session-owned monotonically increasing **mask structure
-epoch**, with indices valid only inside that epoch. Any component/group addition,
-deletion, duplication, reordering or shape replacement invalidates it; whole-recipe
-replacement, undo/redo and snapshot restore also invalidate it, even if resulting
-values equal earlier values. Enforce this in the session mutation boundary,
-including UI and command edits. Adjustment/name/visibility changes can remain
-valid and must survive completion. This avoids adding persistent IDs to all old
-masks solely for jobs; a future concurrent mask editor can introduce IDs with its
-own migration.
+A request names its mask by the mask's **identity in the edit session**
+(`MaskId`, given by `EditSession::mask_id` and found again with
+`EditSession::mask_index`), never by its index. History keeps the identity
+with every state, so it survives Undo, Redo, History clicks, renames and edits
+to the mask's components; a deleted mask, or one undone away, is gone, and a
+Duplicate's copy is another mask. The identity is session-only: no saved format
+holds it, so it needs no migration. A History read back with the edit gets
+its identities once, step by step, as the photo opens; masks that come
+without one of the session's (a preset, a stored snapshot, a paste, the
+program's undo log's copy from an earlier opening) take the identity of the
+mask they replace where they align with it, or a new one. The app's mask selection, the
+vectorscope's pin, a rename and a waiting shape name their mask the same way.
+Edits to other masks, their shapes included, leave a request alone; a request
+whose mask is gone is refused with "The masks changed".
 
 Before commit, check every captured guard, content-input epoch and resource limits.
-For an existing component, also verify its expected shape/content reference.
+For an existing component, also verify its expected shape/content reference: a
+component is named by its place in its mask, and the shape it had when asked.
 Commit onto the current recipe, changing only the intended component. A manual
 shape correction made during regeneration cancels that result rather than being
-overwritten. New group creation also captures the structure epoch. Duplicate
-clicks coalesce; old successes and failures cannot finish a newer task.
+overwritten. A new mask's request names no mask, and adds one wherever the
+masks are then, within the mask limit. Duplicate clicks coalesce; old successes
+and failures cannot finish a newer task.
 
 Every success, error, panic, cancellation and channel disconnection clears the
 owning busy state. Cancellation invalidates acceptance immediately and asks the
@@ -774,6 +781,18 @@ contract. Broader AI work remains independent of shipping Subject and Background
 
 ## Implementation notes
 
+Since phase 3 of the extensions plan (#965), Select Subject, Sky and Background
+are the bundled AI masks extension's (`extensions/ai-masks`,
+`rawmakase.ai-masks`): its program runs the models below, on this computer or
+on the [remote worker](remote-inference.md), installs their packs where the app
+always installed them, in this computer's local data folder
+(`<local data>/models/<id>-v<version>`, beside AI Denoise's; never a roaming or
+`RAWMAKASE_DATA_DIR` folder), so a pack installed before the extension is used
+where it is, and loads the ONNX Runtime the app bundles. The app renders the model input, keeps the coverage as a raster with
+the provenance masks always recorded (`subject`, `sky`), and renders and labels
+saved masks without the extension. Its Preferences page has **Remove downloaded
+models**, which replaced the drawer's Remove buttons.
+
 Built as one change, after trying candidates on real photographs. SAM 2 alone (what
 RapidRAW uses for subjects; its code in fact downloads SAM 1 ViT-B, with U²-Net for
 foreground and sky) draws crisp outlines but does not decide which object matters.
@@ -797,8 +816,9 @@ Deliberate differences from the plan above:
 - Rasters are resolved through one process-wide store with a catalog-backed loader,
   not a `MaskAssets` value passed into every job. Rendering fails on an unresolvable
   raster; opening a photo whose raster is missing protects the edit from saving.
-- The mask structure epoch is a fingerprint of the masks' structure plus the spots and
-  red eye, compared when a result arrives. Raster memory limits are the per-raster
+- A request's guard is its mask's identity in the edit session, a regenerated
+  component's shape, and a fingerprint of the spots and red eye, compared when a
+  result arrives. Raster memory limits are the per-raster
   limit and a 256 MB per-edit admission check, not process-wide leases.
 - Transfer of raster masks to another photo skips them with a note instead of
   rejecting the whole transfer; presets reject them. No Library-wide `EditSource`
@@ -827,6 +847,9 @@ Deliberate differences from the plan above:
   holes in others' bright clouds. The horizon cut the old
   outlines needed is gone: on the new model it only removed real sky behind what stands
   in front of it.
+- The **Upgrade catalog…** prompt described under persistence and compatibility shipped
+  in 0.2.2 and was removed once every catalog of an earlier format came to be upgraded
+  when it opens (format 7, see [catalogs](catalogs.md)): a catalog always keeps rasters.
 - The subject choice is measured on a handful of photographs, not on the plan's
   evaluation corpus; there is no faint-result threshold and no grow/shrink/feather.
   Selections run on the CPU by default; the plan's acceleration option arrived as the

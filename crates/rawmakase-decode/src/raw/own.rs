@@ -4,38 +4,129 @@
 //! development reads.
 use super::{Cfa, Header, Sensor};
 use anyhow::{Result, ensure};
-use rawmakase_raw::RawInfo;
+use rawmakase_cancel::Cancel;
+use rawmakase_raw::{RawInfo, SensorData};
+use rayon::prelude::*;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// A developed image: width, height and pixels.
 pub(super) type Developed = (u32, u32, Vec<[f32; 3]>);
 
+/// [`Own::bayer_red`]'s answer for an X-Trans mosaic, which AI Denoise takes another way
+/// (`Raw::packed_bayer`).
+pub(super) const XTRANS: &str = "X-Trans";
 pub(super) struct Own {
-    bytes: Arc<[u8]>,
+    bytes: Arc<Vec<u8>>,
     info: RawInfo,
+}
+
+std::thread_local! {
+    /// How many files this thread has read whole ([`whole_file_reads`]).
+    static WHOLE_FILE_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+/// How many RAW files the calling thread has read whole so far: for tests of
+/// the callers that want a file's header or embedded preview alone, which
+/// read it in pieces and must leave this as it was.
+#[doc(hidden)]
+pub fn whole_file_reads() -> u64 {
+    WHOLE_FILE_READS.get()
+}
+
+/// The file at `path`, read whole, as [`std::fs::read`] reads it (its errors
+/// too: a file too large for memory is an error, not an abort), and kept in
+/// the buffer it was read into. Copied into an `Arc<[u8]>` instead, a 130 MB
+/// RAW took 260 MB while it opened.
+fn read_whole(path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
+    let bytes = std::fs::read(path)?;
+    WHOLE_FILE_READS.set(WHOLE_FILE_READS.get() + 1);
+    Ok(Arc::new(bytes))
+}
+
+/// The decoders' error as the crates above this adapter type it: a cancelled
+/// decode as [`rawmakase_cancel::Cancelled`], a file the decoders don't read
+/// (not a RAW, or a variant of one they don't decode) as
+/// [`super::Unsupported`], both with the decoders' own wording, and the rest
+/// as it is.
+pub(super) fn typed(e: rawmakase_raw::Error) -> anyhow::Error {
+    match e {
+        rawmakase_raw::Error::Cancelled => {
+            anyhow::Error::new(rawmakase_cancel::Cancelled::new("Decoding cancelled"))
+        }
+        e @ (rawmakase_raw::Error::NotRaw | rawmakase_raw::Error::Unsupported(_)) => {
+            anyhow::Error::new(super::Unsupported::decoders(e))
+        }
+        e => e.into(),
+    }
 }
 
 impl Own {
     pub(super) fn open(path: &Path) -> Result<(Self, Header)> {
-        let bytes: Arc<[u8]> = std::fs::read(path)?.into();
-        let info = rawmakase_raw::open(&bytes)?;
+        let bytes = read_whole(path)?;
+        let info = rawmakase_raw::open(&bytes).map_err(typed)?;
         let header = header(&info);
         Ok((Self { bytes, info }, header))
     }
-    /// The colour space the maker notes give the camera's JPEGs.
+    /// The file at `path` read in pieces, its header alone
+    /// ([`rawmakase_raw::header_from_file`]): for its metadata, with no bytes
+    /// of the file kept, so decoding it fails rather than decoding zeros.
+    pub(super) fn open_header(path: &Path) -> Result<(Self, Header)> {
+        // Unbuffered: each piece is read whole, and a buffer would read past it.
+        let mut file = std::fs::File::open(path)?;
+        let partial = rawmakase_raw::header_from_file(&mut file)
+            .ok_or_else(|| anyhow::anyhow!("No header found without reading the whole file"))?;
+        let header = header(&partial.info);
+        Ok((
+            Self {
+                bytes: Arc::default(),
+                info: partial.info,
+            },
+            header,
+        ))
+    }
+    /// Lets go of the file's bytes once nothing more is read from them: what is
+    /// asked of the file afterwards fails, as for one opened by its header.
+    pub(super) fn release_file(&mut self) {
+        self.bytes = Arc::default();
+    }
+    /// The color space the maker notes, or the file's writer, give the
+    /// camera's JPEGs.
     pub(super) fn preview_space(&self) -> Option<super::MakerPreviewSpace> {
         self.info.preview_space.map(|s| match s {
             rawmakase_raw::PreviewSpace::Srgb => super::MakerPreviewSpace::Srgb,
             rawmakase_raw::PreviewSpace::AdobeRgb => super::MakerPreviewSpace::AdobeRgb,
         })
     }
+    /// Where the image is empty, from a DNG's transparency mask, over the
+    /// visible area development reads (see [`rawmakase_raw::transparency`]);
+    /// `None` for a file without one, or whose mask can't be read, which then
+    /// opens as before.
+    pub(super) fn coverage(&self) -> Option<rawmakase_model::camera_data::Coverage> {
+        let stored = rawmakase_raw::transparency(&self.info, &self.bytes, Cancel::NEVER)
+            .ok()
+            .flatten()?;
+        let [left, top] = self.info.margins.map(|v| v as usize);
+        let (w, h) = (self.info.width as usize, self.info.height as usize);
+        let stride = self.info.raw_width as usize;
+        let rows = stored.chunks(stride.max(1));
+        let values: Vec<u8> = rows
+            .skip(top)
+            .take(h)
+            .flat_map(|row| row.get(left..left + w).unwrap_or_default().iter().copied())
+            .collect();
+        rawmakase_model::camera_data::Coverage::new(w as u32, h as u32, values)
+    }
     pub(super) fn thumbnail(&self) -> Result<Vec<u8>> {
         Ok(rawmakase_raw::preview(&self.info, &self.bytes)?.to_vec())
     }
-    fn decode(&self, cancel: &AtomicBool) -> Result<rawmakase_raw::Sensor> {
-        let s = rawmakase_raw::decode(&self.info, &self.bytes, cancel)?;
+    pub(super) fn thumbnail_reaching(&self, edge: u32) -> Result<Vec<u8>> {
+        Ok(rawmakase_raw::preview_reaching(&self.info, &self.bytes, edge)?.to_vec())
+    }
+    pub(super) fn smaller_thumbnail_reaching(&self, edge: u32) -> Option<Vec<u8>> {
+        Some(rawmakase_raw::smaller_preview_reaching(&self.info, &self.bytes, edge)?.to_vec())
+    }
+    fn decode(&self, cancel: Cancel<'_>) -> Result<rawmakase_raw::Sensor> {
+        let s = rawmakase_raw::decode(&self.info, &self.bytes, cancel).map_err(typed)?;
         let [left, top, w, h] = s.area;
         ensure!(
             s.channels > 0
@@ -49,19 +140,24 @@ impl Own {
         );
         Ok(s)
     }
-    /// The sensor data as fingerprints describe it.
+    /// The sensor data as fingerprints describe it: the visible area's
+    /// samples hashed as little-endian bytes (two a sample, four for
+    /// floating-point ones).
     pub(super) fn sensor(&self) -> Result<Sensor> {
         use sha2::Digest;
-        let s = self.decode(&AtomicBool::new(false))?;
+        let s = self.decode(Cancel::NEVER)?;
         let channels = s.channels as usize;
         let [left, top, w, h] = s.area.map(|v| v as usize);
         let pitch = s.width as usize * channels;
         let mut hash = sha2::Sha256::new();
-        let mut bytes = Vec::with_capacity(w * channels * 2);
+        let mut bytes = Vec::with_capacity(w * channels * 4);
+        let row = |y: usize| y * pitch + left * channels..y * pitch + (left + w) * channels;
         for y in top..top + h {
-            let row = &s.data[y * pitch + left * channels..y * pitch + (left + w) * channels];
             bytes.clear();
-            bytes.extend(row.iter().flat_map(|v| v.to_le_bytes()));
+            match &s.data {
+                SensorData::U16(d) => bytes.extend(d[row(y)].iter().flat_map(|v| v.to_le_bytes())),
+                SensorData::F32(d) => bytes.extend(d[row(y)].iter().flat_map(|v| v.to_le_bytes())),
+            }
             hash.update(&bytes);
         }
         let pattern = match &self.info.cfa {
@@ -85,9 +181,15 @@ impl Own {
     /// The visible area of sensor data that is not a mosaic (small RAWs'
     /// RGB, linear raw DNGs), developed: each channel (raw − black) / (white − black), white
     /// balanced by `wb` unless the camera stored it balanced. A monochrome
-    /// DNG's one sample is every channel's, not white balanced. `None` for a
-    /// mosaic.
-    pub(super) fn rgb(&self, wb: [f32; 3], cancel: &AtomicBool) -> Result<Option<Developed>> {
+    /// DNG's one sample is every channel's, not white balanced. In the reduced
+    /// mode, an image larger than `beyond` pixels ([`super::halves`]) develops
+    /// at half size ([`crate::demosaic::halve`]). `None` for a mosaic.
+    pub(super) fn rgb(
+        &self,
+        wb: [f32; 3],
+        beyond: Option<u64>,
+        cancel: Cancel<'_>,
+    ) -> Result<Option<Developed>> {
         if self.info.cfa.is_some() {
             return Ok(None);
         }
@@ -101,9 +203,15 @@ impl Own {
             let [_, _, w, h] = s.area;
             let grey = visible(&s, |_, _| 0);
             // Nothing interpolates a monochrome sample, so it is clipped here.
+            let (w, h) = (w as usize, h as usize);
+            if super::halves(w, h, beyond) {
+                let (hw, hh, pixels) =
+                    crate::demosaic::halve(w, h, |x, y| [grey[y * w + x].max(0.); 3]);
+                return Ok(Some((hw as u32, hh as u32, pixels)));
+            }
             return Ok(Some((
-                w,
-                h,
+                w as u32,
+                h as u32,
                 grey.into_iter().map(|v| [v.max(0.); 3]).collect(),
             )));
         }
@@ -112,19 +220,78 @@ impl Own {
             "Sensor data that is neither a mosaic nor RGB"
         );
         let [left, top, w, h] = s.area.map(|v| v as usize);
-        let rows: Vec<&[u16]> = (top..top + h)
-            .map(|y| {
-                let start = (y * s.width as usize + left) * s.channels as usize;
-                &s.data[start..start + w * s.channels as usize]
-            })
-            .collect();
         let wb = if self.info.balanced { [1.; 3] } else { wb };
-        let pixels = super::develop_rgb(&rows, s.channels as usize, s.black, s.white, wb);
+        let channels = s.channels as usize;
+        if super::halves(w, h, beyond) {
+            let (hw, hh, pixels) = match &s.data {
+                SensorData::U16(d) => {
+                    let rows = visible_rows(d, &s, [left, top, w, h]);
+                    super::develop_rgb_half(&rows, channels, s.black, s.white, wb)
+                }
+                SensorData::F32(d) => {
+                    let rows = visible_rows(d, &s, [left, top, w, h]);
+                    super::develop_rgb_half(&rows, channels, s.black, s.white, wb)
+                }
+            };
+            return Ok(Some((hw as u32, hh as u32, pixels)));
+        }
+        let pixels = match &s.data {
+            SensorData::U16(d) => {
+                let rows = visible_rows(d, &s, [left, top, w, h]);
+                super::develop_rgb(&rows, channels, s.black, s.white, wb)
+            }
+            SensorData::F32(d) => {
+                let rows = visible_rows(d, &s, [left, top, w, h]);
+                super::develop_rgb(&rows, channels, s.black, s.white, wb)
+            }
+        };
         Ok(Some((w as u32, h as u32, pixels)))
+    }
+    /// Where red sits in the visible mosaic's 2 × 2 period (`[x, y]`), when AI Denoise's
+    /// model can take it: a Bayer mosaic of red, two greens and blue, not turned. The
+    /// reason otherwise, for the user.
+    pub(super) fn bayer_red(&self) -> Result<[usize; 2], &'static str> {
+        if self.info.monochrome {
+            return Err("AI Denoise needs a color sensor; this one is monochrome.");
+        }
+        let Some(cfa) = &self.info.cfa else {
+            return Err(
+                "AI Denoise works on the camera's mosaic; this file stores demosaiced RGB.",
+            );
+        };
+        if cfa.is_xtrans() {
+            return Err(XTRANS);
+        }
+        if self.info.super_ccd.is_some() {
+            return Err("AI Denoise does not support Super CCD sensors.");
+        }
+        let colour = |y: usize, x: usize| match cfa.color(y, x) {
+            3 => 1,
+            c => c,
+        };
+        let bayer = (0..cfa.rows.max(2))
+            .all(|y| (0..cfa.cols.max(2)).all(|x| colour(y, x) == colour(y % 2, x % 2)));
+        let count = |c: u8| {
+            (0..2)
+                .flat_map(|y| (0..2).map(move |x| (y, x)))
+                .filter(|&(y, x)| colour(y, x) == c)
+                .count()
+        };
+        if !bayer || count(0) != 1 || count(1) != 2 || count(2) != 1 {
+            return Err("AI Denoise supports Bayer sensors only; this mosaic is not one.");
+        }
+        let (y, x) = (0..2)
+            .flat_map(|y| (0..2).map(move |x| (y, x)))
+            .find(|&(y, x)| colour(y, x) == 0)
+            .unwrap_or_default();
+        if colour(1 - y, 1 - x) != 2 {
+            return Err("AI Denoise supports Bayer sensors only; this mosaic is not one.");
+        }
+        Ok([x, y])
     }
     /// The visible mosaic as development reads it: (raw − black) / (white −
     /// black), not white balanced; `None` when the file is not a mosaic.
-    pub(super) fn cfa(&self, cancel: &AtomicBool) -> Result<Option<Cfa>> {
+    pub(super) fn cfa(&self, cancel: Cancel<'_>) -> Result<Option<Cfa>> {
         let Some(cfa) = self.info.cfa.clone() else {
             return Ok(None);
         };
@@ -154,11 +321,24 @@ impl Own {
     }
 }
 
+/// The rows of the visible area `[left, top, width, height]` of `data`, the
+/// samples of `s`.
+fn visible_rows<'a, T>(data: &'a [T], s: &rawmakase_raw::Sensor, area: [usize; 4]) -> Vec<&'a [T]> {
+    let [left, top, w, h] = area;
+    let channels = s.channels as usize;
+    (top..top + h)
+        .map(|y| {
+            let start = (y * s.width as usize + left) * channels;
+            &data[start..start + w * channels]
+        })
+        .collect()
+}
+
 /// The visible area of one-sample sensor data `s` as development reads it:
 /// (raw − black) / (white − black), negative below black (noise is clipped only
 /// after demosaicing, where interpolated samples carry less of it), each sample's black that of
 /// channel `channel(y, x)` plus its position's in the black pattern.
-fn visible(s: &rawmakase_raw::Sensor, channel: impl Fn(usize, usize) -> usize) -> Vec<f32> {
+fn visible(s: &rawmakase_raw::Sensor, channel: impl Fn(usize, usize) -> usize + Sync) -> Vec<f32> {
     let [left, top, w, h] = s.area.map(|v| v as usize);
     let (rows, cols, ref values) = s.black_pattern;
     let pattern_black = |y: usize, x: usize| {
@@ -173,30 +353,44 @@ fn visible(s: &rawmakase_raw::Sensor, channel: impl Fn(usize, usize) -> usize) -
     };
     let white = s.white as f32;
     let mut data = vec![0f32; w * h];
-    for y in 0..h {
-        let src = &s.data[(y + top) * s.width as usize + left..][..w];
-        for (x, (dst, &v)) in data[y * w..(y + 1) * w].iter_mut().zip(src).enumerate() {
-            let mut black = s.black[channel(y, x)] as f32;
-            black += pattern_black(y, x) as f32;
-            *dst = (f32::from(v) - black) / (white - black).max(1.);
-        }
-    }
+    let level = |y: usize, x: usize, v: f32| {
+        let mut black = s.black[channel(y, x)] as f32;
+        black += pattern_black(y, x) as f32;
+        (v - black) / (white - black).max(1.)
+    };
+    data.par_chunks_mut(w.max(1))
+        .enumerate()
+        .for_each(|(y, row)| {
+            let at = (y + top) * s.width as usize + left;
+            match &s.data {
+                SensorData::U16(d) => {
+                    for (x, (dst, &v)) in row.iter_mut().zip(&d[at..at + w]).enumerate() {
+                        *dst = level(y, x, f32::from(v));
+                    }
+                }
+                SensorData::F32(d) => {
+                    for (x, (dst, &v)) in row.iter_mut().zip(&d[at..at + w]).enumerate() {
+                        *dst = level(y, x, v);
+                    }
+                }
+            }
+        });
     data
 }
 
 /// A Super CCD's stored mosaic `data` (`size` = stored width and height,
 /// filter `cfa`) turned by 45° into the mosaic it develops as: each stored
 /// pixel where `turn` places it, 0 outside the turned area. The turned
-/// pixels form a Bayer mosaic (checked: one colour per position of its 2 × 2
+/// pixels form a Bayer mosaic (checked: one color per position of its 2 × 2
 /// period).
 fn turned(
     turn: rawmakase_raw::SuperCcd,
     cfa: &rawmakase_raw::Cfa,
     data: &[f32],
     [w, h]: [usize; 2],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Cfa> {
-    ensure!(!cancel.load(Ordering::Relaxed), "Development cancelled");
+    cancel.check("Development cancelled")?;
     // Super CCD sensors are near square: the longer stored side at most
     // four times the shorter (the dataset's widest is three), so the turned
     // image is at most 2.25 times the stored area. Anything else is not a
@@ -215,11 +409,11 @@ fn turned(
     out.try_reserve_exact(tw * th)
         .map_err(|_| anyhow::anyhow!("Super CCD image too large to develop"))?;
     out.resize(tw * th, 0f32);
-    // The colour at each of the turned mosaic's 2 × 2 period's positions.
+    // The color at each of the turned mosaic's 2 × 2 period's positions.
     let mut period = [None; 4];
     for y in 0..h {
         if y % 256 == 0 {
-            ensure!(!cancel.load(Ordering::Relaxed), "Development cancelled");
+            cancel.check("Development cancelled")?;
         }
         for x in 0..w {
             if let Some([tx, ty]) = turn.position(y as u32, x as u32) {
@@ -257,7 +451,7 @@ fn turned(
     })
 }
 
-/// The header facts both decoders report, from `rawmakase-raw`'s.
+/// The decoder's header facts, from `rawmakase-raw`'s [`RawInfo`].
 fn header(i: &RawInfo) -> Header {
     // As shot, else daylight, relative to green; daylight at least 0.001.
     let mut wb: [f32; 3] = std::array::from_fn(|c| {
@@ -311,6 +505,7 @@ fn header(i: &RawInfo) -> Header {
         aperture: i.aperture,
         focal: i.focal,
         focal_35mm: i.focal_35mm,
+        focus_distance: i.focus_distance,
         wb,
         daylight_wb: daylight,
         presets,
@@ -320,6 +515,7 @@ fn header(i: &RawInfo) -> Header {
         camera_look: i.camera_look.clone(),
         lens: i.lens.clone(),
         lens_id: i.lens_id,
+        lens_info: i.lens_info,
         dng_version: i.dng_version,
         levels: i.levels,
         analog_balance: i.analog_balance,
@@ -344,7 +540,29 @@ fn matrix_source(s: rawmakase_raw::MatrixSource) -> rawmakase_model::camera_data
 
 #[cfg(test)]
 mod tests {
+    use rawmakase_cancel::Cancel;
     use std::sync::atomic::AtomicBool;
+
+    /// A file read whole is the file's bytes, whatever its size (an empty one
+    /// too), and counts as one whole read on the thread that read it; a file
+    /// that can't be read is an error and counts as none.
+    #[test]
+    fn a_file_read_whole_is_its_bytes_and_is_counted() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        for len in [0usize, 1, 4096, (1 << 20) + 3] {
+            let path = dir.path().join(format!("{len}.bin"));
+            let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &bytes)?;
+            let before = super::whole_file_reads();
+            let read = super::read_whole(&path)?;
+            assert_eq!(&read[..], &bytes[..], "{len} bytes");
+            assert_eq!(super::whole_file_reads(), before + 1);
+        }
+        let before = super::whole_file_reads();
+        assert!(super::read_whole(&dir.path().join("missing.bin")).is_err());
+        assert_eq!(super::whole_file_reads(), before);
+        Ok(())
+    }
 
     /// A tall Super CCD's 2 × 4 stored samples develop as a 4 × 3 diamond:
     /// each sample where the turn places it, 0 elsewhere, a Bayer period.
@@ -360,7 +578,7 @@ mod tests {
             colors: vec![0, 2, 1, 3, 2, 0, 3, 1],
         };
         let data: Vec<f32> = (1..=8).map(|v| v as f32 / 10.).collect();
-        let out = super::turned(turn, &cfa, &data, [2, 4], &AtomicBool::new(false)).unwrap();
+        let out = super::turned(turn, &cfa, &data, [2, 4], Cancel::NEVER).unwrap();
         assert_eq!([out.width, out.height], [4, 3]);
         // Row 0 runs up and right from (0, 1); row 1 one column on.
         let at = |x: usize, y: usize| out.data[y * 4 + x];
@@ -374,7 +592,7 @@ mod tests {
         period.sort();
         assert_eq!(period, [0, 1, 1, 2]);
         let cancelled = AtomicBool::new(true);
-        assert!(super::turned(turn, &cfa, &data, [2, 4], &cancelled).is_err());
+        assert!(super::turned(turn, &cfa, &data, [2, 4], Cancel::new(&cancelled)).is_err());
     }
 
     /// A RAF of the older layout: header, the records, then `data`.
@@ -471,7 +689,7 @@ mod tests {
         use crate::camera_data::{Decode, Demosaic};
         use crate::raw::Raw;
         // An X-Trans period, rows top first (0 red, 1 green, 2 blue); the
-        // XTransLayout record lists it last colour first.
+        // XTransLayout record lists it last color first.
         let period: [u8; 36] = [
             1, 1, 0, 1, 1, 2, //
             1, 1, 2, 1, 1, 0, //
@@ -499,7 +717,7 @@ mod tests {
         assert!(raw.metadata.xtrans);
         let wb = raw.metadata.wb;
         let own = &raw.own;
-        let mut cfa = own.cfa(&AtomicBool::new(false)).unwrap().unwrap();
+        let mut cfa = own.cfa(Cancel::NEVER).unwrap().unwrap();
         let n = crate::demosaic::PATTERN;
         for (i, v) in cfa.data.iter_mut().enumerate() {
             let (x, y) = (i % w as usize, i / w as usize);
@@ -514,11 +732,11 @@ mod tests {
         });
         let cancel = AtomicBool::new(false);
         let full = open()
-            .develop(Decode::Full(Demosaic::Rawmakase), &cancel)
+            .develop(Decode::Full(Demosaic::Rawmakase), Cancel::new(&cancel))
             .unwrap();
         assert_eq!([full.width, full.height], [w, h]);
         assert!(full.pixels == expected, "the full size is not X-Trans's");
-        let half = open().develop(Decode::Half, &cancel).unwrap();
+        let half = open().develop(Decode::Half, Cancel::new(&cancel)).unwrap();
         assert_eq!([half.width, half.height], [w / 2, h / 2]);
         for (k, got) in half.pixels.iter().enumerate() {
             let (i, j) = (k % (w as usize / 2), k / (w as usize / 2));
@@ -554,7 +772,7 @@ mod tests {
         assert_eq!([raw.metadata.width, raw.metadata.height], [32770, 32769]);
         let developed = raw.develop(
             crate::camera_data::Decode::Full(crate::camera_data::Demosaic::Rawmakase),
-            &AtomicBool::new(false),
+            Cancel::NEVER,
         );
         let error = format!("{:#}", developed.err().unwrap());
         assert!(error.contains("impossible shape"), "{error}");

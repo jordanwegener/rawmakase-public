@@ -100,7 +100,17 @@ def settings():
             ('exposure-1+whites+100', {'Exposure2012': '-1', 'Whites2012': '100'}, 100),
             ('shadows+50+highlights-50', {'Shadows2012': '50', 'Highlights2012': '-50'}, 50),
             ('contrast+50+blacks-50', {'Contrast2012': '50', 'Blacks2012': '-50'}, 50),
-            ('dehaze+40+clarity+40', {'Dehaze': '40', 'Clarity2012': '40'}, 40)]:
+            ('dehaze+40+clarity+40', {'Dehaze': '40', 'Clarity2012': '40'}, 40),
+            # Shadows with Highlights (the `pairs` sets): Camera Raw's render of the two is
+            # not the sum of each alone, so every sign combination is its own case; then
+            # unequal sliders, and the pair beside Whites and Blacks.
+            ('shadows+100+highlights-100', {'Shadows2012': '100', 'Highlights2012': '-100'}, 100),
+            ('shadows-100+highlights+100', {'Shadows2012': '-100', 'Highlights2012': '100'}, 100),
+            ('shadows+100+highlights+100', {'Shadows2012': '100', 'Highlights2012': '100'}, 100),
+            ('shadows-100+highlights-100', {'Shadows2012': '-100', 'Highlights2012': '-100'}, 100),
+            ('shadows+80+highlights-30', {'Shadows2012': '80', 'Highlights2012': '-30'}, 80),
+            ('shadows+60+highlights-60+whites+30+blacks-30',
+             {'Shadows2012': '60', 'Highlights2012': '-60', 'Whites2012': '30', 'Blacks2012': '-30'}, 60)]:
         out[name] = (s, 'Adobe Standard', magnitude, '')
     out['mask-exposure+shadows'] = ({}, 'Adobe Standard', 50, MASK)
     # The #354 report: Adobe Color.
@@ -609,19 +619,17 @@ def summarise(scores):
 # default, for any change) holds their median to the same 0.1; `switch` (the
 # scene tone engine's switch, docs/scene-tone-stage.md) asks tone settings far
 # from the default render to improve materially (rule 1) without a band more
-# than 3 L* off (rule 2). Colour families always take the regression rule, with
+# than 3 L* off (rule 2). Color families always take the regression rule, with
 # per-photo limits of their own: half the 90th percentile of the family's
 # per-photo ΔE00 in `main`'s baseline, between 1.0 and 2.0 (the tone limits).
-# The colour families' limits: half the 90th percentile of the
-# family's per-photo ΔE00 in `main`'s baseline, between 1.0 and 2.0 (the tone
-# rule's range). Derived with `color-limits` from main 418d0ca7's validation
+# Derived with `color-limits` from main 418d0ca7's validation
 # scores (Camera Raw 18.7, all three sources); frozen, change only with a reason.
 COLOR_LIMITS = {'color-wb': 1.9, 'color-vibrance': 2.0, 'color-mixer-skin': 1.4, 'color-mixer-sky': 2.0,
                 'color-mixer-foliage': 2.0, 'color-grading': 1.7}
 
 
 def color_family(set_name):
-    """The colour family a set belongs to (`color-wb-validation` -> `color-wb`), or None."""
+    """The color family a set belongs to (`color-wb-validation` -> `color-wb`), or None."""
     family = (set_name or '').rsplit('-', 1)[0]
     return family if family in COLOR_LIMITS else None
 

@@ -6,8 +6,8 @@ use crate::catalog::{Catalog, PhotoId, ReadChecksum};
 use crate::storage::{ChecksumRead, FileChecksum, Identity};
 use crate::{export_settings::ExportOptions, model::recipe::Recipe};
 use anyhow::Result;
+use rawmakase_cancel::Cancel;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 
 /// Distinct synthetic bytes, larger than the quick hash's three blocks.
 fn bytes(seed: u8) -> Vec<u8> {
@@ -106,7 +106,7 @@ impl Fixture {
         online: &dyn Fn(&Path) -> bool,
     ) -> Result<SyncPlan> {
         let inputs = self.cat.find_inputs(id, file)?;
-        find_on_disk(&inputs, online, &AtomicBool::new(false), &|_| {})
+        find_on_disk(&inputs, online, Cancel::NEVER, &|_| {})
     }
     fn apply(&mut self, plan: &SyncPlan, accepted: &Accepted) -> Result<Applied> {
         self.cat
@@ -124,6 +124,7 @@ impl Fixture {
         self.cat.save_edit(
             id,
             &path,
+            &crate::storage::Identity::read(&path)?,
             &recipe,
             &ExportOptions::default(),
             crate::catalog::HistoryUpdate::Keep,
@@ -199,6 +200,22 @@ fn a_verified_file_outside_every_root_relinks_into_a_new_root() -> Result<()> {
     Ok(())
 }
 
+/// Find on Disk stopped by its caller is a cancelled job, not a failure,
+/// and says what it said before it had a type.
+#[test]
+fn find_on_disk_stopped_is_cancelled() -> Result<()> {
+    let f = fixture()?;
+    let a = f.id("IMG_1001.dng");
+    let out = f.outside();
+    f.move_out("IMG_1001.dng", &out.join("IMG_1001.dng"))?;
+    let inputs = f.cat.find_inputs(a, &out.join("IMG_1001.dng"))?;
+    let stop = std::sync::atomic::AtomicBool::new(true);
+    let stopped = find_on_disk(&inputs, &|_| true, Cancel::new(&stop), &|_| {}).unwrap_err();
+    assert!(stopped.is::<rawmakase_cancel::Cancelled>(), "{stopped:#}");
+    assert_eq!(format!("{stopped:#}"), "Find on Disk stopped");
+    Ok(())
+}
+
 #[test]
 fn the_new_root_resolves_on_every_computer_and_in_older_releases() -> Result<()> {
     let mut f = fixture()?;
@@ -217,7 +234,10 @@ fn the_new_root_resolves_on_every_computer_and_in_older_releases() -> Result<()>
         let cat = Catalog::open_as(&catalog, &computer)?;
         Ok(cat.photos()?.into_iter().find(|p| p.id == a).unwrap().path)
     };
-    assert_eq!(path(&Computer::this().id)?, out.join("IMG_1001.dng"));
+    assert_eq!(
+        path(&crate::catalog::Opener::for_tests().computer.id)?,
+        out.join("IMG_1001.dng")
+    );
     // Where it was added, on a computer that has no location of it.
     assert_eq!(path("another")?, out.join("IMG_1001.dng"));
     // As an older release reads it.
@@ -359,8 +379,35 @@ fn the_picked_file_without_a_checksum_is_ticked_but_not_verified() -> Result<()>
     assert_eq!(plan.default_accepted().moves.len(), 1);
     f.apply(&plan, &plan.default_accepted())?;
     assert_eq!(f.path_of(a), out.join("IMG_1001.dng"));
-    // Its edit stays protected, as after a probable move.
-    assert!(f.cat.load_edit(a, &out.join("IMG_1001.dng")).is_err());
+    // Not verified, but the same photo (`Identity::same_photo`): its edit
+    // still applies.
+    assert!(f.cat.load_edit(a, &out.join("IMG_1001.dng"))?.is_some());
+    Ok(())
+}
+
+/// A photo found at another file than the one its editable preview was built
+/// from puts the copy out of date, in the move's own transaction; the same
+/// photo found keeps it. Neither has a checksum, so neither is verified.
+#[test]
+fn a_photo_found_as_another_file_puts_its_editable_preview_out_of_date() -> Result<()> {
+    let mut f = fixture()?;
+    let (a, b) = (f.id("IMG_1001.dng"), f.id("IMG_1002.dng"));
+    for id in [a, b] {
+        f.cat
+            .record_editable_preview(id, &Identity::read(&f.path_of(id))?)?;
+        f.sql("DELETE FROM photo_checksums WHERE photo=?", id)?;
+    }
+    let out = f.outside();
+    f.move_out("IMG_1001.dng", &out.join("IMG_1001.dng"))?;
+    std::fs::remove_file(f.lisbon("IMG_1002.dng"))?;
+    std::fs::write(out.join("IMG_1002.dng"), bytes(9))?;
+    for (id, name) in [(a, "IMG_1001.dng"), (b, "IMG_1002.dng")] {
+        let plan = f.find(id, &out.join(name))?;
+        f.apply(&plan, &plan.default_accepted())?;
+        assert_eq!(f.path_of(id), out.join(name));
+    }
+    assert!(!f.cat.editable_preview(a)?.unwrap().out_of_date);
+    assert!(f.cat.editable_preview(b)?.unwrap().out_of_date);
     Ok(())
 }
 

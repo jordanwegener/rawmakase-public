@@ -10,6 +10,7 @@
 //! against their last accepted renders.
 //!
 //! RAWMAKASE_BLESS=1 rewrites charts, snapshots and baselines instead of comparing.
+use rawmakase_cancel::Cancel;
 mod black_render;
 mod chart;
 mod dng;
@@ -28,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
 };
 
 pub fn corpus() -> PathBuf {
@@ -145,8 +146,9 @@ impl CaseLook {
     pub fn path(&self) -> PathBuf {
         corpus().join("looks").join(&self.file)
     }
-    /// The look's name and UUID, as a sidecar's `crs:Look` names it.
-    fn identity(&self) -> (String, String) {
+    /// The look's name, UUID and `ConvertToGrayscale`, as a sidecar's `crs:Look`
+    /// carries them.
+    fn identity(&self) -> (String, String, String) {
         let text = std::fs::read_to_string(self.path()).unwrap();
         let attribute = |key: &str| {
             let start = text
@@ -158,6 +160,7 @@ impl CaseLook {
         (
             attribute(r#"<rdf:li xml:lang="x-default">"#),
             attribute(r#"crs:UUID=""#),
+            attribute(r#"crs:ConvertToGrayscale=""#),
         )
     }
 }
@@ -186,9 +189,11 @@ impl Case {
         }
         xml += ">";
         if let Some(look) = &self.look {
-            let (name, uuid) = look.identity();
+            // With the look's own Treatment, which Camera Raw follows over the photo's
+            // (`camera-raw-charts.py` gives it all the look's settings).
+            let (name, uuid, grayscale) = look.identity();
             xml += &format!(
-                r#"<crs:Look><rdf:Description crs:Name="{name}" crs:Amount="{}" crs:UUID="{uuid}"/></crs:Look>"#,
+                r#"<crs:Look><rdf:Description crs:Name="{name}" crs:Amount="{}" crs:UUID="{uuid}"><crs:Parameters><rdf:Description crs:ConvertToGrayscale="{grayscale}"/></crs:Parameters></rdf:Description></crs:Look>"#,
                 look.amount
             );
         }
@@ -210,11 +215,11 @@ pub fn cases() -> Cases {
 
 pub fn develop(path: &Path) -> CameraImage {
     charts_ready();
-    rawmakase::photo::open(path)
+    rawmakase::photo::open(path, &rawmakase::photo::LensProfiles::none())
         .and_then(|r| {
             r.develop(
                 rawmakase::camera_data::Decode::full(Default::default()),
-                &AtomicBool::new(false),
+                Cancel::NEVER,
             )
         })
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
@@ -235,12 +240,13 @@ pub fn render(
         &im.metadata,
         profiles,
         Some(&rawmakase::develop::Measures(im)),
+        &rawmakase::lens::lensfun::installed::Handle::none(),
     )?;
-    rawmakase::develop::render(im, &recipe.checked()?, max_edge)
+    rawmakase::develop::render(im, &recipe.checked()?, max_edge, Cancel::NEVER)
 }
 
 /// The DNG's own embedded profile, and nothing from the user's library. A DNG
-/// written with colour matrices alone has no embedded profile, and then the app
+/// written with color matrices alone has no embedded profile, and then the app
 /// falls back to the camera matrix with the DNG tone curve, so the test does too.
 pub fn embedded_profiles(im: &CameraImage) -> Vec<Arc<CameraProfile>> {
     rawmakase::camera_profiles::builtin(&im.metadata)
@@ -360,6 +366,70 @@ pub fn describe(patch: &Patch, reference: [u16; 3], candidate: [u16; 3], delta_e
     )
 }
 
+/// What [`render_chart`] makes: each case's patch values, or why it has none.
+pub type Renders = BTreeMap<String, Result<PatchValues, String>>;
+
+/// Every applicable case of `chart` rendered with its embedded profiles and no
+/// extra settings, rendered once for this test binary's run. The snapshot and
+/// Camera Raw parity tests both check these renders (every case a parity
+/// reference holds is also a snapshot case), and rendering is most of their
+/// time. Call it from a test's own thread, never from inside a rayon job: a
+/// test waits here while another renders the chart on rayon's threads, and a
+/// rayon worker waiting here could be the one meant to render it.
+fn embedded_renders(chart: &str, layout: &Layout, cases: &Cases) -> Arc<Renders> {
+    static RENDERS: std::sync::Mutex<BTreeMap<String, Arc<std::sync::OnceLock<Arc<Renders>>>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let chart_renders = RENDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(chart.to_string())
+        .or_default()
+        .clone();
+    chart_renders
+        .get_or_init(|| {
+            Arc::new(render_chart(
+                chart,
+                layout,
+                cases,
+                &[],
+                embedded_profiles,
+                None,
+            ))
+        })
+        .clone()
+}
+
+/// The cases in `only` rendered as [`embedded_renders`] renders them: from its
+/// renders, and any case not among them rendered here.
+fn embedded_renders_of(
+    chart: &str,
+    layout: &Layout,
+    cases: &Cases,
+    only: &BTreeMap<String, PatchValues>,
+) -> Renders {
+    let all = embedded_renders(chart, layout, cases);
+    let missing: BTreeMap<String, PatchValues> = only
+        .iter()
+        .filter(|(name, _)| !all.contains_key(*name))
+        .map(|(name, values)| (name.clone(), values.clone()))
+        .collect();
+    let mut renders: Renders = only
+        .keys()
+        .filter_map(|name| Some((name.clone(), all.get(name)?.clone())))
+        .collect();
+    if !missing.is_empty() {
+        renders.extend(render_chart(
+            chart,
+            layout,
+            cases,
+            &[],
+            embedded_profiles,
+            Some(&missing),
+        ));
+    }
+    renders
+}
+
 /// Renders every applicable case of a chart (or only the cases in `only`) and
 /// measures its patches. A case that cannot be rendered (e.g. a missing profile)
 /// is an error message instead.
@@ -370,7 +440,7 @@ pub fn render_chart(
     extra: &[(&str, &str)],
     profiles: impl Fn(&CameraImage) -> Vec<Arc<CameraProfile>>,
     only: Option<&BTreeMap<String, PatchValues>>,
-) -> BTreeMap<String, Result<PatchValues, String>> {
+) -> Renders {
     let im = develop(&chart_path(chart));
     let profiles = profiles(&im);
     cases
@@ -495,12 +565,13 @@ fn colors_match_snapshots() {
         let path = corpus()
             .join("snapshots")
             .join(format!("{}.json", spec.name));
-        let rendered = render_chart(&spec.name, &layout, &cases, &[], embedded_profiles, None);
+        let rendered = embedded_renders(&spec.name, &layout, &cases);
         let mut current = BTreeMap::new();
-        for (name, result) in rendered {
+        for (name, result) in rendered.iter() {
+            let name = name.clone();
             match result {
                 Ok(values) => {
-                    current.insert(name, values);
+                    current.insert(name, values.clone());
                 }
                 Err(e) => failures.push(format!("{} / {name}: {e}", spec.name)),
             }
@@ -743,15 +814,15 @@ pub struct Baseline {
 
 /// Compares renders with Camera Raw references and fails when any case is worse than
 /// its baseline. Prints a table per chart with tone, contrast, hue and saturation.
+/// `render` renders a chart's cases that a reference holds, given the chart's
+/// name and the reference's cases.
 pub fn check_parity(
     title: &str,
     references: &[(String, PatchFile)],
     baseline_path: &Path,
-    extra: &[(&str, &str)],
-    profiles: impl Fn(&CameraImage) -> Vec<Arc<CameraProfile>> + Copy,
+    render: impl Fn(&str, &BTreeMap<String, PatchValues>) -> Renders,
 ) {
     let layout = Layout::new();
-    let cases = cases();
     let mut baseline: Baseline = std::fs::read(baseline_path)
         .ok()
         .map(|b| serde_json::from_slice(&b).expect("baseline"))
@@ -775,14 +846,7 @@ pub fn check_parity(
                 }
             }
         }
-        let current = render_chart(
-            chart,
-            &layout,
-            &cases,
-            extra,
-            profiles,
-            Some(&reference.cases),
-        );
+        let current = render(chart, &reference.cases);
         // RAWmakase's patch values for scripts/corpus/parity-report.py.
         if let Some(dir) = std::env::var_os("RAWMAKASE_PARITY_DUMP") {
             PatchFile {
@@ -873,12 +937,12 @@ fn camera_raw_parity_does_not_regress() {
         println!("No Camera Raw references in {}", dir.display());
         return;
     }
+    let (layout, cases) = (Layout::new(), cases());
     check_parity(
         "Embedded profile",
         &references,
         &dir.join("baseline.json"),
-        &[],
-        embedded_profiles,
+        |chart, only| embedded_renders_of(chart, &layout, &cases, only),
     );
 }
 
@@ -891,7 +955,7 @@ fn auto_black_white_mix_matches_camera_raw_on_the_chart() {
     let im = develop(&chart_path("synthetic-d65"));
     let profiles = embedded_profiles(&im);
     let r = rawmakase::model::recipe::Recipe::with_profiles(&im.metadata, &profiles);
-    let spread = rawmakase::develop::ColorSpread::measure(&im);
+    let spread = rawmakase::develop::ColorSpread::measure(&im, None);
     let auto = rawmakase::develop::AutoMix {
         spread: &spread,
         metadata: &im.metadata,

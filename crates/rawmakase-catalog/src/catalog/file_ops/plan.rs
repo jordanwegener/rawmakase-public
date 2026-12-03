@@ -6,20 +6,21 @@
 //! changed.
 use super::super::db::{Reads, sql};
 use super::super::folder_sync::Located;
-use super::super::locations::{join, logical_anchored, logical_location};
+use super::super::locations::{join, logical_anchored, logical_location, names};
 use super::super::sidecar::caseless;
 use super::super::value::row;
-use super::super::{Catalog, FolderId, PhotoId, RootId};
+use super::super::{Catalog, FolderId, Opener, PhotoId, RootId};
 use super::companions::{Companions, Listing};
 use super::conflicts::{Destination, Names};
 use super::disk::Disk;
 use super::folder::{FolderState, NewFolder, folder_name_problem};
 use super::journal::{Kind, NewMember};
+use super::merge::Watch;
 use super::preconditions::Preconditions;
 use super::tree::TreeMove;
 use super::{BatchId, FileOp, FileOpError, Plan, Refusal, Skip, Skipped, Summary};
-use crate::storage::fsops::{self, Containment, EntryKind, FileId, FsError, VolumeId};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use crate::fsops::{self, Containment, EntryKind, FileId, FsError, VolumeId};
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -41,6 +42,9 @@ pub(super) struct Item {
     pub rules: Names,
     /// How its files are copied, when the destination is on another volume.
     pub copy: Option<CopyTo>,
+    /// How many names the photo's file had when planned: more than one only
+    /// for the Trash (#1027), which goes on only while it has no more.
+    pub links: u64,
 }
 
 /// An item whose files are copied to another volume, as planned.
@@ -90,6 +94,21 @@ row! {
     }
 }
 
+impl PhotoRow {
+    pub(super) fn id(&self) -> PhotoId {
+        self.id
+    }
+    pub(super) fn folder(&self) -> FolderId {
+        self.folder
+    }
+    pub(super) fn master(&self) -> Option<PhotoId> {
+        self.master
+    }
+    pub(super) fn filename(&self) -> &str {
+        &self.filename
+    }
+}
+
 /// A chosen family, before its files are looked at.
 pub(super) struct Family {
     pub master: PhotoId,
@@ -108,7 +127,32 @@ pub(super) fn plan_with(
     op: FileOp,
     disk: &dyn Disk,
 ) -> Result<Plan, FileOpError> {
-    let batch = new_batch()?;
+    plan_on(catalog, op, disk, None)
+}
+
+/// [`plan_with`], told which drives have no Trash by `trash` when it is
+/// given: photos on them are left out of the Trash, and are the only ones
+/// deleted permanently.
+fn plan_on(
+    catalog: &Catalog,
+    op: FileOp,
+    disk: &dyn Disk,
+    trash: Option<&dyn super::Trash>,
+) -> Result<Plan, FileOpError> {
+    plan_as(catalog, op, disk, trash, new_batch()?, Watch::NONE)
+}
+
+/// [`plan_on`] as run `batch`, a merge's comparing of files told when to
+/// stop and where to say how far it is by `watch`.
+pub(super) fn plan_as(
+    catalog: &Catalog,
+    op: FileOp,
+    disk: &dyn Disk,
+    trash: Option<&dyn super::Trash>,
+    batch: BatchId,
+    watch: Watch<'_>,
+) -> Result<Plan, FileOpError> {
+    let request = op.clone();
     let mut stems = HashMap::new();
     let (kind, chosen, to, create) = match op {
         FileOp::RemoveFromCatalog { photos } => (Kind::RemoveFromCatalog, photos, None, None),
@@ -116,6 +160,13 @@ pub(super) fn plan_with(
             (Kind::MovePhotos, photos, Some((root, to)), None)
         }
         FileOp::TrashPhotos { photos } => (Kind::TrashPhotos, photos, None, None),
+        // Which drives have no Trash is asked first.
+        FileOp::DeletePhotos { .. } if trash.is_none() => {
+            return Err(FileOpError::Unsupported(
+                "Photos are deleted permanently only by a plan that knows the Trash.",
+            ));
+        }
+        FileOp::DeletePhotos { photos } => (Kind::DeletePhotos, photos, None, None),
         FileOp::CreateFolder {
             root,
             parent,
@@ -149,8 +200,63 @@ pub(super) fn plan_with(
             to_root,
             parent,
         } => {
-            let tree = super::tree::relocate(catalog, disk, root, &folder, to_root, &parent)?;
-            return tree_plan(catalog, Kind::MoveFolder, tree, batch);
+            // Where a folder of its name is, it may be merged with it.
+            let clash = match super::tree::relocate(catalog, disk, root, &folder, to_root, &parent)
+            {
+                Ok(tree) => return tree_plan(catalog, Kind::MoveFolder, tree, batch),
+                Err(FileOpError::Destination(why)) => {
+                    // Only a folder of the catalog is merged.
+                    if !folder.is_empty() {
+                        super::tree::known(catalog, root, &folder)?;
+                    }
+                    match super::merge::clash_at(catalog, disk, root, &folder, to_root, &parent)? {
+                        Some(clash) => clash,
+                        None => return Err(FileOpError::Destination(why)),
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            let plan = merging_plan(
+                catalog,
+                (disk, trash),
+                (Vec::new(), Vec::new(), vec![clash]),
+                Kind::MoveFolder,
+                (batch, watch),
+                request,
+            )?;
+            // One folder that can't be merged either is refused.
+            if let Some((_, why)) = plan.merges.stays.first() {
+                return Err(FileOpError::Destination(why.clone()));
+            }
+            return Ok(plan);
+        }
+        FileOp::MoveFolders {
+            folders,
+            to_root,
+            parent,
+        } => {
+            let to = super::tree::Where::Into(to_root, &parent);
+            let planned = super::tree::relocate_several(catalog, disk, &folders, to)?;
+            return merging_plan(
+                catalog,
+                (disk, trash),
+                planned,
+                Kind::MoveFolder,
+                (batch, watch),
+                request,
+            );
+        }
+        FileOp::MoveFoldersBeside { folders, dir } => {
+            let to = super::tree::Where::Beside(&dir);
+            let planned = super::tree::relocate_several(catalog, disk, &folders, to)?;
+            return merging_plan(
+                catalog,
+                (disk, trash),
+                planned,
+                Kind::NewRoot,
+                (batch, watch),
+                request,
+            );
         }
         FileOp::MoveRoot {
             root,
@@ -194,10 +300,14 @@ pub(super) fn plan_with(
                 kept: Vec::new(),
                 rules: UNKNOWN,
                 copy: None,
+                links: 0,
             })
             .collect(),
-        Kind::MovePhotos | Kind::TrashPhotos | Kind::CreateFolder => {
+        Kind::MovePhotos | Kind::TrashPhotos | Kind::DeletePhotos | Kind::CreateFolder => {
             let mut files = Files::new(catalog, &folders, disk);
+            // Deleting a name, as the Trash takes one, leaves the file's
+            // other names.
+            files.trashing = matches!(kind, Kind::TrashPhotos | Kind::DeletePhotos);
             let destination = match (to, create) {
                 (Some((root, to)), _) => Some(files.destination(root, &to)?),
                 (None, Some((root, parent, name))) => {
@@ -215,9 +325,12 @@ pub(super) fn plan_with(
                 }
             }
             refuse_twice(&mut items, &mut skipped);
+            if let Some(trash) = trash {
+                by_trash(kind, disk, trash, &mut items, &mut skipped);
+            }
             if let Some(destination) = &destination {
                 arrivals(disk, destination, &mut items, &mut skipped);
-                across = copies(&batch, destination, &mut items)?;
+                across = copies(&batch, destination, &mut items, 0)?;
             }
             items
         }
@@ -225,7 +338,12 @@ pub(super) fn plan_with(
             let mut files = Files::new(catalog, &folders, disk);
             super::rename::items(&mut files, families, &by_id, &stems, &mut skipped)?
         }
-        Kind::RenameFolder | Kind::MoveFolder | Kind::MoveRoot | Kind::TrashFolder => Vec::new(),
+        Kind::RenameFolder
+        | Kind::MoveFolder
+        | Kind::MoveRoot
+        | Kind::NewRoot
+        | Kind::TrashFolder
+        | Kind::ImportCopy => Vec::new(),
     };
     let mut summary = summarize(&items, &by_id, computers > 1);
     if kind == Kind::RenamePhotos {
@@ -237,11 +355,12 @@ pub(super) fn plan_with(
     Ok(Plan {
         batch,
         location: catalog.location.clone(),
-        computer: catalog.computer.id.clone(),
+        computer: catalog.opener.computer.id.clone(),
         kind,
         create: made,
-        tree: None,
+        trees: Vec::new(),
         trash_tree: None,
+        merges: Default::default(),
         items,
         skipped,
         summary,
@@ -260,73 +379,266 @@ pub(super) fn plan_trash_with(
         FileOp::TrashFolder { root, folder } => {
             super::tree_trash::plan(catalog, disk, trash, root, &folder, new_batch()?)
         }
-        op => plan_with(catalog, op, disk),
+        op => plan_on(catalog, op, disk, Some(trash)),
     }
 }
 
-/// The plan of folder change `tree`, of `kind`, run as `batch`. A folder
-/// copied to another volume is built in a hidden folder named for it.
+/// Leaves out of a Trash the items on a drive with no Trash, and out of a
+/// permanent deletion the items on a drive with one.
+fn by_trash(
+    kind: Kind,
+    disk: &dyn Disk,
+    trash: &dyn super::Trash,
+    items: &mut Vec<Item>,
+    skipped: &mut Vec<Skipped>,
+) {
+    let (refusal, keep_without) = match kind {
+        Kind::TrashPhotos => (Refusal::NoTrash, false),
+        Kind::DeletePhotos => (Refusal::HasTrash, true),
+        _ => return,
+    };
+    let mut known: HashMap<PathBuf, bool> = HashMap::new();
+    items.retain(|item| {
+        let Some(photo) = item.members.first() else {
+            return true;
+        };
+        // Asked of the photo's file: its folder may be the top of its drive,
+        // which the Trash would be asked about as a folder of the drive
+        // above.
+        let dir = super::disk::parent(&photo.source).to_path_buf();
+        let without = *known
+            .entry(dir)
+            .or_insert_with_key(|dir| without_trash(disk, trash, dir, &photo.source));
+        if without == keep_without {
+            return true;
+        }
+        skipped.push(Skipped {
+            photo: item.preconditions.master,
+            reason: Skip::Refused(refusal.clone()),
+        });
+        false
+    });
+}
+
+/// Whether file `file`, in folder `dir`, is on a drive that surely has no
+/// Trash: an SMB share, which has none RAWmakase uses
+/// ([`super::proof::no_trash`]), or one `trash` says can't take it. One
+/// that can't be told has one: its photos stay out of a permanent
+/// deletion, and the Trash still fails closed when it runs.
+pub(super) fn without_trash(
+    disk: &dyn Disk,
+    trash: &dyn super::Trash,
+    dir: &Path,
+    file: &Path,
+) -> bool {
+    disk.volume_facts(dir)
+        .is_ok_and(|f| super::proof::no_trash(&f))
+        || trash.supports(file) == super::TrashSupport::No
+}
+
+/// The plan of folder change `tree`, of `kind`, run as `batch`.
 fn tree_plan(
     catalog: &Catalog,
     kind: Kind,
-    mut tree: TreeMove,
+    tree: TreeMove,
+    batch: BatchId,
+) -> Result<Plan, FileOpError> {
+    trees_plan(catalog, kind, vec![tree], batch)
+}
+
+/// The plan of folder changes `trees`, of `kind`, run as `batch` in that
+/// order. A folder copied to another volume is built in a hidden folder
+/// named for it and its place in the run.
+fn trees_plan(
+    catalog: &Catalog,
+    kind: Kind,
+    mut trees: Vec<TreeMove>,
     batch: BatchId,
 ) -> Result<Plan, FileOpError> {
     let computers: i64 = catalog
         .db
         .read_one(sql!("SELECT count(*) FROM computers"), &[])?;
-    let name = tree.destination.file_name().unwrap_or_default().to_owned();
-    let dir = super::disk::parent(&tree.destination).to_path_buf();
-    let destination = tree.destination.clone();
-    let across = tree.copy.as_mut().map(|copy| {
-        // Where the volume can't rename exclusively, it is built at its
-        // name (#573).
-        copy.hidden = match copy.proofs.direct {
-            true => destination.clone(),
-            false => dir.join(temp_name(&name, &batch, 0, 0)),
-        };
-        super::Across {
-            files: copy.files(),
-            companions: 0,
-            bytes: copy.bytes,
-            volume: copy.top.clone(),
-            available: copy.available,
-            originals_stay: usize::from(copy.originals_stay),
-        }
-    });
+    hide_copies(&mut trees, &batch, 0);
+    let mut across: Option<super::Across> = None;
+    for tree in &trees {
+        add_across(&mut across, tree);
+    }
+    let folders: Vec<String> = trees
+        .iter()
+        .filter_map(|t| t.destination.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .collect();
     let summary = Summary {
-        photos: tree.state.photos.len(),
+        photos: trees.iter().map(|t| t.state.photos.len()).sum(),
         other_computers: computers > 1,
-        folder: tree
-            .destination
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned()),
+        folder: match folders.as_slice() {
+            [one] => Some(one.clone()),
+            _ => None,
+        },
+        folders,
+        folders_across: trees.iter().filter(|t| t.copy.is_some()).count(),
         across,
         ..Summary::default()
     };
     Ok(Plan {
         batch,
         location: catalog.location.clone(),
-        computer: catalog.computer.id.clone(),
+        computer: catalog.opener.computer.id.clone(),
         kind,
         create: None,
-        tree: Some(tree),
+        trees,
         trash_tree: None,
+        merges: Default::default(),
         items: Vec::new(),
         skipped: Vec::new(),
         summary,
     })
 }
 
+/// Names the hidden folders `trees` copied to another volume are built in,
+/// each for its folder and its place in the run, counted from `index`; how
+/// many places they took.
+pub(super) fn hide_copies(trees: &mut [TreeMove], batch: &BatchId, index: usize) -> usize {
+    for (n, tree) in trees.iter_mut().enumerate() {
+        let name = tree.destination.file_name().unwrap_or_default().to_owned();
+        let dir = super::disk::parent(&tree.destination).to_path_buf();
+        let destination = tree.destination.clone();
+        let Some(copy) = tree.copy.as_mut() else {
+            continue;
+        };
+        // Where the volume can't rename exclusively, it is built at its
+        // name (#573).
+        copy.hidden = match copy.proofs.direct {
+            true => destination,
+            false => dir.join(temp_name(&name, batch, index + n, 0)),
+        };
+    }
+    trees.len()
+}
+
+/// Counts what `tree` copies to another volume into `across`. Folders moved
+/// together go into one folder, so onto one volume.
+pub(super) fn add_across(across: &mut Option<super::Across>, tree: &TreeMove) {
+    let Some(copy) = &tree.copy else {
+        return;
+    };
+    let all = across.get_or_insert_with(|| super::Across {
+        files: 0,
+        companions: 0,
+        bytes: 0,
+        volume: copy.top.clone(),
+        available: copy.available,
+        originals_stay: 0,
+    });
+    all.files += copy.files();
+    all.bytes = all.bytes.saturating_add(copy.bytes);
+    all.available = all.available.min(copy.available);
+    all.originals_stay += usize::from(copy.originals_stay);
+}
+
+/// Counts what `item` copies into `across`, onto the volume `to` says, as
+/// [`copies`] counted it there.
+pub(super) fn add_item_across(across: &mut Option<super::Across>, item: &Item, to: &super::Across) {
+    let Some(copy) = &item.copy else {
+        return;
+    };
+    let all = across.get_or_insert_with(|| super::Across {
+        files: 0,
+        companions: 0,
+        bytes: 0,
+        volume: to.volume.clone(),
+        available: to.available,
+        originals_stay: 0,
+    });
+    all.files += 1;
+    all.companions += item.members.len().saturating_sub(1);
+    all.bytes = all.bytes.saturating_add(copy.bytes);
+    all.available = all.available.min(to.available);
+    all.originals_stay += usize::from(copy.originals_stay);
+}
+
+/// Adds `more`, copied to the same volume, to `across`.
+pub(super) fn combine(across: &mut Option<super::Across>, more: super::Across) {
+    match across {
+        None => *across = Some(more),
+        Some(all) => {
+            all.files += more.files;
+            all.companions += more.companions;
+            all.bytes = all.bytes.saturating_add(more.bytes);
+            all.available = all.available.min(more.available);
+            all.originals_stay += more.originals_stay;
+        }
+    }
+}
+
+/// The plan of moving folders that may be merged: `planned`'s folders that
+/// move whole, those that stay, and those whose name a folder there has,
+/// which are merged with it once the user chooses to ([`Plan::choose`]).
+/// Until then they stay. Copied to another volume, everything a merge may
+/// copy must fit there with the folders that move whole.
+fn merging_plan(
+    catalog: &Catalog,
+    (disk, trash): (&dyn Disk, Option<&dyn super::Trash>),
+    planned: super::tree::Several,
+    kind: Kind,
+    (batch, watch): (BatchId, Watch<'_>),
+    request: FileOp,
+) -> Result<Plan, FileOpError> {
+    let (trees, stays, clashes) = planned;
+    let mut index = trees.len();
+    let (merges, merge_stays) =
+        super::merge::plan(catalog, (disk, trash), clashes, &batch, &mut index, watch)?;
+    let name = |folder: &str| names(folder).last().unwrap_or_default().to_string();
+    let stays: Vec<(String, String)> = stays
+        .into_iter()
+        .chain(merge_stays)
+        .map(|s| (name(&s.folder), s.why))
+        .collect();
+    if trees.is_empty()
+        && merges.is_empty()
+        && let Some((folder, why)) = stays.first()
+    {
+        return Err(FileOpError::Destination(format!("“{folder}”: {why}")));
+    }
+    let mut plan = trees_plan(catalog, kind, trees, batch)?;
+    // Everything the merges may copy must fit, whatever is chosen; the
+    // summary counts what the choice copies ([`Plan::choose`]).
+    let mut across = plan.summary.across.clone();
+    for m in &merges {
+        for tree in &m.trees {
+            add_across(&mut across, tree);
+        }
+        if let Some(more) = m.across.clone() {
+            combine(&mut across, more);
+        }
+    }
+    if let Some(all) = &across
+        && all.bytes.saturating_add(SPARE) > all.available
+    {
+        return Err(FileOpError::NoSpace {
+            needed: all.bytes,
+            available: all.available,
+        });
+    }
+    plan.merges = super::merge::Merges {
+        moves: merges,
+        choice: None,
+        request: Some(request),
+        stays,
+    };
+    plan.choose(None);
+    Ok(plan)
+}
+
 /// Seconds since 1970.
-fn now() -> i64 {
+pub(super) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
 }
 
 /// A run's id: random, so two runs never share one.
-fn new_batch() -> anyhow::Result<BatchId> {
+pub(super) fn new_batch() -> anyhow::Result<BatchId> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(BatchId(bytes.iter().map(|b| format!("{b:02x}")).collect()))
@@ -335,7 +647,7 @@ fn new_batch() -> anyhow::Result<BatchId> {
 /// The families `chosen` stands for, as `db` has them: a master with every
 /// copy of it; a copy whose master isn't chosen alone, for Remove from
 /// Catalog, and left out (it has no file of its own) otherwise.
-fn expand(
+pub(super) fn expand(
     db: &impl Reads,
     kind: Kind,
     chosen: &BTreeSet<PhotoId>,
@@ -397,9 +709,9 @@ fn expand(
     Ok(families)
 }
 
-/// Whether `path` is somewhere no operation touches: in a Trash, or in
-/// RAWmakase's own folders.
-pub(super) fn protected(path: &Path) -> bool {
+/// Whether `path` is somewhere no operation touches: in a Trash, or in the
+/// folders `opener` names as the program's own or the system's Trash.
+pub(super) fn protected(opener: &Opener, path: &Path) -> bool {
     let trash = path.components().any(|c| {
         let name = c.as_os_str().to_string_lossy().to_lowercase();
         name == ".trash"
@@ -407,16 +719,10 @@ pub(super) fn protected(path: &Path) -> bool {
             || name == "$recycle.bin"
             || name.starts_with(".trash-")
     });
-    let own = [crate::storage::data_dir(), crate::storage::local_data_dir()]
-        .into_iter()
+    let listed = (opener.own.iter().chain(&opener.trash))
         .filter_map(|d| std::fs::canonicalize(d).ok())
         .any(|d| path.starts_with(d));
-    let freedesktop = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .and_then(|d| std::fs::canonicalize(d.join("Trash")).ok())
-        .is_some_and(|t| path.starts_with(t));
-    trash || own || freedesktop
+    trash || listed
 }
 
 /// Catalog folders by the directory they resolve to on this computer: one
@@ -457,7 +763,7 @@ struct Photo {
 }
 
 impl Folders {
-    pub fn index(folders: &HashMap<FolderId, Located>) -> Self {
+    pub(super) fn index(folders: &HashMap<FolderId, Located>) -> Self {
         let mut by_dir: HashMap<FileId, Vec<FolderId>> = HashMap::new();
         for (id, f) in folders {
             let found = f
@@ -480,8 +786,8 @@ impl Folders {
     /// Runs `checks`, all in one transaction, with each catalog folder's
     /// photos read once for [`shared`] and [`occupied`] (#692), not for
     /// each photo checked. The only photo rows `checks` may change are
-    /// those [`moved`] changes, which [`Self::refresh`] reads again.
-    pub fn caching<R>(&self, checks: impl FnOnce() -> R) -> R {
+    /// those `execute::moved` changes, which [`Self::refresh`] reads again.
+    pub(super) fn caching<R>(&self, checks: impl FnOnce() -> R) -> R {
         struct Stop<'a>(&'a Folders);
         impl Drop for Stop<'_> {
             fn drop(&mut self) {
@@ -567,9 +873,9 @@ impl Folders {
     }
 
     /// Reads master `master`'s family again into what [`Self::caching`]
-    /// keeps, once [`moved`] gave it another folder or name in the
+    /// keeps, once `execute::moved` gave it another folder or name in the
     /// transaction.
-    pub fn refresh(&self, db: &impl Reads, master: PhotoId) -> anyhow::Result<()> {
+    pub(super) fn refresh(&self, db: &impl Reads, master: PhotoId) -> anyhow::Result<()> {
         if self.photos.borrow().is_none() {
             return Ok(());
         }
@@ -621,7 +927,7 @@ impl Folders {
     }
 
     /// The catalog folders over directory `dir`.
-    pub fn over(&self, dir: &Path) -> Vec<FolderId> {
+    pub(super) fn over(&self, dir: &Path) -> Vec<FolderId> {
         fsops::entry(dir)
             .ok()
             .and_then(|e| self.by_dir.get(&e.id).cloned())
@@ -646,9 +952,9 @@ pub(super) fn shared(
             |p: &Photo| p.master && (p.name == name || file.is_some_and(|f| p.file == Some(f)));
         let found = match folders.any_photo(db, folder, dir, file.is_some(), family, same)? {
             Some(found) => found,
-            None => {
-                Masters::read(db, folders, folder, dir, file.is_some())?.share(&name, file, family)
-            }
+            None => Masters::read(db, folders, folder, dir, file.is_some())?
+                .share(&name, file, family)
+                .is_some(),
         };
         if found {
             return Ok(true);
@@ -699,15 +1005,15 @@ impl Masters {
         Ok(out)
     }
 
-    /// Whether a master outside `family` is named `name` (by
-    /// `sidecar::caseless`) or is file object `file`.
-    fn share(&self, name: &str, file: Option<FileId>, family: &[PhotoId]) -> bool {
+    /// A master outside `family` named `name` (by `sidecar::caseless`) or
+    /// that is file object `file`, if there is one.
+    fn share(&self, name: &str, file: Option<FileId>, family: &[PhotoId]) -> Option<PhotoId> {
         let named = self.by_name.get(name).into_iter().flatten();
         let same = file
             .and_then(|f| self.by_file.get(&f))
             .into_iter()
             .flatten();
-        named.chain(same).any(|p| !family.contains(p))
+        named.chain(same).find(|p| !family.contains(p)).copied()
     }
 }
 
@@ -766,20 +1072,23 @@ pub(super) struct Target {
     /// Where the folder resolves on this computer, as the catalog places it.
     resolved: PathBuf,
     /// Its canonical path, which members' destinations are in.
-    dir: PathBuf,
+    pub dir: PathBuf,
     volume: VolumeId,
     /// Where its volume is mounted, and the bytes free there.
     top: PathBuf,
     available: Option<u64>,
     /// How its volume proves which file a name is, if it can at all.
-    proof: Option<super::proof::Proof>,
+    pub proof: Option<super::proof::Proof>,
     /// Whether its volume can rename only where nothing has the name.
     exclusive_rename: bool,
-    names: Vec<OsString>,
-    rules: Names,
-    /// Filenames of the catalog's photos in it, through any folder over the
-    /// same directory, by `sidecar::caseless`.
-    catalog: HashSet<String>,
+    pub names: Vec<OsString>,
+    pub rules: Names,
+    /// The catalog's photos in it, through any folder over the same
+    /// directory, by their filenames as `sidecar::caseless` gives them.
+    pub catalog: HashMap<String, PhotoId>,
+    /// The catalog's masters in it, through any folder over the same
+    /// directory, with their filenames as the catalog spells them.
+    pub masters: Vec<(OsString, PhotoId)>,
 }
 
 /// The files side of planning: what is on disk, read once per folder and
@@ -797,10 +1106,18 @@ pub(super) struct Files<'a> {
     /// The masters of each catalog folder, over the directory they are read in.
     masters: HashMap<(FolderId, PathBuf), Masters>,
     volumes: HashMap<VolumeId, Option<fsops::VolumeFacts>>,
+    /// Whether the photos go to the Trash, which takes a file with other
+    /// names too (#1027).
+    trashing: bool,
+    /// On each volume, the catalog masters whose file has other names, by
+    /// that file: read once, the first time a file with other names is
+    /// trashed there. Or a master's file there that couldn't be looked at,
+    /// which might be any file.
+    linked: HashMap<VolumeId, Result<HashMap<FileId, Vec<PhotoId>>, PathBuf>>,
 }
 
 impl<'a> Files<'a> {
-    fn new(
+    pub(super) fn new(
         catalog: &'a Catalog,
         located: &'a HashMap<FolderId, Located>,
         disk: &'a dyn Disk,
@@ -815,11 +1132,66 @@ impl<'a> Files<'a> {
             rules: HashMap::new(),
             masters: HashMap::new(),
             volumes: HashMap::new(),
+            trashing: false,
+            linked: HashMap::new(),
         }
     }
 
+    /// The catalog masters that are file object `file`, which has other
+    /// names: every master of a folder on its volume is looked at once. A
+    /// missing file is no other name of it; a master's file that can't be
+    /// looked at otherwise might be, and is returned instead.
+    fn linked(
+        &mut self,
+        file: FileId,
+        by_id: &HashMap<PhotoId, &PhotoRow>,
+    ) -> Result<&[PhotoId], PathBuf> {
+        let volume = file.volume();
+        if !self.linked.contains_key(&volume) {
+            let dirs: HashMap<FolderId, &PathBuf> = self
+                .folders
+                .by_dir
+                .iter()
+                .filter(|(dir, _)| dir.volume() == volume)
+                .flat_map(|(_, ids)| ids)
+                .filter_map(|id| Some((*id, self.located.get(id)?.path.as_ref()?)))
+                .collect();
+            let mut index: Result<HashMap<FileId, Vec<PhotoId>>, PathBuf> = Ok(HashMap::new());
+            for p in by_id.values().filter(|p| p.master.is_none()) {
+                let Some(dir) = dirs.get(&p.folder) else {
+                    continue;
+                };
+                let path = dir.join(&p.filename);
+                match self.disk.entry(&path) {
+                    Ok(e) if e.kind == EntryKind::File && e.links != 1 => {
+                        if let Ok(index) = &mut index {
+                            index.entry(e.id).or_default().push(p.id);
+                        }
+                    }
+                    Ok(_) | Err(FsError::NotFound) => {}
+                    Err(_) => {
+                        index = Err(path);
+                        break;
+                    }
+                }
+            }
+            self.linked.insert(volume, index);
+        }
+        match &self.linked[&volume] {
+            Ok(index) => Ok(index.get(&file).map_or(&[][..], Vec::as_slice)),
+            Err(path) => Err(path.clone()),
+        }
+    }
+
+    /// Where the catalog places photo `photo`'s file, if it can tell.
+    fn placed(&self, photo: PhotoId, by_id: &HashMap<PhotoId, &PhotoRow>) -> Option<PathBuf> {
+        let p = by_id.get(&photo)?;
+        let folder = self.located.get(&p.folder)?.path.as_ref()?;
+        Some(folder.join(&p.filename))
+    }
+
     /// The names in `dir`, listed once.
-    pub fn listing(&mut self, dir: &Path) -> Result<Rc<Listing>, String> {
+    pub(super) fn listing(&mut self, dir: &Path) -> Result<Rc<Listing>, String> {
         self.listings
             .entry(dir.to_path_buf())
             .or_insert_with(|| {
@@ -844,21 +1216,22 @@ impl<'a> Files<'a> {
     }
 
     /// How `dir`, whose names are `listing`, compares names.
-    pub fn rules(&mut self, dir: &Path, listing: &Listing) -> Names {
+    pub(super) fn rules(&mut self, dir: &Path, listing: &Listing) -> Names {
         *self
             .rules
             .entry(dir.to_path_buf())
             .or_insert_with(|| Names(fsops::probe(dir, listing.names())))
     }
 
-    /// [`shared`], with each folder's masters read once.
+    /// [`shared`], with each folder's masters read once: the other photo,
+    /// if there is one.
     fn shared(
         &mut self,
         dir: &Path,
         filename: &OsStr,
         file: FileId,
         family: &[PhotoId],
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<PhotoId>> {
         let name = caseless(filename);
         for folder in self.folders.over(dir) {
             let masters = match self.masters.entry((folder, dir.to_path_buf())) {
@@ -871,11 +1244,11 @@ impl<'a> Files<'a> {
                     true,
                 )?),
             };
-            if masters.share(&name, Some(file), family) {
-                return Ok(true);
+            if let Some(other) = masters.share(&name, Some(file), family) {
+                return Ok(Some(other));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The facts of `volume`, which `path` is on; `None` when they can't be
@@ -893,16 +1266,19 @@ impl<'a> Files<'a> {
 
     /// Whether a rename on `volume`, which `path` is on, can change only a
     /// name's spelling.
-    pub fn renames_spelling(&mut self, volume: VolumeId, path: &Path) -> bool {
+    pub(super) fn renames_spelling(&mut self, volume: VolumeId, path: &Path) -> bool {
         self.volume(volume, path)
             .is_some_and(|v| v.renames_spelling)
     }
 
-    /// Folder `to`, checked to take files.
     /// The folder at logical path `logical` of `root`, checked to take
     /// files: a catalog folder, or a directory of the root the catalog has
     /// no folder for, which it gains as the photos arrive.
-    fn destination(&mut self, root: RootId, logical: &str) -> Result<Target, FileOpError> {
+    pub(super) fn destination(
+        &mut self,
+        root: RootId,
+        logical: &str,
+    ) -> Result<Target, FileOpError> {
         let refuse = |why: &str| FileOpError::Destination(why.to_string());
         let own = self
             .located
@@ -915,7 +1291,7 @@ impl<'a> Files<'a> {
             };
             return self.destination_at(Some(to), &path, &anchor);
         }
-        let computer = &self.catalog.computer.id;
+        let computer = &self.catalog.opener.computer.id;
         let (anchor, path) = logical_anchored(&self.catalog.db, computer, root, logical)?
             .ok_or_else(|| refuse("The folder is offline or missing."))?;
         let mut target = self.destination_at(None, &path, &anchor)?;
@@ -934,6 +1310,25 @@ impl<'a> Files<'a> {
         Ok(target)
     }
 
+    /// The folder at logical path `logical` below directory `dir`, beside
+    /// the catalog's roots, that the catalog has no root for, as where
+    /// files go: as [`Self::destination`] has it once `dir` is a root,
+    /// without the root to add the catalog's folder to.
+    pub(super) fn destination_in(
+        &mut self,
+        dir: &Path,
+        logical: &str,
+    ) -> Result<Target, FileOpError> {
+        let path = names(logical).fold(dir.to_path_buf(), |path, name| path.join(name));
+        let target = self.destination_at(None, &path, dir)?;
+        if !self.folders.over(&target.dir).is_empty() {
+            return Err(FileOpError::Destination(
+                "The catalog has another folder there.".into(),
+            ));
+        }
+        Ok(target)
+    }
+
     /// Folder `name` to make below logical folder `parent` of `root`,
     /// checked, and it as where files go.
     fn new_folder(
@@ -946,7 +1341,7 @@ impl<'a> Files<'a> {
         if let Some(problem) = folder_name_problem(name) {
             return Err(refuse(problem));
         }
-        let computer = &self.catalog.computer.id;
+        let computer = &self.catalog.opener.computer.id;
         let (anchor, path) = logical_anchored(&self.catalog.db, computer, root, parent)?
             .ok_or_else(|| refuse("The folder is offline or missing."))?;
         // The catalog's own folder there, if it has one.
@@ -991,7 +1386,8 @@ impl<'a> Files<'a> {
             exclusive_rename: at.exclusive_rename,
             names: Vec::new(),
             rules: at.rules,
-            catalog: HashSet::new(),
+            catalog: HashMap::new(),
+            masters: Vec::new(),
         };
         Ok((new, target))
     }
@@ -1030,7 +1426,7 @@ impl<'a> Files<'a> {
         if found.kind != EntryKind::Directory {
             return Err(refuse("The folder is not a folder on disk."));
         }
-        if protected(&dir) {
+        if protected(&self.catalog.opener, &dir) {
             return Err(refuse(
                 "Files can't be moved into the Trash or RAWmakase's own folders.",
             ));
@@ -1042,13 +1438,31 @@ impl<'a> Files<'a> {
         let names = names.names().to_vec();
         let mut over = self.folders.over(&dir);
         over.extend(to);
-        let mut catalog = HashSet::new();
+        row! {
+            struct There {
+                id: PhotoId,
+                filename: String,
+                master: bool,
+            }
+        }
+        let mut catalog = HashMap::new();
+        let mut masters = Vec::new();
         for folder in over {
-            let filenames: Vec<String> = self.catalog.db.read(
-                sql!("SELECT filename FROM photos WHERE folder=?"),
+            let photos: Vec<There> = self.catalog.db.read(
+                // Masters last, so a name is its master's rather than a
+                // virtual copy's, which has the same name.
+                sql!(
+                    "SELECT id, filename, master_id IS NULL AS master FROM photos
+                     WHERE folder=? ORDER BY master_id IS NULL, id"
+                ),
                 &[&folder],
             )?;
-            catalog.extend(filenames.iter().map(|f| caseless(OsStr::new(f))));
+            for p in photos {
+                if p.master {
+                    masters.push((OsString::from(&p.filename), p.id));
+                }
+                catalog.insert(caseless(OsStr::new(&p.filename)), p.id);
+            }
         }
         let facts = self.volume(found.id.volume(), &dir);
         let available = facts.map(|v| v.available);
@@ -1067,12 +1481,13 @@ impl<'a> Files<'a> {
             exclusive_rename,
             names,
             catalog,
+            masters,
         })
     }
 
     /// Family `f`'s item: its file and companions resolved and checked, or
     /// why it is left out.
-    pub fn family(
+    pub(super) fn family(
         &mut self,
         f: Family,
         by_id: &HashMap<PhotoId, &PhotoRow>,
@@ -1105,9 +1520,23 @@ impl<'a> Files<'a> {
         if found.kind != EntryKind::File {
             return Err(refuse(Refusal::Unreadable("it is not a file".into())));
         }
-        // Another name of the same file object.
+        let rows = &f.preconditions.rows;
+        // Another name of the same file object. The Trash takes this name
+        // and leaves the others, as Lightroom does, unless another photo
+        // of the catalog is the file through one of them (#1027). Moving or
+        // renaming it is still refused.
         if found.links != 1 {
-            return Err(refuse(Refusal::Shared));
+            if !self.trashing {
+                return Err(refuse(Refusal::HardLinked));
+            }
+            let other = match self.linked(found.id, by_id) {
+                Ok(linked) => linked.iter().filter(|p| !rows.contains(p)).min().copied(),
+                Err(unread) => return Err(refuse(Refusal::LinkUnchecked(unread))),
+            };
+            if let Some(other) = other {
+                let place = self.placed(other, by_id).unwrap_or_else(|| file.clone());
+                return Err(refuse(Refusal::Shared(place)));
+            }
         }
         // The folder and the name as the disk spells them, which the
         // catalog may not (a volume that ignores case finds either): what
@@ -1158,14 +1587,17 @@ impl<'a> Files<'a> {
             false => (filename, listing),
         };
         let file = dir.join(&filename);
-        let rows = &f.preconditions.rows;
         let shared = self
             .shared(&dir, &filename, found.id, rows)
             .map_err(|e| refuse(Refusal::Unreadable(format!("{e:#}"))))?;
-        if shared {
-            return Err(refuse(Refusal::Shared));
+        if let Some(other) = shared {
+            // Where the catalog places the other photo, so it can be found.
+            let place = self
+                .placed(other, by_id)
+                .unwrap_or_else(|| dir.join(&filename));
+            return Err(refuse(Refusal::Shared(place)));
         }
-        if protected(&file) {
+        if protected(&self.catalog.opener, &file) {
             return Err(refuse(Refusal::Protected));
         }
         if let Some(target) = target
@@ -1270,6 +1702,7 @@ impl<'a> Files<'a> {
             kept: Vec::new(),
             rules: target.map_or(UNKNOWN, |t| t.rules),
             copy,
+            links: found.links,
         })
     }
 }
@@ -1284,7 +1717,12 @@ const UNKNOWN: Names = Names(fsops::NameRules {
 /// Refuses the items whose files can't arrive at `target`: a name taken
 /// there, a name two of them would have, or a companion one of them brings
 /// that another file there would read (or one there its photo would).
-fn arrivals(disk: &dyn Disk, target: &Target, items: &mut Vec<Item>, skipped: &mut Vec<Skipped>) {
+pub(super) fn arrivals(
+    disk: &dyn Disk,
+    target: &Target,
+    items: &mut Vec<Item>,
+    skipped: &mut Vec<Skipped>,
+) {
     let dest = Destination {
         dir: &target.dir,
         names: &target.names,
@@ -1352,10 +1790,11 @@ fn arrivals(disk: &dyn Disk, target: &Target, items: &mut Vec<Item>, skipped: &m
 /// Names the partial copies of the items copied to `target`'s volume, and
 /// what they copy there; refuses the whole move when that volume hasn't
 /// room for it.
-fn copies(
+pub(super) fn copies(
     batch: &BatchId,
     target: &Target,
     items: &mut [Item],
+    offset: usize,
 ) -> Result<Option<super::Across>, FileOpError> {
     let (mut bytes, mut files, mut companions, mut originals_stay) = (0u64, 0, 0, 0);
     for (index, item) in items.iter_mut().enumerate() {
@@ -1377,7 +1816,9 @@ fn copies(
                 _ => {
                     let at = m.destination.as_deref().unwrap_or(&m.source);
                     let name = at.file_name().unwrap_or_default();
-                    target.dir.join(temp_name(name, batch, index, ordinal))
+                    target
+                        .dir
+                        .join(temp_name(name, batch, offset + index, ordinal))
                 }
             })
             .collect();

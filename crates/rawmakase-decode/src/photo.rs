@@ -1,19 +1,22 @@
 //! Opening a photo: the RAW decoder's facts about the file ([`Raw::open_file`]), then what
 //! the file says beyond them and what the user's libraries add: the lens tables
-//! the camera embedded, a DNG's profile, baseline exposure, colour matrix, lens
+//! the camera embedded, a DNG's profile, baseline exposure, color matrix, lens
 //! and default crop, and the imported lens profiles that fit. Everything that
-//! develops, previews or exports a photo opens it here.
+//! develops, previews or exports a photo opens it here; the Library's
+//! thumbnails, which need only the file's facts and its embedded preview,
+//! use [`Raw::open_file`] and `raw::thumbnail_reaching`.
 use crate::raster;
 use crate::raw::Raw;
 use anyhow::Result;
-use rawmakase_model::camera_data::{CameraImage, Metadata};
+use rawmakase_cancel::Cancel;
+use rawmakase_model::camera_data::{CameraImage, Metadata, Source};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 
-/// The imported lens profiles, shared by everything that opens photos (Develop's
-/// loaders, the Library's previews, exports, Sync Settings) so they are read once
-/// each time the files change, not once per thread.
-static LENS_PROFILES: crate::lens::lcp::LibraryCache = crate::lens::lcp::LibraryCache::new();
+/// The imported lens profiles a photo is opened with: the caller's, one handle
+/// shared by everything that opens photos (Develop's loaders, the Library's
+/// previews, exports, Sync Settings), so they are read once each time the files
+/// change, not once per thread.
+pub use rawmakase_model::lens::lcp::Profiles as LensProfiles;
 
 /// A photo opened for developing: a RAW still to decode, or a rendered file
 /// already decoded (it has no half-size or cached stage).
@@ -30,15 +33,96 @@ impl Opened {
     }
 }
 
-/// Opens `path` as a RAW when its extension is a RAW's, otherwise as a
-/// JPEG, PNG or TIFF. A rendered file opens as the scene its default rendering is of
-/// (`develop::rendered`), which Develop renders as a raw scene.
-pub fn open_source(path: &Path, cancel: &AtomicBool) -> Result<Opened> {
-    if rawmakase_model::storage::is_raw(path) {
-        open(path).map(Opened::Raw)
+/// Opens `path` as [`source`] says: as a RAW, or as a rendered file
+/// ([`raster`]). A rendered file opens as the scene its default rendering is of
+/// (`develop::rendered`), which Develop renders as a raw scene. A TIFF under a
+/// name the Library lists neither as a RAW nor as a rendered format, as an
+/// Olympus high-resolution ORI (an ORF by another name) or a Sinarback STI
+/// is, opens as the RAW it is when the RAW decoders read it, though [`source`]
+/// calls it rendered. The Library never lists such a file from a folder,
+/// though an imported Lightroom catalog's rows may have such names. A
+/// cancelled open says so when either opener saw it.
+///
+/// This is the desktop's opening: a file its Library lists as rendered (a
+/// `.tif`, a `.jpg`) opens rendered, as its thumbnail, its starting settings
+/// and its catalog row have it, until the desktop moves to
+/// [`open_by_content`]'s rule with a catalog pass. [`open_by_content`] opens
+/// such a file as the RAW it may be.
+pub fn open_source(path: &Path, lenses: &LensProfiles, cancel: Cancel<'_>) -> Result<Opened> {
+    match source(path) {
+        Source::Raw => open(path, lenses).map(Opened::Raw),
+        Source::Rendered if unlisted_tiff(path) => raw_else_rendered(path, lenses, cancel),
+        Source::Rendered => rendered(path, cancel),
+    }
+}
+
+/// Opens `path` as [`open_source`] does, and a file named as a rendered
+/// file that is a RAW as that RAW: a RAW some cameras save as a TIFF (the
+/// EOS-1D's and 1Ds's, Kodak's DCS, Phase One's and Leaf's backs, a DNG so
+/// named) when [`crate::raw::may_be_raw_tiff`] finds its container's mark,
+/// and a Raspberry Pi's JPEG with its raw block
+/// ([`crate::raw::is_raspberry_pi_raw`]). For a caller with no Library to
+/// agree with, the embedding library, which opens one file as what it is.
+/// Asking costs a TIFF a few small reads and a JPEG a read of the file whole
+/// before it is decoded.
+pub fn open_by_content(path: &Path, lenses: &LensProfiles, cancel: Cancel<'_>) -> Result<Opened> {
+    use rawmakase_model::storage::RasterFormat;
+    let ask_the_raw_decoders = match (source(path), RasterFormat::of(path)) {
+        (Source::Raw, _) => return open(path, lenses).map(Opened::Raw),
+        (Source::Rendered, Some(RasterFormat::Tiff)) => crate::raw::may_be_raw_tiff(path),
+        (Source::Rendered, Some(RasterFormat::Jpeg)) => crate::raw::is_raspberry_pi_raw(path),
+        (Source::Rendered, _) => unlisted_tiff(path),
+    };
+    if ask_the_raw_decoders {
+        raw_else_rendered(path, lenses, cancel)
     } else {
-        raster::open(path, cancel)
-            .map(|image| Opened::Rendered(rawmakase_engine::develop::rendered::to_scene(image)))
+        rendered(path, cancel)
+    }
+}
+
+/// Opens `path` as a RAW when the RAW decoders read it, else as a rendered
+/// file; the RAW decoders' error when it is neither, unless the open was
+/// cancelled.
+fn raw_else_rendered(path: &Path, lenses: &LensProfiles, cancel: Cancel<'_>) -> Result<Opened> {
+    match open(path, lenses) {
+        Ok(raw) => Ok(Opened::Raw(raw)),
+        Err(e) => rendered(path, cancel)
+            .map_err(|rendered| if cancel.is_cancelled() { rendered } else { e }),
+    }
+}
+
+/// Whether `path` is a TIFF under a name the Library lists neither as a RAW
+/// nor as a rendered format (an ORI, an STI), which both openings ask the RAW
+/// decoders about.
+fn unlisted_tiff(path: &Path) -> bool {
+    !rawmakase_model::storage::is_raw(path)
+        && rawmakase_model::storage::RasterFormat::of(path).is_none()
+        && crate::raw::starts_as_tiff(path)
+}
+
+fn rendered(path: &Path, cancel: Cancel<'_>) -> Result<Opened> {
+    raster::open(path, cancel).map(|image| {
+        let mut image = rawmakase_engine::develop::rendered::to_scene(image);
+        // Its recovered image is the file as it is (`develop::quality::recovered`):
+        // sharing the pixels lets the two be one buffer.
+        image.pixels.share();
+        Opened::Rendered(image)
+    })
+}
+
+/// What [`open_source`] opens `path` as, and so how a photo's file is
+/// decoded wherever that matters: a RAW, or a rendered file. A file is a RAW
+/// when its extension is a RAW's, unless its content is a JPEG or a PNG
+/// ([`crate::raw::is_rendered`]), as when a photo tool has saved an edited
+/// JPEG under its RAW's name. Reads the first bytes of a file named as a RAW
+/// (a JPEG or a PNG whole). A file that can't be read is a RAW, whose
+/// opening then says what is wrong. A TIFF under a name listed neither way
+/// is rendered here, and [`open_source`] opens it as a RAW when it is one.
+pub fn source(path: &Path) -> Source {
+    if rawmakase_model::storage::is_raw(path) && !crate::raw::is_rendered(path) {
+        Source::Raw
+    } else {
+        Source::Rendered
     }
 }
 
@@ -57,18 +141,59 @@ pub fn raw_xmp(path: &Path) -> Option<Vec<u8>> {
     crate::raw::embedded_xmp(path)
 }
 
-/// The photo at `path`, opened for developing.
-pub fn open(path: &Path) -> Result<Raw> {
-    let mut raw = Raw::open_file(path)?;
+/// The photo at `path`, opened for developing, with the profiles of `lenses`
+/// that fit it.
+pub fn open(path: &Path, lenses: &LensProfiles) -> Result<Raw> {
+    with_file_facts(path, Raw::open_file(path)?, lenses)
+}
+
+/// The metadata [`open`] gives the RAW at `path`, from its header read in
+/// pieces, without its sensor data ([`Raw::open_header`]): for
+/// photo info, where reading the whole file is most of the cost and takes
+/// the file's size in memory. Facts the readers take from the sensor data (measured black
+/// levels) are not to be relied on. An error when the header can't be read
+/// that way, or gives none of ISO, shutter speed and aperture; the caller then
+/// opens the file whole.
+pub fn header_metadata(path: &Path, lenses: &LensProfiles) -> Result<crate::camera_data::Metadata> {
+    let metadata = with_file_facts(path, Raw::open_header(path)?, lenses)?.metadata;
+    // An EXIF directory beyond the parts read reads as empty, and photo info
+    // is kept once read: none of ISO, shutter speed and aperture is read from
+    // the file whole instead, as a file truly without them is today.
+    anyhow::ensure!(
+        has_exposure(&metadata),
+        "No exposure found without reading the whole file"
+    );
+    Ok(metadata)
+}
+
+/// Whether `metadata` has any of ISO, shutter speed and aperture.
+fn has_exposure(metadata: &crate::camera_data::Metadata) -> bool {
+    metadata.iso > 0. || metadata.shutter > 0. || metadata.aperture > 0.
+}
+
+/// The imported lens profiles that fit the photo `metadata` describes: what
+/// [`open`] gives a photo, for a photo opened another way (an editable
+/// preview, whose facts are its original's).
+pub fn lens_profiles(
+    metadata: &Metadata,
+    lenses: &LensProfiles,
+) -> rawmakase_model::optics::lcp::PhotoProfiles {
+    lenses.current().for_photo(metadata)
+}
+
+/// `raw`, opened from `path`, with what the file says beyond the decoders'
+/// facts: lens tables, a DNG's profile and hints, and the imported lens
+/// profiles.
+fn with_file_facts(path: &Path, mut raw: Raw, lenses: &LensProfiles) -> Result<Raw> {
     let metadata = &mut raw.metadata;
-    let builtin = crate::lens::embedded::read_builtin(path, metadata);
+    let builtin = crate::raw::lens::read_builtin(path, metadata);
     (metadata.lens, metadata.lens_stand_in) = (builtin.lens, builtin.stand_in);
     if let Some(dng) = crate::dng::read(path) {
         // 0 is the DNG default; the camera table is for other raw formats.
         metadata.baseline_exposure = Some(dng.baseline_exposure.unwrap_or(0.));
         metadata.dng_neutral_calibration = dng.neutral_calibration;
-        // A profile needs a forward matrix; one written as colour matrices alone
-        // still describes the camera's colour, so keep that when it is all there is.
+        // A profile needs a forward matrix; one written as color matrices alone
+        // still describes the camera's color, so keep that when it is all there is.
         let profile = dng
             .profile
             .as_deref()
@@ -90,13 +215,12 @@ pub fn open(path: &Path) -> Result<Raw> {
             .is_some_and(|p| p.ensure_camera(metadata).is_ok());
         metadata.embedded_profile_status = embedded_profile_status(
             dng.profile.is_some() || dng.profile_unreadable,
-            profile.is_some(),
-            fits,
+            profile.is_some().then_some(fits),
             color_matrix.is_some(),
         );
         metadata.embedded_dcp = dng.profile.filter(|_| fits).map(std::sync::Arc::from);
         // A DNG the decoder found no XYZ-to-camera matrix for, written with
-        // colour matrices but no profile, would render without a profile at
+        // color matrices but no profile, would render without a profile at
         // all. Take the file's D65 matrix then: the same matrix in the same
         // direction, so nothing downstream has to know where it came from. A
         // camera the decoder has a matrix for keeps it.
@@ -120,36 +244,133 @@ pub fn open(path: &Path) -> Result<Raw> {
             metadata.camera_crop = dng.user_crop.filter(|c| *c != [0., 0., 1., 1.]);
         }
     }
-    metadata.lens_profiles = LENS_PROFILES.current().for_photo(metadata);
+    metadata.lens_profiles = lens_profiles(metadata, lenses);
     // Pentax bodies record no lens name, only the lens ID: name the lens as the
     // profile matched by that ID does. Matched first, as the ID only counts for a
     // file without a lens name.
     if let Some(lens) = metadata.lens_profiles.lens_by_id(metadata) {
         metadata.lens_model = lens.to_string();
     }
+    // Older Nikon bodies record no lens name either, only the lens's focal range and
+    // apertures: name it from those, as Camera Raw does, so Lensfun can match it.
+    if metadata.lens_model.is_empty()
+        && let Some(info) = metadata.lens_info
+    {
+        metadata.lens_model = rawmakase_model::lens::lcp::lens_info_name(info);
+    }
     Ok(raw)
 }
 
 /// What a DNG's embedded profile tags are to its photo: none, a profile that
-/// parses and fits the camera, one for another camera, colour matrices alone, or
-/// tags that are neither (an error that must not read as no profile).
+/// parses and fits the camera, one for another camera, color matrices alone, or
+/// tags that are neither (an error that must not read as no profile). `parsed`
+/// is whether a profile parsed, and then whether it fits the camera.
 fn embedded_profile_status(
     present: bool,
-    parses: bool,
-    fits: bool,
+    parsed: Option<bool>,
     matrix_only: bool,
 ) -> rawmakase_model::camera_data::EmbeddedProfileStatus {
     use rawmakase_model::camera_data::EmbeddedProfileStatus as S;
-    match (present, parses, fits, matrix_only) {
+    match (present, parsed, matrix_only) {
         (false, ..) => S::None,
-        (true, true, true, _) => S::Usable,
-        (true, true, false, _) => S::OtherCamera,
-        (true, false, _, true) => S::MatrixOnly,
-        (true, false, _, false) => S::Unreadable,
+        (true, Some(true), _) => S::Usable,
+        (true, Some(false), _) => S::OtherCamera,
+        (true, None, true) => S::MatrixOnly,
+        (true, None, false) => S::Unreadable,
     }
 }
 #[cfg(test)]
 mod tests {
+    /// Every RAW in `RAWMAKASE_HEADER_FIXTURES` (paths separated by `:`, folders
+    /// searched) has the same photo info from its header read in pieces as
+    /// from the file opened whole; prints for each variant how many gave the
+    /// same, how many another and how many only read whole (by extension where
+    /// the header isn't read in pieces), and fails if any gave another.
+    #[test]
+    #[ignore = "Set RAWMAKASE_HEADER_FIXTURES to RAWs or folders of them"]
+    fn photo_info_from_the_header_is_the_whole_file_s() {
+        use rawmakase_model::metadata::PhotoInfo;
+        use std::collections::BTreeMap;
+        let list = std::env::var("RAWMAKASE_HEADER_FIXTURES").expect("RAWMAKASE_HEADER_FIXTURES");
+        let mut todo: Vec<std::path::PathBuf> = std::env::split_paths(&list).collect();
+        // Per variant: the same, another, read whole.
+        let mut tally: BTreeMap<String, [u32; 3]> = BTreeMap::new();
+        let mut differ = Vec::new();
+        while let Some(path) = todo.pop() {
+            if path.is_dir() {
+                todo.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .flatten()
+                        .map(|e| e.path()),
+                );
+                continue;
+            }
+            if !rawmakase_model::storage::is_raw(&path) {
+                continue;
+            }
+            let Ok(whole) = super::open(&path, &crate::photo::LensProfiles::none()) else {
+                continue;
+            };
+            let variant = crate::raw::header_variant(&path);
+            let extension = path.extension().unwrap_or_default().to_string_lossy();
+            let counts = tally
+                .entry(variant.unwrap_or_else(|| format!("{} files", extension.to_uppercase())))
+                .or_default();
+            let Ok(header) = super::header_metadata(&path, &crate::photo::LensProfiles::none())
+            else {
+                counts[2] += 1;
+                continue;
+            };
+            let (header_info, whole_info) = (
+                PhotoInfo::from_metadata(&header),
+                PhotoInfo::from_metadata(&whole.metadata),
+            );
+            if header_info == whole_info && header.camera_look == whole.metadata.camera_look {
+                counts[0] += 1;
+            } else {
+                counts[1] += 1;
+                eprintln!(
+                    "another: {}\n  info: {header_info:?} vs {whole_info:?}\n  camera_look: {:?} vs {:?}",
+                    path.display(),
+                    header.camera_look,
+                    whole.metadata.camera_look
+                );
+                differ.push(path.display().to_string());
+            }
+        }
+        for (variant, [same, other, whole]) in &tally {
+            eprintln!("{variant}: same {same}, another {other}, read whole {whole}");
+        }
+        assert!(tally.values().any(|counts| counts[0] > 0));
+        assert!(differ.is_empty(), "another photo info: {differ:?}");
+    }
+
+    /// A header counts as read only with any of ISO, shutter speed and
+    /// aperture; `header_metadata` is an error without.
+    #[test]
+    fn a_header_needs_some_exposure() {
+        use crate::camera_data::Metadata;
+        assert!(!super::has_exposure(&Metadata::default()));
+        for metadata in [
+            Metadata {
+                iso: 100.,
+                ..Default::default()
+            },
+            Metadata {
+                shutter: 1. / 250.,
+                ..Default::default()
+            },
+            Metadata {
+                aperture: 2.8,
+                ..Default::default()
+            },
+        ] {
+            assert!(super::has_exposure(&metadata));
+        }
+    }
+
+    use rawmakase_cancel::Cancel;
     #[test]
     fn an_embedded_profile_is_told_from_none_and_from_an_unreadable_one() {
         use rawmakase_model::camera_data::{EmbeddedProfileStatus as S, MatrixSource};
@@ -158,7 +379,12 @@ mod tests {
                 "{}/../../tests/corpus/charts/{name}.dng",
                 env!("CARGO_MANIFEST_DIR")
             );
-            super::open(std::path::Path::new(&path)).unwrap().metadata
+            super::open(
+                std::path::Path::new(&path),
+                &crate::photo::LensProfiles::none(),
+            )
+            .unwrap()
+            .metadata
         };
         let named = chart("synthetic-d65");
         assert_eq!(named.embedded_profile_status, S::Usable);
@@ -183,7 +409,9 @@ mod tests {
             }
             let out = dir.path().join(name);
             std::fs::write(&out, bytes).unwrap();
-            super::open(&out).unwrap().metadata
+            super::open(&out, &crate::photo::LensProfiles::none())
+                .unwrap()
+                .metadata
         };
         // A profile tag whose value lies past the file's end: unreadable, not absent.
         let unreadable = patched("unreadable.dng", &|tag, entry| {
@@ -192,8 +420,8 @@ mod tests {
             }
         });
         assert_eq!(unreadable.embedded_profile_status, S::Unreadable);
-        // No colour tags at all (UniqueCameraModel alone): no profile.
-        let colourless = patched("colourless.dng", &|tag, entry| {
+        // No color tags at all (UniqueCameraModel alone): no profile.
+        let colourless = patched("colorless.dng", &|tag, entry| {
             if [50721, 50722, 50938, 50939, 50964, 50965, 50982].contains(&tag) {
                 entry[..2].copy_from_slice(&(tag + 10000).to_le_bytes());
             }
@@ -201,17 +429,14 @@ mod tests {
         assert_eq!(colourless.embedded_profile_status, S::None);
         // Tags that are there but say nothing usable are not "no profile".
         assert_eq!(
-            super::embedded_profile_status(true, false, false, false),
+            super::embedded_profile_status(true, None, false),
             S::Unreadable
         );
         assert_eq!(
-            super::embedded_profile_status(true, true, false, false),
+            super::embedded_profile_status(true, Some(false), false),
             S::OtherCamera
         );
-        assert_eq!(
-            super::embedded_profile_status(false, false, false, false),
-            S::None
-        );
+        assert_eq!(super::embedded_profile_status(false, None, false), S::None);
     }
     #[test]
     fn matrix_only_dng_keeps_its_profile_calibration_signature() {
@@ -270,7 +495,9 @@ mod tests {
             bytes.extend(0u32.to_le_bytes());
             let path = dir.path().join("matrix-only.dng");
             std::fs::write(&path, bytes).unwrap();
-            let m = super::open(&path).unwrap().metadata;
+            let m = super::open(&path, &crate::photo::LensProfiles::none())
+                .unwrap()
+                .metadata;
             assert!(
                 m.embedded_dcp.is_none(),
                 "fixture must exercise the matrix-only fallback"
@@ -284,7 +511,7 @@ mod tests {
             let color = std::sync::Arc::new(crate::camera_profiles::open::color(&m).unwrap());
             for profiles in [vec![], vec![color]] {
                 let recipe = rawmakase_model::model::recipe::Recipe::with_profiles(&m, &profiles);
-                let mut edited = recipe.clone();
+                let mut edited = recipe;
                 edited.temperature = 5600.;
                 edited.tint = 12.;
                 edited.update_wb(&m);
@@ -314,7 +541,7 @@ mod tests {
         let height = samples.len() as u32 / width;
         let short = |v: u16| v.to_le_bytes().to_vec();
         let long = |v: u32| v.to_le_bytes().to_vec();
-        let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+        let entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
             (254, 4, 1, long(0)),
             (256, 4, 1, long(width)),
             (257, 4, 1, long(height)),
@@ -331,13 +558,127 @@ mod tests {
             (50714, 3, 1, short(220)),
             (50717, 3, 1, short(16383)),
         ];
+        let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dng_file(entries, data, "monochrome.dng")
+    }
+
+    /// A little-endian linear raw DNG of 16-bit camera RGB `samples` (three a
+    /// pixel), `width` × `height`, white 4095, black 0, an identity matrix.
+    fn linear_rgb_dng(
+        width: u32,
+        height: u32,
+        samples: &[u16],
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let short = |v: u16| v.to_le_bytes().to_vec();
+        let shorts = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let long = |v: u32| v.to_le_bytes().to_vec();
+        let srationals = |v: &[i32]| {
+            v.iter()
+                .flat_map(|n| [n.to_le_bytes(), 10000i32.to_le_bytes()].concat())
+                .collect::<Vec<u8>>()
+        };
+        let entries = vec![
+            (254, 4, 1, long(0)),
+            (256, 4, 1, long(width)),
+            (257, 4, 1, long(height)),
+            (258, 3, 3, shorts(&[16; 3])),
+            (259, 3, 1, short(1)),
+            (262, 3, 1, short(34892)),
+            (271, 2, 6, b"Maker\0".to_vec()),
+            (272, 2, 6, b"Model\0".to_vec()),
+            (273, 4, 1, Vec::new()),
+            (277, 3, 1, short(3)),
+            (278, 4, 1, long(height)),
+            (279, 4, 1, long(samples.len() as u32 * 2)),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+            (50717, 3, 3, shorts(&[4095; 3])),
+            (
+                50721,
+                10,
+                9,
+                srationals(&[10000, 0, 0, 0, 10000, 0, 0, 0, 10000]),
+            ),
+            (50778, 3, 1, short(21)),
+        ];
+        let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        dng_file(entries, data, "linear.dng")
+    }
+
+    /// An image that is not a mosaic develops at full size in the reduced mode
+    /// while it is within the limit, and beyond it (here a limit of 0) at half
+    /// size through `Raw::develop`, laid out as every draft is
+    /// (`demosaic::half_block`): ⌈W/2⌉ × ⌈H/2⌉, each pixel the mean of its block
+    /// of the full development, odd sides reaching one pixel back. Linear RGB of
+    /// 16-bit samples and a monochrome DNG's grey.
+    #[test]
+    fn an_image_not_a_mosaic_beyond_the_limit_develops_at_half_size() {
+        use rawmakase_model::camera_data::Decode;
+        let rgb: Vec<u16> = (0..5 * 3 * 3).map(|i| (i * 97 % 4096) as u16).collect();
+        let grey: Vec<u16> = (0..5 * 3)
+            .map(|i| (220 + i * 1013 % 16000) as u16)
+            .collect();
+        let files = [linear_rgb_dng(5, 3, &rgb), monochrome_dng(5, &grey)];
+        for (_dir, path) in &files {
+            let open = || super::open(path, &crate::photo::LensProfiles::none()).unwrap();
+            let full = open()
+                .develop(Decode::Full(Default::default()), Cancel::NEVER)
+                .unwrap();
+            assert_eq!((full.width, full.height), (5, 3));
+            let within = open().develop(Decode::Half, Cancel::NEVER).unwrap();
+            assert_eq!((within.width, within.height), (5, 3));
+            assert_eq!(within.pixels[..], full.pixels[..]);
+            // The full mode never halves, whatever the limit.
+            let unhalved = open()
+                .develop_halving(Decode::Full(Default::default()), 0, Cancel::NEVER)
+                .unwrap();
+            assert!(!unhalved.fast);
+            assert_eq!((unhalved.width, unhalved.height), (5, 3));
+            assert_eq!(unhalved.pixels[..], full.pixels[..]);
+            let half = open()
+                .develop_halving(Decode::Half, 0, Cancel::NEVER)
+                .unwrap();
+            assert!(half.fast);
+            assert_eq!((half.width, half.height), (3, 2));
+            for j in 0..2 {
+                for i in 0..3 {
+                    let (xs, ys) = (
+                        crate::demosaic::half_block(i, 5),
+                        crate::demosaic::half_block(j, 3),
+                    );
+                    let n = (xs.len() * ys.len()) as f32;
+                    for c in 0..3 {
+                        let mean = ys
+                            .clone()
+                            .flat_map(|y| xs.clone().map(move |x| (x, y)))
+                            .map(|(x, y)| full.pixels[y * 5 + x][c])
+                            .sum::<f32>()
+                            / n;
+                        let got = half.pixels[j * 3 + i][c];
+                        assert!(
+                            (got - mean).abs() < 1e-6,
+                            "{path:?} ({i}, {j}) {c}: {got} {mean}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A little-endian DNG of IFD0's `entries` (tag, type, count, value;
+    /// sorted by tag) and the one strip `data`, its offset written into
+    /// entry 273, in a closed file named `name`.
+    fn dng_file(
+        mut entries: Vec<(u16, u16, u32, Vec<u8>)>,
+        data: Vec<u8>,
+        name: &str,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let short = |v: u16| v.to_le_bytes().to_vec();
+        let long = |v: u32| v.to_le_bytes().to_vec();
         let ifd_len = 2 + 12 * entries.len() + 4;
         let mut data_at = 8 + ifd_len;
-        let mut data = Vec::new();
         for (tag, _, _, value) in &mut entries {
             if *tag == 273 {
-                *value = long((data_at + data.len()) as u32);
-                data.extend(samples.iter().flat_map(|v| v.to_le_bytes()));
+                *value = long(data_at as u32);
             }
         }
         let mut bytes = b"II*\0".to_vec();
@@ -360,9 +701,77 @@ mod tests {
         bytes.extend(data);
         bytes.extend(values);
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("monochrome.dng");
+        let path = dir.path().join(name);
         std::fs::write(&path, bytes).unwrap();
         (dir, path)
+    }
+
+    /// An HDR merge's floating-point linear raw (camera RGB under a
+    /// WhiteLevel of 32768, as Lightroom writes it) develops with its 24
+    /// stops intact: each pixel its samples over white, white balanced,
+    /// however far below white, where 16-bit levels ended 16 stops down.
+    #[test]
+    fn floating_point_linear_raw_develops_24_stops() {
+        let short = |v: u16| v.to_le_bytes().to_vec();
+        let shorts = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let long = |v: u32| v.to_le_bytes().to_vec();
+        let srationals = |v: &[i32]| {
+            v.iter()
+                .flat_map(|n| [n.to_le_bytes(), 10000i32.to_le_bytes()].concat())
+                .collect::<Vec<u8>>()
+        };
+        let width = 25u32;
+        let samples: Vec<f32> = (0..width as i32)
+            .flat_map(|i| {
+                let v = 2f32.powi(15 - i) * (1. + (i * 37 % 1024) as f32 / 1024.);
+                [v, v * 0.25, v * 0.5]
+            })
+            .collect();
+        let entries = vec![
+            (254, 4, 1, long(0)),
+            (256, 4, 1, long(width)),
+            (257, 4, 1, long(1)),
+            (258, 3, 3, shorts(&[32; 3])),
+            (259, 3, 1, short(1)),
+            (262, 3, 1, short(34892)),
+            (271, 2, 6, b"Maker\0".to_vec()),
+            (272, 2, 6, b"Model\0".to_vec()),
+            (273, 4, 1, Vec::new()),
+            (277, 3, 1, short(3)),
+            (278, 4, 1, long(1)),
+            (279, 4, 1, long(width * 12)),
+            (339, 3, 3, shorts(&[3; 3])),
+            (50706, 1, 4, vec![1, 4, 0, 0]),
+            (50717, 3, 3, shorts(&[32768; 3])),
+            (
+                50721,
+                10,
+                9,
+                srationals(&[10000, 0, 0, 0, 10000, 0, 0, 0, 10000]),
+            ),
+            (50778, 3, 1, short(21)),
+        ];
+        let data: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let (_dir, path) = dng_file(entries, data, "merged.dng");
+        let raw = super::open(&path, &crate::photo::LensProfiles::none()).unwrap();
+        let wb = raw.metadata.wb;
+        let im = raw
+            .develop(
+                rawmakase_model::camera_data::Decode::Full(Default::default()),
+                Cancel::NEVER,
+            )
+            .unwrap();
+        assert_eq!((im.width, im.height), (width, 1));
+        for (i, (p, s)) in im.pixels.iter().zip(samples.chunks(3)).enumerate() {
+            for c in 0..3 {
+                let want = s[c] / 32768. * wb[c];
+                assert!(
+                    (p[c] - want).abs() <= want * 1e-6,
+                    "pixel {i}, channel {c}: {} for {want}",
+                    p[c]
+                );
+            }
+        }
     }
 
     /// A monochrome DNG develops as grey, its one sample every channel's (a
@@ -376,15 +785,12 @@ mod tests {
         use rawmakase_model::model::recipe::Recipe;
         // 120 lies below the black level: noise there develops as 0.
         let (_dir, path) = monochrome_dng(4, &[220, 2236, 8301, 16383, 1000, 4000, 12000, 120]);
-        let raw = super::open(&path).unwrap();
+        let raw = super::open(&path, &crate::photo::LensProfiles::none()).unwrap();
         let m = raw.metadata.clone();
         assert!(m.monochrome);
         assert_eq!((m.wb, m.daylight_wb), ([1.; 3], [1.; 3]));
         let im = raw
-            .develop(
-                rawmakase_model::camera_data::Decode::Half,
-                &std::sync::atomic::AtomicBool::new(false),
-            )
+            .develop(rawmakase_model::camera_data::Decode::Half, Cancel::NEVER)
             .unwrap();
         assert_eq!((im.width, im.height), (4, 2));
         for (p, v) in im
@@ -409,7 +815,9 @@ mod tests {
             let mut synced = start.clone();
             synced.wb = [1.5, 1., 0.6];
             for r in [start, warmer, picked, synced] {
-                let out = rawmakase_engine::develop::render(&im, &r.checked().unwrap(), 0).unwrap();
+                let out =
+                    rawmakase_engine::develop::render(&im, &r.checked().unwrap(), 0, Cancel::NEVER)
+                        .unwrap();
                 for p in &out.pixels {
                     assert!(
                         (p[0] - p[1]).abs() < 1e-3 && (p[2] - p[1]).abs() < 1e-3,
@@ -437,7 +845,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("no-baseline.dng");
         std::fs::write(&path, bytes).unwrap();
-        let m = super::open(&path).unwrap().metadata;
+        let m = super::open(&path, &crate::photo::LensProfiles::none())
+            .unwrap()
+            .metadata;
         // A camera without a table row would otherwise take the table's median.
         assert_eq!(m.baseline_exposure, Some(0.));
         assert_eq!(crate::camera_profiles::reference::baseline_exposure(&m), 0.);
@@ -501,7 +911,9 @@ mod tests {
                 (51125, 5, 4, longs(&[1, 10, 1, 4, 9, 10, 3, 4])),
             ],
         );
-        let m = super::open(&path).unwrap().metadata;
+        let m = super::open(&path, &crate::photo::LensProfiles::none())
+            .unwrap()
+            .metadata;
         let frame = [m.crop_left, m.crop_top, m.crop_width, m.crop_height];
         assert_eq!(frame, [10, 10, 900, 700]);
         let crop = m.camera_crop.expect("the DNG's default user crop");
@@ -513,16 +925,90 @@ mod tests {
     }
 
     #[test]
-    fn open_source_opens_webp_avif_and_jxl_as_rendered() {
+    fn open_source_opens_webp_avif_heif_and_jxl_as_rendered() {
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        for name in ["metadata.webp", "ten-bit.avif", "metadata.jxl"] {
+        for name in [
+            "metadata.webp",
+            "ten-bit.avif",
+            // Where this system decodes HEIC: macOS, and Linux with libheif.
+            "grid.heic",
+            "metadata.jxl",
+        ] {
+            if name.ends_with(".heic") && (cfg!(windows) || crate::raster::heif_decoder().is_err())
+            {
+                continue;
+            }
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/data/formats")
                 .join(name);
-            match super::open_source(&path, &cancel).unwrap() {
+            match super::open_source(
+                &path,
+                &crate::photo::LensProfiles::none(),
+                Cancel::new(&cancel),
+            )
+            .unwrap()
+            {
                 super::Opened::Rendered(image) => assert!(image.metadata.is_rendered(), "{name}"),
                 super::Opened::Raw(_) => panic!("{name} must open as rendered"),
             }
+        }
+    }
+
+    /// A rendered file's recovered image is the file as it is, and the same
+    /// pixels in memory: the two hold one buffer, where each had its own.
+    #[test]
+    fn a_rendered_file_and_its_recovered_image_are_one_buffer() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data/formats")
+            .join("corners.png");
+        let super::Opened::Rendered(image) =
+            super::open_source(&path, &crate::photo::LensProfiles::none(), Cancel::NEVER).unwrap()
+        else {
+            panic!("a PNG opens as rendered");
+        };
+        let recovered =
+            rawmakase_engine::develop::quality::recovered(&image, Cancel::NEVER).unwrap();
+        assert!(!image.pixels.is_empty());
+        assert_eq!(image.pixels.as_ptr(), recovered.pixels.as_ptr());
+        assert!(image.pixels.shares_buffer(&recovered.pixels));
+    }
+
+    /// An HDR file opens for Develop and export as an HDR edit: its light survives
+    /// the conversion to the SDR pseudo-scene, it starts with HDR on, and its master
+    /// at those settings is its light.
+    #[test]
+    fn an_hdr_file_opens_as_an_hdr_edit_whose_master_is_its_light() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/data/formats")
+            .join("pq.avif");
+        let super::Opened::Rendered(image) =
+            super::open_source(&path, &crate::photo::LensProfiles::none(), Cancel::NEVER).unwrap()
+        else {
+            panic!("an HDR file opens as rendered");
+        };
+        let light = image.hdr().expect("its light").clone();
+        let recipe = rawmakase_model::model::recipe::Recipe::for_new_rendered(&image.metadata);
+        assert!(recipe.hdr.enabled, "an HDR file starts as an HDR edit");
+        let master = rawmakase_engine::develop::render_hdr(
+            &image,
+            &recipe.checked().unwrap(),
+            None,
+            0,
+            Cancel::NEVER,
+        )
+        .unwrap();
+        assert_eq!(
+            (master.width, master.height),
+            (light.width(), light.height())
+        );
+        // Within the HDR pseudo-scene's precision (0.0001 stop below 0.5, exact above);
+        // the master renders no negative channel.
+        for (got, want) in master.pixels.iter().zip(light.pixels()) {
+            let want = want.map(|v| v.max(0.));
+            assert!(
+                (0..3).all(|c| (got[c] - want[c]).abs() <= 2e-4 * want[c].max(0.05)),
+                "{got:?} against {want:?}"
+            );
         }
     }
 
@@ -535,8 +1021,16 @@ mod tests {
             .save(&path)
             .unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let raw_pixel = crate::raster::open(&path, &cancel).unwrap().pixels[0];
-        match super::open_source(&path, &cancel).unwrap() {
+        let raw_pixel = crate::raster::open(&path, Cancel::new(&cancel))
+            .unwrap()
+            .pixels[0];
+        match super::open_source(
+            &path,
+            &crate::photo::LensProfiles::none(),
+            Cancel::new(&cancel),
+        )
+        .unwrap()
+        {
             super::Opened::Rendered(image) => {
                 assert!(image.metadata.is_rendered());
                 // The pixels are the pseudo-scene of the file's linear values.
@@ -549,18 +1043,146 @@ mod tests {
         }
     }
 
+    /// A RAW saved as a TIFF or a JPEG opens as its RAW by its content, and as
+    /// the rendered file it is named (its thumbnail, its JPEG) by the
+    /// desktop's opening, as its Library lists it; a TIFF with a RAW
+    /// container's mark that is no RAW opens rendered by its content too.
+    #[test]
+    fn a_raw_saved_as_a_tiff_or_a_jpeg_opens_as_a_raw_by_its_content() {
+        use crate::raw::saved_as_rendered_test_support as saved;
+        let dir = tempfile::tempdir().unwrap();
+        let none = crate::photo::LensProfiles::none();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(8, 8, image::Rgb([118, 118, 118]))
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        for (name, bytes, size) in [
+            ("scan.tif", saved::kodak_dcs_tiff(), (2, 1)),
+            ("pi.jpg", saved::raspberry_pi_after(jpeg.get_ref()), (8, 8)),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert!(
+                matches!(
+                    super::open_by_content(&path, &none, Cancel::NEVER).unwrap(),
+                    super::Opened::Raw(_)
+                ),
+                "{name}"
+            );
+            match super::open_source(&path, &none, Cancel::NEVER).unwrap() {
+                super::Opened::Rendered(image) => {
+                    assert_eq!((image.width, image.height), size, "{name}")
+                }
+                super::Opened::Raw(_) => panic!("{name}: the desktop opens it as named"),
+            }
+        }
+        let marked = dir.path().join("export.tif");
+        std::fs::write(&marked, saved::marked_rendered_tiff()).unwrap();
+        assert!(matches!(
+            super::open_by_content(&marked, &none, Cancel::NEVER).unwrap(),
+            super::Opened::Rendered(_)
+        ));
+    }
+
+    /// A TIFF under a name the Library lists as neither a RAW nor a
+    /// rendered format, as an Olympus high-resolution ORI (an ORF by another
+    /// name) is, opens as the RAW it is; another file under such a name opens
+    /// as rendered, and a rendered TIFF keeps its name's meaning. Only the
+    /// opening reads it: `source` still calls such a file rendered, so the
+    /// Library's thumbnails and photo info never read a video or a PSD whole.
+    #[test]
+    fn a_raw_under_a_name_not_listed_opens_as_a_raw() {
+        let dir = tempfile::tempdir().unwrap();
+        let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus/charts/synthetic-d65.dng");
+        let ori = dir.path().join("P1010001.ORI");
+        std::fs::copy(&chart, &ori).unwrap();
+        assert!(matches!(
+            super::open_source(&ori, &crate::photo::LensProfiles::none(), Cancel::NEVER).unwrap(),
+            super::Opened::Raw(_)
+        ));
+        assert!(!super::source(&ori).is_raw());
+        let jpeg = dir.path().join("P1010002.ORI");
+        std::fs::write(&jpeg, turned_jpeg()).unwrap();
+        assert!(!super::source(&jpeg).is_raw());
+        let movie = dir.path().join("clip.mov");
+        std::fs::write(&movie, b"\0\0\0\x14ftypqt  not a photo").unwrap();
+        assert!(!super::source(&movie).is_raw());
+        // A rendered file under such a name opens as one when the RAW
+        // decoders don't read it, and a file that is neither says why in the
+        // RAW decoders' words.
+        let png = dir.path().join("scan");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([118, 118, 118]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        assert!(matches!(
+            super::open_source(&png, &crate::photo::LensProfiles::none(), Cancel::NEVER).unwrap(),
+            super::Opened::Rendered(_)
+        ));
+        let neither = dir.path().join("notes.ORI");
+        std::fs::write(&neither, b"II*\0 neither a RAW nor an image").unwrap();
+        let raw_error = super::open(&neither, &crate::photo::LensProfiles::none())
+            .err()
+            .unwrap()
+            .to_string();
+        let error =
+            super::open_source(&neither, &crate::photo::LensProfiles::none(), Cancel::NEVER)
+                .err()
+                .unwrap();
+        assert_eq!(error.to_string(), raw_error);
+        // A rendered TIFF under such a name opens as one, and a cancelled
+        // open says it was cancelled.
+        let scan = dir.path().join("scan.ORI");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([118, 118, 118]))
+            .save_with_format(&scan, image::ImageFormat::Tiff)
+            .unwrap();
+        assert!(matches!(
+            super::open_source(&scan, &crate::photo::LensProfiles::none(), Cancel::NEVER).unwrap(),
+            super::Opened::Rendered(_)
+        ));
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let error = super::open_source(
+            &scan,
+            &crate::photo::LensProfiles::none(),
+            Cancel::new(&cancelled),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .downcast_ref::<rawmakase_cancel::Cancelled>()
+                .is_some(),
+            "{error:#}"
+        );
+        // An Olympus ORF's header and Panasonic's are a TIFF's for the opening.
+        for head in [b"IIRO", b"IIRS", b"MMOR", b"IIU\0"] {
+            let file = dir.path().join("head.bin");
+            std::fs::write(&file, [&head[..], &[8, 0, 0, 0]].concat()).unwrap();
+            assert!(crate::raw::starts_as_tiff(&file), "{head:?}");
+        }
+        let tiff = dir.path().join("export.tif");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([118, 118, 118]))
+            .save(&tiff)
+            .unwrap();
+        assert!(!super::source(&tiff).is_raw());
+    }
+
     #[test]
     fn open_source_sends_a_raw_path_to_the_raw_decoder() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("garbage.ARW");
         std::fs::write(&path, b"not a raw file").unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(false);
-        let raw = super::open(&path)
+        let raw = super::open(&path, &crate::photo::LensProfiles::none())
             .err()
             .expect("the decoder refuses garbage");
-        let opened = super::open_source(&path, &cancel)
-            .err()
-            .expect("the decoder refuses garbage");
+        let opened = super::open_source(
+            &path,
+            &crate::photo::LensProfiles::none(),
+            Cancel::new(&cancel),
+        )
+        .err()
+        .expect("the decoder refuses garbage");
         assert_eq!(opened.to_string(), raw.to_string());
     }
 
@@ -575,10 +1197,109 @@ mod tests {
                 (50720, 4, 2, longs(&[900, 500])),
             ],
         );
-        let m = super::open(&path).unwrap().metadata;
+        let m = super::open(&path, &crate::photo::LensProfiles::none())
+            .unwrap()
+            .metadata;
         assert_eq!(m.make, "Sony");
         let frame = [m.crop_left, m.crop_top, m.crop_width, m.crop_height];
         assert_eq!(frame, [20, 100, 900, 500]);
         assert_eq!(m.camera_crop, None);
+    }
+
+    /// A 2×1 JPEG whose EXIF says Orientation 6 (turned a quarter clockwise).
+    fn turned_jpeg() -> Vec<u8> {
+        use image::ImageEncoder;
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95)
+            .write_image(
+                &[200, 0, 0, 0, 0, 200],
+                2,
+                1,
+                image::ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        // Big-endian TIFF: one IFD entry, Orientation (0x0112), SHORT, 1, 6.
+        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01".to_vec();
+        exif.extend([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, 6, 0, 0, 0, 0, 0, 0]);
+        let mut app1 = vec![0xff, 0xe1];
+        app1.extend(((exif.len() + 2) as u16).to_be_bytes());
+        app1.extend(exif);
+        jpeg.splice(2..2, app1);
+        jpeg
+    }
+
+    /// Some photo tools save an edited JPEG under its RAW's name. It opens as
+    /// the JPEG it is, upright by its EXIF, just as it does when named .jpg.
+    #[test]
+    fn a_jpeg_named_as_a_raw_opens_as_a_jpeg() -> anyhow::Result<()> {
+        use rawmakase_model::camera_data::Source;
+        let dir = tempfile::tempdir()?;
+        for name in ["IMG_1.jpg", "IMG_1.CR2", "DSC_1.NEF", "IMG_1.dng"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, turned_jpeg())?;
+            assert_eq!(super::source(&path), Source::Rendered, "{name}");
+            let super::Opened::Rendered(image) =
+                super::open_source(&path, &super::LensProfiles::none(), Cancel::NEVER)?
+            else {
+                panic!("{name} opened as a RAW");
+            };
+            assert_eq!((image.width, image.height), (1, 2), "{name}");
+            assert_eq!(image.metadata.source, Source::Rendered, "{name}");
+        }
+        Ok(())
+    }
+
+    /// A PNG under a RAW's name opens as a PNG.
+    #[test]
+    fn a_png_named_as_a_raw_opens_as_a_png() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("IMG_1.CR2");
+        image::RgbImage::new(3, 2).save_with_format(&path, image::ImageFormat::Png)?;
+        let super::Opened::Rendered(image) =
+            super::open_source(&path, &super::LensProfiles::none(), Cancel::NEVER)?
+        else {
+            panic!("opened as a RAW");
+        };
+        assert_eq!((image.width, image.height), (3, 2));
+        Ok(())
+    }
+
+    /// A RAW still opens as a RAW. A file under a RAW's name that is neither a
+    /// RAW nor a JPEG or PNG is not taken for a rendered file: it fails to
+    /// open, as a RAW that can't be read does.
+    #[test]
+    fn a_raw_and_a_file_of_no_known_kind_named_as_a_raw_open_as_raws() {
+        use rawmakase_model::camera_data::Source;
+        let chart = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/corpus/charts/synthetic-d65.dng");
+        assert_eq!(super::source(&chart), Source::Raw);
+        assert!(matches!(
+            super::open_source(&chart, &super::LensProfiles::none(), Cancel::NEVER),
+            Ok(super::Opened::Raw(_))
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes, source) in [
+            (
+                "garbage.CR2",
+                &b"not a photo at all, only some text"[..],
+                Source::Raw,
+            ),
+            ("empty.NEF", b"", Source::Raw),
+            // A JPEG's first bytes and nothing a JPEG decoder can read: a
+            // JPEG, which fails as one.
+            ("cut.CR2", &[0xff, 0xd8, 0xff], Source::Rendered),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(super::source(&path), source, "{name}");
+            assert!(
+                super::open_source(&path, &super::LensProfiles::none(), Cancel::NEVER).is_err(),
+                "{name} opened"
+            );
+        }
+        // A file that can't be read fails as a RAW, as before.
+        let missing = dir.path().join("missing.CR2");
+        assert_eq!(super::source(&missing), Source::Raw);
+        assert!(super::open_source(&missing, &super::LensProfiles::none(), Cancel::NEVER).is_err());
     }
 }

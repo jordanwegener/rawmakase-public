@@ -1,11 +1,12 @@
 //! The client and the server, talking for real over a loopback socket, with a
 //! fake engine standing in for the models: what the app sees when a selection
 //! succeeds, fails, is cancelled, arrives stale, or the worker is fed nonsense.
+use rawmakase_cancel::Cancel;
 
-use rawmakase_inference::{Coverage, Prompt, RgbImage};
 use rawmakase_remote::client::{ClientError, RemoteOptions, RemoteSession};
 use rawmakase_remote::protocol::{Op, Request, WirePrompt, write_frame};
 use rawmakase_remote::server::{Engine, EngineError, Outcome, Server};
+use rawmakase_selection::{Coverage, Prompt, RgbImage, SKY, SUBJECT};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -21,8 +22,6 @@ struct Fake {
     holding: Option<Arc<AtomicBool>>,
     /// Fail with this instead.
     fail: Option<EngineError>,
-    /// Sleep before answering.
-    delay: Duration,
     /// Set when the fake saw its cancel flag raised.
     cancelled: Arc<AtomicBool>,
     /// How many `analyze` runs happened (cache hits included).
@@ -60,7 +59,6 @@ impl Fake {
             photo,
             holding: None,
             fail: None,
-            delay: Duration::ZERO,
             cancelled: Arc::new(AtomicBool::new(false)),
             runs: Arc::new(AtomicU64::new(0)),
         }
@@ -68,16 +66,15 @@ impl Fake {
 }
 
 impl Engine for Fake {
-    fn analyze(&mut self, _photo: &RgbImage, cancel: &AtomicBool) -> Result<Outcome, EngineError> {
+    fn analyze(&mut self, _photo: &RgbImage, cancel: Cancel<'_>) -> Result<Outcome, EngineError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         if let Some(holding) = &self.holding {
             // Hold until the test says go, so a cancel can arrive mid-run.
-            while holding.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            while holding.load(Ordering::SeqCst) && !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        std::thread::sleep(self.delay);
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             self.cancelled.store(true, Ordering::SeqCst);
             return Err(EngineError::Cancelled);
         }
@@ -94,11 +91,10 @@ impl Engine for Fake {
         &mut self,
         key: &str,
         _prompt: &Prompt,
-        cancel: &AtomicBool,
+        cancel: Cancel<'_>,
     ) -> Result<Coverage, EngineError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
-        std::thread::sleep(self.delay);
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
         if key != self.photo.key {
@@ -110,14 +106,14 @@ impl Engine for Fake {
         Ok(self.photo.subject.clone())
     }
 
-    fn sky(&mut self, _photo: &RgbImage, cancel: &AtomicBool) -> Result<Coverage, EngineError> {
+    fn sky(&mut self, _photo: &RgbImage, cancel: Cancel<'_>) -> Result<Coverage, EngineError> {
         self.runs.fetch_add(1, Ordering::SeqCst);
         if let Some(holding) = &self.holding {
-            while holding.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            while holding.load(Ordering::SeqCst) && !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        if cancel.load(Ordering::SeqCst) {
+        if cancel.is_cancelled() {
             return Err(EngineError::Cancelled);
         }
         if let Some(fail) = self.fail.clone() {
@@ -157,7 +153,7 @@ fn photo(width: usize, height: usize) -> RgbImage {
 
 fn click(x: f32, y: f32) -> Prompt {
     Prompt {
-        points: vec![rawmakase_inference::Point {
+        points: vec![rawmakase_selection::Point {
             x,
             y,
             positive: true,
@@ -177,16 +173,19 @@ fn a_selection_round_trips_and_a_second_one_reuses_the_analysis() {
     assert_eq!(info.provider, "CPU");
 
     let cancel = AtomicBool::new(false);
-    let analysis = session.analyze(&photo(4, 3), &cancel).unwrap();
+    let analysis = session.analyze(&photo(4, 3), Cancel::new(&cancel)).unwrap();
     assert_eq!(&analysis.key, "k1");
-    assert_eq!(analysis.subject.clone().data, vec![200; 12]);
+    assert_eq!(analysis.subject.data, vec![200; 12]);
     assert_eq!(
-        session.sky(&photo(4, 3), &cancel).unwrap().data,
+        session
+            .sky(&photo(4, 3), Cancel::new(&cancel))
+            .unwrap()
+            .data,
         vec![201; 12]
     );
 
     let mask = session
-        .segment(&analysis, &click(0.5, 0.5), &cancel)
+        .segment(&analysis, &click(0.5, 0.5), Cancel::new(&cancel))
         .unwrap();
     assert_eq!(mask, analysis.subject);
     assert_eq!(
@@ -200,7 +199,7 @@ fn a_selection_round_trips_and_a_second_one_reuses_the_analysis() {
 fn a_cancelled_selection_says_so_and_stops_the_worker() {
     let mut fake = Fake::of(Photo::of("k1", 2, 2, 1));
     let holding = Arc::new(AtomicBool::new(true));
-    fake.holding = Some(holding.clone());
+    fake.holding = Some(holding);
     let engine_cancelled = fake.cancelled.clone();
     let (endpoint, _, _) = worker(fake);
     let session = RemoteSession::new(&endpoint);
@@ -214,7 +213,9 @@ fn a_cancelled_selection_says_so_and_stops_the_worker() {
         })
     };
     let started = std::time::Instant::now();
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     watcher.join().unwrap();
     assert_eq!(error, ClientError::Cancelled);
     assert!(
@@ -241,7 +242,9 @@ fn a_worker_that_fails_is_an_error_the_app_can_show() {
     let (endpoint, _, _) = worker(fake);
     let session = RemoteSession::new(&endpoint);
     let cancel = AtomicBool::new(false);
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     assert!(
         matches!(&error, ClientError::Failed(why) if why.contains("the model is broken")),
         "{error:?}"
@@ -254,13 +257,13 @@ fn a_stale_click_after_the_worker_forgot_the_photo_asks_for_it_again() {
     let (endpoint, _, _) = worker(fake);
     let session = RemoteSession::new(&endpoint);
     let cancel = AtomicBool::new(false);
-    let analysis = session.analyze(&photo(2, 2), &cancel).unwrap();
+    let analysis = session.analyze(&photo(2, 2), Cancel::new(&cancel)).unwrap();
     let stale = rawmakase_remote::RemoteAnalysis {
         key: "gone".into(),
-        subject: analysis.subject.clone(),
+        subject: analysis.subject,
     };
     assert_eq!(
-        session.segment(&stale, &click(0.5, 0.5), &cancel),
+        session.segment(&stale, &click(0.5, 0.5), Cancel::new(&cancel)),
         Err(ClientError::Expired)
     );
     // And a cancel for a request that no longer runs is acknowledged, not an error.
@@ -308,12 +311,12 @@ fn two_sessions_never_confuse_each_others_requests_or_cancels() {
         fn analyze(
             &mut self,
             _photo: &RgbImage,
-            cancel: &AtomicBool,
+            cancel: Cancel<'_>,
         ) -> Result<Outcome, EngineError> {
-            while !self.gate.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            while !self.gate.load(Ordering::SeqCst) && !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             Ok(Outcome {
@@ -329,15 +332,11 @@ fn two_sessions_never_confuse_each_others_requests_or_cancels() {
             &mut self,
             _key: &str,
             _prompt: &Prompt,
-            _cancel: &AtomicBool,
+            _cancel: Cancel<'_>,
         ) -> Result<Coverage, EngineError> {
             Err(EngineError::UnknownKey)
         }
-        fn sky(
-            &mut self,
-            _photo: &RgbImage,
-            _cancel: &AtomicBool,
-        ) -> Result<Coverage, EngineError> {
+        fn sky(&mut self, _photo: &RgbImage, _cancel: Cancel<'_>) -> Result<Coverage, EngineError> {
             Err(EngineError::UnknownKey)
         }
         fn describe(&self) -> rawmakase_remote::server::Info {
@@ -362,8 +361,12 @@ fn two_sessions_never_confuse_each_others_requests_or_cancels() {
     let first_cancel = Arc::new(AtomicBool::new(false));
     let second_cancel = Arc::new(AtomicBool::new(false));
     let first = std::thread::scope(|scope| {
-        let a = scope.spawn(|| RemoteSession::new(&endpoint).analyze(&photo(2, 2), &first_cancel));
-        let b = scope.spawn(|| RemoteSession::new(&endpoint).analyze(&photo(2, 2), &second_cancel));
+        let a = scope.spawn(|| {
+            RemoteSession::new(&endpoint).analyze(&photo(2, 2), Cancel::new(&first_cancel))
+        });
+        let b = scope.spawn(|| {
+            RemoteSession::new(&endpoint).analyze(&photo(2, 2), Cancel::new(&second_cancel))
+        });
         // The engine is gated shut: cancel the first while it runs.
         std::thread::sleep(Duration::from_millis(150));
         first_cancel.store(true, Ordering::SeqCst);
@@ -415,7 +418,9 @@ fn a_silent_worker_is_bounded_and_a_cancel_is_prompt() {
     );
     let cancel = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     let elapsed = started.elapsed();
     assert!(
         matches!(&error, ClientError::Failed(why) if why.contains("in time")),
@@ -436,7 +441,9 @@ fn a_silent_worker_is_bounded_and_a_cancel_is_prompt() {
         })
     };
     let started = std::time::Instant::now();
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     watcher.join().unwrap();
     assert_eq!(error, ClientError::Cancelled);
     assert!(
@@ -476,7 +483,9 @@ fn a_trickling_worker_cannot_outlast_the_budget() {
     );
     let cancel = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     assert!(
         matches!(&error, ClientError::Failed(why) if why.contains("in time")),
         "{error:?}"
@@ -513,7 +522,9 @@ fn a_trickling_body_cannot_outlast_the_budget() {
     );
     let cancel = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     assert!(
         matches!(&error, ClientError::Failed(why) if why.contains("in time")),
         "{error:?}"
@@ -547,7 +558,9 @@ fn a_worker_hanging_up_mid_body_is_an_error() {
     );
     let cancel = AtomicBool::new(false);
     let started = std::time::Instant::now();
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
     assert!(
         matches!(&error, ClientError::Failed(why) if why.contains("closed the connection")),
         "{error:?}"
@@ -572,12 +585,12 @@ fn a_duplicate_live_id_is_refused() {
         fn analyze(
             &mut self,
             _photo: &RgbImage,
-            cancel: &AtomicBool,
+            cancel: Cancel<'_>,
         ) -> Result<Outcome, EngineError> {
-            while !self.gate.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            while !self.gate.load(Ordering::SeqCst) && !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            if cancel.load(Ordering::SeqCst) {
+            if cancel.is_cancelled() {
                 return Err(EngineError::Cancelled);
             }
             Ok(Outcome {
@@ -593,15 +606,11 @@ fn a_duplicate_live_id_is_refused() {
             &mut self,
             _key: &str,
             _prompt: &Prompt,
-            _cancel: &AtomicBool,
+            _cancel: Cancel<'_>,
         ) -> Result<Coverage, EngineError> {
             Err(EngineError::UnknownKey)
         }
-        fn sky(
-            &mut self,
-            _photo: &RgbImage,
-            _cancel: &AtomicBool,
-        ) -> Result<Coverage, EngineError> {
+        fn sky(&mut self, _photo: &RgbImage, _cancel: Cancel<'_>) -> Result<Coverage, EngineError> {
             Err(EngineError::UnknownKey)
         }
         fn describe(&self) -> rawmakase_remote::server::Info {
@@ -628,6 +637,7 @@ fn a_duplicate_live_id_is_refused() {
                 width: 2,
                 height: 2,
                 pixels: photo(2, 2).data,
+                processing: SUBJECT.processing_version,
             },
         })
         .unwrap()
@@ -664,23 +674,65 @@ fn a_duplicate_live_id_is_refused() {
 }
 
 #[test]
-fn a_worker_that_takes_too_long_is_an_error_not_a_hang() {
-    let mut fake = Fake::of(Photo::of("k1", 2, 2, 1));
-    fake.delay = Duration::from_secs(2);
+fn another_processing_version_is_refused_without_touching_the_engine() {
+    let fake = Fake::of(Photo::of("k1", 2, 2, 1));
+    let runs = fake.runs.clone();
     let (endpoint, _, _) = worker(fake);
-    let session = RemoteSession::with_options(
-        &endpoint,
-        RemoteOptions {
-            connect_timeout: Duration::from_secs(2),
-            request_timeout: Duration::from_millis(150),
+    let send = |request: &Request| {
+        let mut stream = std::net::TcpStream::connect(&endpoint).unwrap();
+        write_frame(&mut stream, &serde_json::to_vec(request).unwrap()).unwrap();
+        let mut length = [0u8; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut reply = vec![0u8; u32::from_le_bytes(length) as usize];
+        stream.read_exact(&mut reply).unwrap();
+        serde_json::from_slice::<rawmakase_remote::Response>(&reply).unwrap()
+    };
+    let pixels = photo(2, 2).data;
+    let sky = Request {
+        v: rawmakase_remote::protocol::VERSION,
+        id: "p1".into(),
+        op: Op::Sky {
+            width: 2,
+            height: 2,
+            pixels: pixels.clone(),
+            processing: SKY.processing_version + 1,
         },
+    };
+    let answer = send(&sky);
+    assert_eq!(
+        answer.err.as_ref().map(|e| e.code),
+        Some(rawmakase_remote::protocol::Code::Unsupported)
     );
-    let cancel = AtomicBool::new(false);
-    let error = session.analyze(&photo(2, 2), &cancel).unwrap_err();
     assert!(
-        matches!(&error, ClientError::Failed(why) if why.contains("in time")),
-        "{error:?}"
+        answer
+            .err
+            .unwrap()
+            .message
+            .contains("sky processing is version")
     );
+    let analyze = Request {
+        v: rawmakase_remote::protocol::VERSION,
+        id: "p2".into(),
+        op: Op::Analyze {
+            width: 2,
+            height: 2,
+            pixels,
+            processing: SUBJECT.processing_version + 1,
+        },
+    };
+    let answer = send(&analyze);
+    assert_eq!(
+        answer.err.as_ref().map(|e| e.code),
+        Some(rawmakase_remote::protocol::Code::Unsupported)
+    );
+    assert!(
+        answer
+            .err
+            .unwrap()
+            .message
+            .contains("selection processing is version")
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "the engine was not run");
 }
 
 #[test]
@@ -722,6 +774,7 @@ fn malformed_requests_are_refused_without_touching_the_engine() {
             width: 100,
             height: 100,
             pixels: vec![0; 6],
+            processing: SUBJECT.processing_version,
         },
     };
     let answer = send(&serde_json::to_vec(&request).unwrap());
@@ -737,6 +790,7 @@ fn malformed_requests_are_refused_without_touching_the_engine() {
             width: 0,
             height: 0,
             pixels: vec![],
+            processing: SUBJECT.processing_version,
         },
     };
     let answer = send(&serde_json::to_vec(&request).unwrap());
@@ -850,6 +904,7 @@ fn a_cancel_that_overtakes_its_request_still_stops_it() {
                 width: 2,
                 height: 2,
                 pixels: photo(2, 2).data,
+                processing: SUBJECT.processing_version,
             },
         ),
     )
@@ -891,7 +946,7 @@ fn a_cancel_is_forwarded_even_when_the_request_notices_it_first() {
     // Raised before the request starts: the request loop sees it at once.
     let cancel = AtomicBool::new(true);
     assert_eq!(
-        session.analyze(&photo(2, 2), &cancel),
+        session.analyze(&photo(2, 2), Cancel::new(&cancel)),
         Err(ClientError::Cancelled)
     );
     let target = cancels
@@ -907,7 +962,10 @@ fn sky_runs_by_itself_with_no_analysis_before_it() {
     let cancel = AtomicBool::new(false);
     // Sky by itself: one model run, nothing kept for it to depend on.
     assert_eq!(
-        session.sky(&photo(2, 2), &cancel).unwrap().data,
+        session
+            .sky(&photo(2, 2), Cancel::new(&cancel))
+            .unwrap()
+            .data,
         vec![51; 4]
     );
     assert_eq!(runs.load(Ordering::SeqCst), 1);
@@ -927,7 +985,7 @@ fn a_cancelled_sky_is_cancelled_and_a_worker_without_the_model_says_why() {
         raised.store(true, Ordering::SeqCst);
     });
     assert_eq!(
-        RemoteSession::new(&endpoint).sky(&photo(2, 2), &cancel),
+        RemoteSession::new(&endpoint).sky(&photo(2, 2), Cancel::new(&cancel)),
         Err(ClientError::Cancelled)
     );
     holding.store(false, Ordering::SeqCst);
@@ -939,8 +997,61 @@ fn a_cancelled_sky_is_cancelled_and_a_worker_without_the_model_says_why() {
         ),
     ));
     let (endpoint, _, _) = worker(fake);
-    match RemoteSession::new(&endpoint).sky(&photo(2, 2), &AtomicBool::new(false)) {
+    match RemoteSession::new(&endpoint).sky(&photo(2, 2), Cancel::NEVER) {
         Err(ClientError::Failed(why)) => assert!(why.contains("--sky-model"), "{why}"),
         other => panic!("{other:?}"),
     }
+}
+
+/// A model run that panics is that request's failure, said as one, and the
+/// worker goes on answering: the engine's lock isn't left poisoned for every
+/// request after it.
+#[test]
+fn a_panicking_model_run_fails_its_request_only() {
+    struct Panicky {
+        fake: Fake,
+        panicked: bool,
+    }
+    impl Engine for Panicky {
+        fn analyze(
+            &mut self,
+            photo: &RgbImage,
+            cancel: Cancel<'_>,
+        ) -> Result<Outcome, EngineError> {
+            if !self.panicked {
+                self.panicked = true;
+                panic!("a bug in the model run");
+            }
+            self.fake.analyze(photo, cancel)
+        }
+        fn segment(
+            &mut self,
+            key: &str,
+            prompt: &Prompt,
+            cancel: Cancel<'_>,
+        ) -> Result<Coverage, EngineError> {
+            self.fake.segment(key, prompt, cancel)
+        }
+        fn sky(&mut self, photo: &RgbImage, cancel: Cancel<'_>) -> Result<Coverage, EngineError> {
+            self.fake.sky(photo, cancel)
+        }
+        fn describe(&self) -> rawmakase_remote::server::Info {
+            self.fake.describe()
+        }
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = listener.local_addr().unwrap().to_string();
+    let server = Arc::new(Server::new(Panicky {
+        fake: Fake::of(Photo::of("k1", 2, 2, 1)),
+        panicked: false,
+    }));
+    std::thread::spawn(move || server.serve(listener));
+    let session = RemoteSession::new(&endpoint);
+    let cancel = AtomicBool::new(false);
+    let error = session
+        .analyze(&photo(2, 2), Cancel::new(&cancel))
+        .unwrap_err();
+    assert!(matches!(&error, ClientError::Failed(_)), "{error:?}");
+    let analysed = session.analyze(&photo(2, 2), Cancel::new(&cancel));
+    assert!(analysed.is_ok(), "{:?}", analysed.err());
 }

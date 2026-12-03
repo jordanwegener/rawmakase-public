@@ -1,23 +1,98 @@
 use super::*;
 use crate::develop::masks::local::LocalDeltas;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[test]
 fn windows_leaves_vulkan_out_while_directx_works() {
     // Intel's Vulkan driver crashed the app at launch where DirectX 12 worked (#623).
     let mut tried = Vec::new();
-    let windows = default_backends(true, |backends| {
-        tried.push(backends);
-        true
-    });
-    assert_eq!(windows, wgpu::Backends::DX12 | wgpu::Backends::GL);
-    assert_eq!(tried, [wgpu::Backends::DX12]);
+    let dxc = wgpu::Dx12Compiler::DynamicDxc {
+        dxc_path: "/app/dxcompiler.dll".into(),
+    };
+    let choice = choose_windows(
+        true,
+        wgpu::Backends::all(),
+        dxc,
+        true,
+        |backends, compiler| {
+            tried.push((
+                backends,
+                matches!(compiler, wgpu::Dx12Compiler::DynamicDxc { .. }),
+            ));
+            true
+        },
+    );
+    assert_eq!(choice.0, wgpu::Backends::DX12 | wgpu::Backends::GL);
+    assert!(matches!(choice.1, wgpu::Dx12Compiler::DynamicDxc { .. }));
+    assert_eq!(tried, [(wgpu::Backends::DX12, true)]);
+}
+
+#[test]
+fn windows_retries_directx_with_fxc_when_bundled_dxc_fails() {
+    // On Shader Model 5.1 drivers (where wgpu hides adapters under DXC) or a
+    // damaged bundled DLL, fall back to FXC on DirectX 12 instead of probing
+    // Vulkan (#623) or dropping GPU compute on OpenGL.
+    let mut tried = Vec::new();
+    let dxc = wgpu::Dx12Compiler::DynamicDxc {
+        dxc_path: "/app/dxcompiler.dll".into(),
+    };
+    let choice = choose_windows(
+        true,
+        wgpu::Backends::all(),
+        dxc,
+        true,
+        |backends, compiler| {
+            let is_fxc = matches!(compiler, wgpu::Dx12Compiler::Fxc);
+            tried.push((backends, is_fxc));
+            backends == wgpu::Backends::DX12 && is_fxc
+        },
+    );
+    assert_eq!(choice.0, wgpu::Backends::DX12 | wgpu::Backends::GL);
+    assert!(matches!(choice.1, wgpu::Dx12Compiler::Fxc));
+    assert_eq!(
+        tried,
+        [(wgpu::Backends::DX12, false), (wgpu::Backends::DX12, true)]
+    );
+}
+
+#[test]
+fn windows_skips_fxc_retry_when_compiler_is_explicitly_overridden() {
+    let mut tried = Vec::new();
+    let dxc = wgpu::Dx12Compiler::default_dynamic_dxc();
+    let choice = choose_windows(
+        true,
+        wgpu::Backends::all(),
+        dxc,
+        false,
+        |backends, compiler| {
+            tried.push((backends, matches!(compiler, wgpu::Dx12Compiler::Fxc)));
+            backends == wgpu::Backends::VULKAN
+        },
+    );
+    assert_eq!(choice.0, wgpu::Backends::VULKAN | wgpu::Backends::GL);
+    assert_eq!(
+        tried,
+        [
+            (wgpu::Backends::DX12, false),
+            (wgpu::Backends::VULKAN, false)
+        ]
+    );
 }
 
 #[test]
 fn windows_moves_on_from_a_backend_whose_device_fails() {
     // A driver refusing DirectX 12's device ended the app at launch (#768).
     use wgpu::Backends;
-    let chosen = |working: Backends| default_backends(true, |backends| working.contains(backends));
+    let chosen = |working: Backends| {
+        choose_windows(
+            true,
+            wgpu::Backends::all(),
+            wgpu::Dx12Compiler::Fxc,
+            true,
+            |backends, _| working.contains(backends),
+        )
+        .0
+    };
     assert_eq!(
         chosen(Backends::VULKAN | Backends::GL),
         Backends::VULKAN | Backends::GL
@@ -28,8 +103,72 @@ fn windows_moves_on_from_a_backend_whose_device_fails() {
 
 #[test]
 fn other_systems_keep_their_backends_without_trying_them() {
-    let elsewhere = default_backends(false, |_| panic!("tried a device"));
-    assert!(elsewhere.contains(wgpu::Backends::VULKAN | wgpu::Backends::METAL));
+    let given = wgpu::Backends::VULKAN | wgpu::Backends::METAL;
+    let elsewhere = choose_windows(false, given, wgpu::Dx12Compiler::default(), true, |_, _| {
+        panic!("tried a device")
+    });
+    assert_eq!(elsewhere.0, given);
+}
+
+#[test]
+fn windows_loads_dxc_only_by_absolute_path_from_the_folder_given() {
+    let root = std::env::temp_dir().join(format!(
+        "rawmakase-dxc-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let expected = root.join("dxcompiler.dll");
+
+    // Without a bundled DLL in the folder, fall back to FXC rather than
+    // wgpu's Auto, which would search PATH (#1254).
+    assert!(matches!(
+        dx12_compiler(true, Some(&root), |p| p.is_file()),
+        wgpu::Dx12Compiler::Fxc
+    ));
+
+    // A directory with the DLL's name is ignored.
+    std::fs::create_dir_all(&expected).unwrap();
+    assert!(matches!(
+        dx12_compiler(true, Some(&root), |p| p.is_file()),
+        wgpu::Dx12Compiler::Fxc
+    ));
+    std::fs::remove_dir(&expected).unwrap();
+
+    // A file in the folder is loaded by its exact absolute path.
+    std::fs::write(&expected, b"dxc").unwrap();
+    match dx12_compiler(true, Some(&root), |p| p.is_file()) {
+        wgpu::Dx12Compiler::DynamicDxc { dxc_path } => {
+            assert_eq!(std::path::Path::new(&dxc_path), expected.as_path());
+            assert!(std::path::Path::new(&dxc_path).is_absolute());
+        }
+        other => panic!("expected DynamicDxc from the folder, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn windows_never_passes_a_relative_dxc_path_and_other_systems_skip_probing() {
+    // A missing or relative folder falls back to FXC so Windows never searches
+    // PATH for a bare "dxcompiler.dll".
+    assert!(matches!(
+        dx12_compiler(true, None, |_| true),
+        wgpu::Dx12Compiler::Fxc
+    ));
+    assert!(matches!(
+        dx12_compiler(true, Some(std::path::Path::new("app")), |_| true),
+        wgpu::Dx12Compiler::Fxc
+    ));
+    assert!(matches!(
+        dx12_compiler(
+            false,
+            Some(&std::env::temp_dir().join("rawmakase")),
+            |_| panic!("probed filesystem on non-Windows")
+        ),
+        wgpu::Dx12Compiler::Auto
+    ));
 }
 
 #[test]
@@ -77,11 +216,12 @@ fn gpu_clarity_reconstructs_fine_edges_like_the_cpu() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let samples = Arc::new(Samples {
         width: w,
         height: h,
-        pixels: image.pixels.clone(),
+        pixels: image.pixels.to_vec(),
         positions: (0..w * h)
             .map(|i| [(i % w) as f32, (i / w) as f32])
             .collect(),
@@ -92,7 +232,7 @@ fn gpu_clarity_reconstructs_fine_edges_like_the_cpu() -> Result<()> {
         )),
         ..Default::default()
     };
-    let mut gpu = Processor::new()?;
+    let mut gpu = Processor::new(&Default::default())?;
     let cancel = AtomicBool::new(false);
     let source = Source::new(&image);
     // Reusing the processor while crossing zero also checks the absent/present
@@ -134,8 +274,14 @@ fn gpu_clarity_reconstructs_fine_edges_like_the_cpu() -> Result<()> {
             if let Some(weights) = &weights {
                 assert!(params.set_masks(source, &recipe, Some(weights)));
             }
-            let expected = develop_samples(source, &recipe, &samples, &cancel, weights.as_ref())?;
-            let actual = gpu.develop(&samples, &params, &cancel)?;
+            let expected = develop_samples(
+                source,
+                &recipe,
+                &samples,
+                Cancel::new(&cancel),
+                weights.as_ref(),
+            )?;
+            let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
             let max = actual
                 .pixels
                 .iter()
@@ -191,11 +337,12 @@ fn gpu_measured_tails_match_cpu_globally_and_in_masks() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let samples = Arc::new(Samples {
         width: 240,
         height: 240,
-        pixels: image.pixels.clone(),
+        pixels: image.pixels.to_vec(),
         positions: (0..240 * 240)
             .map(|i| [(i % 240) as f32, (i / 240) as f32])
             .collect(),
@@ -206,7 +353,7 @@ fn gpu_measured_tails_match_cpu_globally_and_in_masks() -> Result<()> {
         )),
         ..Default::default()
     };
-    let mut gpu = Processor::new()?;
+    let mut gpu = Processor::new(&Default::default())?;
     let cancel = AtomicBool::new(false);
     let source = Source::new(&image);
     for adjust in [
@@ -228,6 +375,28 @@ fn gpu_measured_tails_match_cpu_globally_and_in_masks() -> Result<()> {
         },
         LocalAdjust {
             shadows: 1.,
+            ..Default::default()
+        },
+        // Both together, in each sign combination and at unequal amounts: each curve
+        // is blended toward its extreme (`local_tone_rule::Pair`).
+        LocalAdjust {
+            shadows: 0.8,
+            highlights: -0.6,
+            ..Default::default()
+        },
+        LocalAdjust {
+            shadows: -0.5,
+            highlights: 1.,
+            ..Default::default()
+        },
+        LocalAdjust {
+            shadows: 1.,
+            highlights: 0.25,
+            ..Default::default()
+        },
+        LocalAdjust {
+            shadows: -0.3,
+            highlights: -0.9,
             ..Default::default()
         },
         LocalAdjust {
@@ -259,8 +428,14 @@ fn gpu_measured_tails_match_cpu_globally_and_in_masks() -> Result<()> {
             if let Some(weights) = &weights {
                 assert!(params.set_masks(source, &recipe, Some(weights)));
             }
-            let expected = develop_samples(source, &recipe, &samples, &cancel, weights.as_ref())?;
-            let actual = gpu.develop(&samples, &params, &cancel)?;
+            let expected = develop_samples(
+                source,
+                &recipe,
+                &samples,
+                Cancel::new(&cancel),
+                weights.as_ref(),
+            )?;
+            let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
             let max = actual
                 .pixels
                 .iter()
@@ -277,7 +452,7 @@ fn gpu_measured_tails_match_cpu_globally_and_in_masks() -> Result<()> {
 #[test]
 #[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
 fn gpu_matches_cpu_finishing_and_reuses_buffers() -> Result<()> {
-    let mut gpu = Processor::new()?;
+    let mut gpu = Processor::new(&Default::default())?;
     eprintln!("GPU: {}", gpu.name());
     let cancel = AtomicBool::new(false);
     for (w, h) in [(97, 63), (1, 33), (33, 1), (1, 1)] {
@@ -294,7 +469,8 @@ fn gpu_matches_cpu_finishing_and_reuses_buffers() -> Result<()> {
         };
         for amount in [0., 0.7] {
             for max_edge in [0, 1, 17, 90] {
-                for radius in [0.5, 3.] {
+                // A reduced decode's photo scale takes the sigma below half a pixel.
+                for (radius, scale) in [(0.5, 1.), (3., 1.), (0.5, 0.5), (1., 0.5)] {
                     let recipe = Recipe {
                         sharpening: amount,
                         sharpening_radius: radius,
@@ -302,11 +478,13 @@ fn gpu_matches_cpu_finishing_and_reuses_buffers() -> Result<()> {
                         sharpening_detail: 0.8,
                         ..Recipe::default()
                     };
+                    let sigma = crate::develop::sharpening::Sharpener::new(&recipe).sigma * scale;
                     let mut expected = image.clone();
-                    crate::develop::quality::sharpen(&mut expected, &recipe);
+                    crate::develop::quality::sharpen_at(&mut expected, &recipe, sigma).unwrap();
                     let expected = crate::develop::quality::resize(expected, max_edge);
                     for _ in 0..2 {
-                        let actual = gpu.finish(&image, &recipe, max_edge, &cancel)?;
+                        let actual =
+                            gpu.finish(&image, &recipe, sigma, max_edge, Cancel::new(&cancel))?;
                         assert_eq!(
                             (actual.width, actual.height),
                             (expected.width, expected.height)
@@ -320,7 +498,7 @@ fn gpu_matches_cpu_finishing_and_reuses_buffers() -> Result<()> {
                             .fold(0f32, f32::max);
                         assert!(
                             error < 2e-5,
-                            "{w}x{h}, edge={max_edge}, amount={amount}, radius={radius}: {error}"
+                            "{w}x{h}, edge={max_edge}, amount={amount}, radius={radius}, scale={scale}: {error}"
                         );
                     }
                 }
@@ -333,7 +511,10 @@ fn gpu_matches_cpu_finishing_and_reuses_buffers() -> Result<()> {
         height: 1,
         pixels: vec![[0.5; 3]],
     };
-    assert!(gpu.finish(&image, &Recipe::default(), 1, &cancel).is_err());
+    assert!(
+        gpu.finish(&image, &Recipe::default(), 1., 1, Cancel::new(&cancel))
+            .is_err()
+    );
     Ok(())
 }
 
@@ -365,8 +546,9 @@ fn gpu_preview_preserves_regions_spatial_effects_and_falls_back() -> Result<()> 
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
-    let mut renderer = PreviewRenderer::with_gpu();
+    let mut renderer = PreviewRenderer::with_gpu(&Default::default());
     assert!(
         renderer.adapter_name().is_some(),
         "{:?}",
@@ -389,14 +571,14 @@ fn gpu_preview_preserves_regions_spatial_effects_and_falls_back() -> Result<()> 
             }
             // Reduced Fit sizes render from the pyramid on the CPU; full size and
             // regions use GPU finishing.
-            let expected = super::super::quality::render_cancellable(
+            let expected = super::super::quality::render(
                 &image,
                 &recipe.checked()?,
                 0,
                 region,
-                &cancel,
+                Cancel::new(&cancel),
             )?;
-            let actual = renderer.render(&image, &recipe, 0, region, &cancel)?;
+            let actual = renderer.render(&image, &recipe, 0, region, Cancel::new(&cancel))?;
             assert_eq!(renderer.used_gpu(), !spatial || region.is_none());
             assert_eq!(
                 (actual.width, actual.height),
@@ -423,17 +605,109 @@ fn gpu_preview_preserves_regions_spatial_effects_and_falls_back() -> Result<()> 
     };
     assert!(
         renderer
-            .finish(&invalid, &Recipe::default(), 0, &cancel)
+            .finish(&invalid, &Recipe::default(), 1., 0, Cancel::new(&cancel))
             .is_none()
     );
     assert!(renderer.adapter_name().is_none());
     assert!(renderer.fallback_reason().is_some());
     let recipe = Recipe::default();
-    let expected = super::super::quality::render(&image, &recipe.checked()?, 0, None)?;
-    let actual = renderer.render(&image, &recipe, 0, None, &cancel)?;
+    let expected =
+        super::super::quality::render(&image, &recipe.checked()?, 0, None, Cancel::NEVER)?;
+    let actual = renderer.render(&image, &recipe, 0, None, Cancel::new(&cancel))?;
     assert_eq!(actual.pixels, expected.pixels);
     assert!(!renderer.used_gpu());
     Ok(())
+}
+
+/// An image too large to finish on the device (beyond its buffers, then its
+/// dispatches) is left to the CPU, and the GPU stays on for the next one: the
+/// check is made before the GPU is asked, on the image's size alone.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn an_image_too_large_to_finish_keeps_the_gpu() {
+    let mut p = crate::develop::PreviewRenderer::with_gpu(&Default::default());
+    assert!(p.gpu().is_some(), "{:?}", p.fallback_reason());
+    let cancel = AtomicBool::new(false);
+    // 2.4 GB of float RGB, past every device's 2 GiB binding; then a row
+    // wider than 65,535 workgroups of 16.
+    for (width, height) in [(20_000, 10_000), (2_000_000, 2)] {
+        let image = Rendered {
+            width,
+            height,
+            pixels: Vec::new(),
+        };
+        let finished =
+            (p.backend()).finish(&image, &Recipe::default(), 1., 0, Cancel::new(&cancel));
+        assert!(finished.is_none());
+        assert!(
+            p.gpu().is_some(),
+            "{width} × {height}: {:?}",
+            p.fallback_reason()
+        );
+    }
+}
+
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn a_region_beyond_the_gpu_limits_renders_on_the_cpu_and_keeps_the_gpu() {
+    use crate::{
+        camera_data::{CameraImage, Metadata},
+        develop::{
+            PreviewRenderer,
+            pipeline::{Samples, pixel_params::PixelParams},
+        },
+    };
+    let mut p = PreviewRenderer::with_gpu(&Default::default());
+    assert!(p.gpu().is_some(), "{:?}", p.fallback_reason());
+    let cancel = AtomicBool::new(false);
+    let params = PixelParams {
+        params: Vec::new(),
+        tables: Vec::new(),
+        weights: Vec::new(),
+        grid: None,
+        color: None,
+    };
+    // Over the develop memory budget, then over the device's buffer limits; their
+    // size alone, as the region is refused before its pixels are read.
+    for edge in [5_000, 40_000] {
+        let samples = std::sync::Arc::new(Samples {
+            width: edge,
+            height: edge,
+            pixels: Vec::new(),
+            positions: Vec::new(),
+        });
+        assert!(
+            p.backend()
+                .develop(&samples, &params, Cancel::new(&cancel))
+                .is_none()
+        );
+        assert!(p.gpu().is_some(), "{edge}: {:?}", p.fallback_reason());
+    }
+    // The next, smaller render still uses the GPU (finishing, at full size).
+    let (width, height) = (400, 300);
+    let image = CameraImage {
+        recovered: Default::default(),
+        width,
+        height,
+        pixels: (0..width * height)
+            .map(|i| [0.2 + (i % 7) as f32 * 0.01, 0.2, 0.1])
+            .collect(),
+        metadata: Metadata {
+            width,
+            height,
+            wb: [1.; 3],
+            daylight_wb: [1.; 3],
+            matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+            ..Default::default()
+        },
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    p.render(&image, &Recipe::default(), 0, None, Cancel::new(&cancel))
+        .unwrap();
+    assert!(p.used_gpu());
 }
 
 /// The GPU per-pixel stage against the CPU reference, over recipes that exercise every
@@ -473,6 +747,7 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     });
     // The same with its darkest level lifted to about 2^-6, where Camera Raw's default
     // black adapts to it (`GlobalTone`'s default black).
@@ -510,12 +785,22 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
     });
     let plain = CameraProfile::camera_matrix_default(&metadata).unwrap();
     let tables = plain.clone().with_test_tables();
+    // Converted negatives' tables are neutral at zero saturation, as a real profile's
+    // are: a print takes colours above white to neutral white, whose float noise
+    // otherwise reads a hue, and with it another cell, on each side.
+    let neutral_tables = plain.clone().with_neutral_test_tables();
     let base = |profile: &CameraProfile| Recipe {
         profile: Some(Arc::new(profile.clone())),
         temperature: 5000.,
         ..Default::default()
     };
     let mut recipes = vec![base(&plain), base(&tables)];
+    // A look's channel curves: red lifted, blue ending below white, green unchanged.
+    recipes.push(base(&tables.clone().with_test_look_channels([
+        &[[0., 0.12], [0.5, 0.59], [1., 1.]],
+        &[[0., 0.], [1., 1.]],
+        &[[0., 0.], [0.5, 0.43], [1., 0.9]],
+    ])));
     // A look's RGB tables: 3D and 1D, clipping and extending the gamut.
     let rgb_tables = tables.clone().with_test_rgb_tables();
     recipes.extend(rgb_tables.iter().map(base));
@@ -528,6 +813,20 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
     let mut r = base(&rgb_tables[3]);
     r.grading[1] = [0.1, 0.3, 0.];
     recipes.push(r);
+    // Strong S master point curve across Refine Saturation 0, 50 and 100 (exercises both
+    // C1-smooth endpoint clamping and per-channel Photoshop-luma Refine Saturation).
+    for refine in [0., 0.5, 1.] {
+        let mut s = base(&tables);
+        s.curve.points = vec![
+            [0., 0.],
+            [64. / 255., 28. / 255.],
+            [128. / 255., 128. / 255.],
+            [192. / 255., 228. / 255.],
+            [1., 1.],
+        ];
+        s.curve_saturation = refine;
+        recipes.push(s);
+    }
     let mut r = base(&tables);
     r.exposure = 0.7;
     r.contrast = 0.4;
@@ -541,7 +840,7 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
     r.black_point = 0.02;
     r.white_point = 0.97;
     r.midtone = 1.2;
-    // Positive Dehaze removes the photo's haze, negative uses the measured tables.
+    // Positive and negative Dehaze share the photo's haze model.
     let toned = recipes.len();
     recipes.push(r.clone());
     let mut negative = r.clone();
@@ -589,11 +888,24 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
     measured.hsl = [[0.; 3]; 8];
     measured.vibrance = 0.;
     measured.saturation = -1.;
+    recipes.push(measured.clone());
+    // RAW SDR Vibrance across positive and negative extremes, with and without Saturation.
+    measured.saturation = 0.;
+    measured.vibrance = 1.;
+    recipes.push(measured.clone());
+    measured.vibrance = -1.;
+    recipes.push(measured.clone());
+    measured.saturation = -0.5;
+    measured.vibrance = 0.5;
     recipes.push(measured);
     // Black & white from the chart tables, with a mix between measured positions.
     let mut mono = r.clone();
     mono.effects.monochrome = true;
     mono.effects.gray_mix = [0.3, -0.7, 0.1, 0., -0.2, 0.9, 0., -1.];
+    recipes.push(mono.clone());
+    // Color grading tones the black & white gray (#1187).
+    mono.grading = [[0.58, 0.4, 0.2], [0.08, 0.3, -0.3], [0.11, 0.6, 0.5]];
+    mono.effects.global_grade = [0.6, 0.25, -0.2];
     recipes.push(mono);
     // Point Color: overlapping swatches, one across red, with Variance and Range.
     let mut warm = crate::model::point_color::PointColor::sampled([0.6, 0.5, 0.2]);
@@ -619,19 +931,121 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
     r.effects.monochrome = true;
     r.effects.gray_mix = [0.2, -0.3, 0.1, 0.4, -0.2, 0.3, 0., -0.1];
     recipes.push(r);
-    let mut gpu = Processor::new()?;
+    // SDR RAW (Auto default black) L255 scalar gain paths: negative Whites + positive
+    // Blacks above +25, positive Whites overshoot + positive Blacks above +25, and negative
+    // Exposure + positive Whites.
+    recipes.push(Recipe {
+        whites: -0.6,
+        blacks: 0.6,
+        ..base(&plain)
+    });
+    recipes.push(Recipe {
+        whites: 0.8,
+        blacks: 0.8,
+        ..base(&plain)
+    });
+    recipes.push(Recipe {
+        exposure: -1.5,
+        whites: 1.0,
+        ..base(&plain)
+    });
+    // SDR RAW with DefaultBlackRender::None (`!black_point && !rendered`): L255 scalar
+    // gains apply to negative Whites and all positive Blacks (> 0, including <= +25).
+    let none_raw = CameraProfile::embedded(&metadata);
+    recipes.push(Recipe {
+        whites: -0.6,
+        blacks: 0.6,
+        ..base(&none_raw)
+    });
+    recipes.push(Recipe {
+        whites: 0.8,
+        blacks: 0.2,
+        ..base(&none_raw)
+    });
+    // A scanned negative's conversion, colour and black & white, with the controls
+    // that read the converted photo.
+    {
+        use crate::model::negative::{FilmType, NegativeConversion};
+        let colour = NegativeConversion {
+            base: [1.4, 0.9, 1.2],
+            dmin: [0.1, 0.15, 0.2],
+            dmax: [1.6, 1.3, 1.5],
+            ..NegativeConversion::new(FilmType::Colour)
+        };
+        let mut r = Recipe {
+            negative: Some(colour.clone()),
+            exposure: 0.3,
+            contrast: 0.4,
+            shadows: 0.3,
+            ..base(&neutral_tables)
+        };
+        r.effects.dehaze = 0.2;
+        recipes.push(r);
+        // Whites and Blacks on a print's white curve, after its shoulder.
+        recipes.push(Recipe {
+            negative: Some(colour.clone()),
+            whites: -0.4,
+            blacks: 0.3,
+            ..base(&neutral_tables)
+        });
+        // With HDR on: the master refuses a conversion, so the edit renders as its
+        // SDR rendition, the print.
+        let mut hdr = Recipe {
+            negative: Some(colour.clone()),
+            ..base(&neutral_tables)
+        };
+        hdr.hdr.enabled = true;
+        assert!(crate::model::hdr::check_recipe(&hdr).is_err());
+        recipes.push(hdr.resolved(&metadata).into_owned());
+        recipes.push(Recipe {
+            negative: Some(colour.with_film(FilmType::BlackWhite)),
+            ..base(&plain)
+        });
+        // No base picked: the black point at the thin end, above the scan's white.
+        recipes.push(Recipe {
+            negative: Some(NegativeConversion {
+                dmin: [0.3, 0.35, 0.4],
+                dmax: [1.6, 1.5, 1.7],
+                ..NegativeConversion::new(FilmType::Colour)
+            }),
+            ..base(&plain)
+        });
+        // Valid extreme channel range whose dark pixels hit the exponent clamp.
+        recipes.push(Recipe {
+            negative: Some(NegativeConversion {
+                film: FilmType::Colour,
+                base: [1.; 3],
+                dmin: [0.; 3],
+                dmax: [0.05, 5., 5.],
+            }),
+            ..base(&plain)
+        });
+    }
+    let mut gpu = Processor::new(&Default::default())?;
     let cancel = AtomicBool::new(false);
     // The swatches select part of the test image (the same source for both).
     let source = Source::new(&image);
-    let without = develop_samples(source, &recipes[point_colors - 1], &samples, &cancel, None)?;
-    let with = develop_samples(source, &recipes[point_colors], &samples, &cancel, None)?;
+    let without = develop_samples(
+        source,
+        &recipes[point_colors - 1],
+        &samples,
+        Cancel::new(&cancel),
+        None,
+    )?;
+    let with = develop_samples(
+        source,
+        &recipes[point_colors],
+        &samples,
+        Cancel::new(&cancel),
+        None,
+    )?;
     let changed = (with.pixels.iter().zip(&without.pixels))
         .filter(|(a, b)| (0..3).any(|c| (a[c] - b[c]).abs() > 0.01))
         .count();
     assert!(changed > with.pixels.len() / 50, "{changed} pixels changed");
     let lifted_recipes = [recipes[1].clone(), recipes[toned].clone()];
     // A rendered file (its pseudo-scene, as `photo::open_source` gives it): its 8-bit
-    // levels and colours as its own samples, and the wide samples above, at its
+    // levels and colors as its own samples, and the wide samples above, at its
     // defaults, with Whites and Blacks, and edited as a photo is.
     let srgb: Vec<[u8; 3]> = (0..=255u8)
         .map(|v| [v; 3])
@@ -644,7 +1058,7 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
     let rendered_samples = Arc::new(Samples {
         width: srgb.len() as u32,
         height: 1,
-        pixels: rendered.pixels.clone(),
+        pixels: rendered.pixels.to_vec(),
         positions: (0..srgb.len()).map(|i| [i as f32, 0.]).collect(),
     });
     let untouched = Recipe::for_rendered(&rendered.metadata);
@@ -675,7 +1089,14 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
             r.update_wb(&rendered.metadata);
             r
         },
-        // The cool magenta corner, where the camera stage holds blue at 0.
+        // The cool-magenta 16× transition (`clip[2] = 0.375`, blue attenuated but
+        // positive) and the deep cool-magenta corner (`clip[2] = 0.375`, where the
+        // 16×-capped matrix takes grey blue below 0 into `scene_tone::rgb_tone`).
+        Recipe {
+            incremental_temperature: -25.,
+            incremental_tint: 100.,
+            ..untouched.clone()
+        },
         Recipe {
             incremental_temperature: -75.,
             incremental_tint: 75.,
@@ -689,11 +1110,17 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
                 .iter()
                 .flat_map(|r| [(&rendered, r, &rendered_samples), (&rendered, r, &samples)]),
         );
+    // Converted negatives whose print rolls highlights off above white.
+    let mut shoulders = 0;
     for (i, (image, recipe, samples)) in cases.enumerate() {
         let source = Source::new(image);
         let params = pixel_params(source, recipe).expect("GPU port covers this recipe");
-        let expected = develop_samples(source, recipe, samples, &cancel, None)?;
-        let actual = gpu.develop(samples, &params, &cancel)?;
+        if recipe.negative.is_some() {
+            shoulders += (params.get(crate::develop::pipeline::pixel_params::slot::SCENE_PRINT)[1]
+                > 0.) as usize;
+        }
+        let expected = develop_samples(source, recipe, samples, Cancel::new(&cancel), None)?;
+        let actual = gpu.develop(samples, &params, Cancel::new(&cancel))?;
         // At a rendered file's defaults the GPU reproduces the file, as the CPU does.
         if std::ptr::eq(samples, &rendered_samples) && std::ptr::eq(recipe, &rendered_recipes[0]) {
             let off = |pixels: &[[f32; 3]]| -> Vec<_> {
@@ -718,17 +1145,30 @@ fn gpu_develop_matches_cpu_pixel_stage() -> Result<()> {
             .map(|(a, b)| (a - b).abs())
             .collect();
         let mean = d.iter().sum::<f32>() / d.len() as f32;
-        let mut sorted = d.clone();
+        let mut sorted = d;
         sorted.sort_by(f32::total_cmp);
         let (p999, max) = (sorted[sorted.len() * 999 / 1000], sorted[sorted.len() - 1]);
         eprintln!("recipe {i}: max {max:.6}, 99.9% {p999:.6}, mean {mean:.8}");
-        // Near-neutral pixels have an unstable Oklab hue angle, which can move them to
-        // another Monochrome band; everything else agrees to float precision.
+        // Near-neutral pixels have an unstable Oklab/ProPhoto hue angle after the
+        // sRGB↔Oklab round-trip (`d ~ 1e-7`), which can pick a different `s = 0` hue
+        // cell of `black_white_chart.bin` (2^-0.00075 = 0.99948 vs 2^+0.00025 = 1.00017,
+        // a 0.00030 / 0.08-code-value step at white). Previously, post-curve Saturation/
+        // Vibrance in `ColorMixer` shifted clipped white slightly off [1, 1, 1]; with
+        // RAW SDR Saturation/Vibrance running before `ProfileToneCurve`, ~15% of test
+        // samples enter `black_white_stage` at exact [1, 1, 1] and hit this ~0.00030
+        // CPU-vs-Metal FMA rounding step (mean ~4.6e-5); every non-monochrome recipe
+        // stays below 2e-5 (actual <= 1.5e-6).
+        let mean_limit = if recipe.effects.monochrome {
+            6e-5
+        } else {
+            2e-5
+        };
         assert!(
-            p999 < 1e-3 && max < 0.02 && mean < 2e-5,
+            p999 < 1e-3 && max < 0.02 && mean < mean_limit,
             "recipe {i}: max {max}, 99.9% {p999}, mean {mean}"
         );
     }
+    assert!(shoulders >= 2, "{shoulders} prints with a shoulder");
     Ok(())
 }
 
@@ -817,7 +1257,7 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
                     .collect(),
             }),
             // Off the image centre, as Nikon's and DNG opcodes' centres are. This image's
-            // three-pixel stripes, with colour noise reduction and sharpening, turn the
+            // three-pixel stripes, with color noise reduction and sharpening, turn the
             // GPU's rounding of sample positions (a few ulps, 4e-5 px at x = 144) into
             // up to 7 levels at single pixels for some centres left of the middle (0.46,
             // 0.47), where the samples themselves agree within 2e-5.
@@ -843,7 +1283,7 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
         pixels: (0..w * h)
             .map(|i| {
                 let (x, y) = ((i % w) as f32, (i / w) as f32);
-                // A finite constant-colour strip exercises one-sided coherence
+                // A finite constant-color strip exercises one-sided coherence
                 // at its boundary, alongside the varied surrounding texture.
                 if (32..68).contains(&(i / w)) {
                     let period = if ca_only && y >= 50. { 3.8 } else { 3.03 };
@@ -868,6 +1308,7 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let profile = CameraProfile::camera_matrix_default(&metadata)
         .unwrap()
@@ -882,7 +1323,7 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
         sharpening_masking: 0.3,
         ..Default::default()
     };
-    let mut gpu = PreviewRenderer::with_gpu();
+    let mut gpu = PreviewRenderer::with_gpu(&Default::default());
     let mut cpu = PreviewRenderer::default();
     let cancel = AtomicBool::new(false);
     // `ca`: 1 the measured aberration alone, 2 with the built-in distortion. Each
@@ -972,12 +1413,20 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
                 monitor: None,
                 navigator: Some(20),
                 thumbnail: Some(30),
+                scope: Some(25),
                 samples: true,
+                pixels: true,
                 drawn: Vec::new(),
             };
-            let expected = cpu.render(&image, &recipe, max_edge, region, &cancel)?;
-            let Output::Frame(frame) =
-                gpu.render_to(&image, &recipe, max_edge, region, &cancel, Some(&display))?
+            let expected = cpu.render(&image, &recipe, max_edge, region, Cancel::new(&cancel))?;
+            let Output::Frame(frame) = gpu.render_to(
+                &image,
+                &recipe,
+                max_edge,
+                region,
+                Cancel::new(&cancel),
+                Some(&display),
+            )?
             else {
                 panic!("{:?}", gpu.fallback_reason());
             };
@@ -991,6 +1440,18 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
             // The photo stayed on the device: sampled there, not on the CPU.
             assert!(!processor.resident.as_ref().unwrap().samples.is_empty());
             let mut actual = read_texture(processor, &frame.texture)?;
+            // The frame read back as RGBA is the texture, opaque, row by row
+            // whatever the copy's row padding (none of these widths is aligned).
+            let (width, height, rgba) = frame.pixels.as_ref().expect("asked for");
+            assert_eq!((*width, *height), (frame.width, frame.height));
+            assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+            assert!(
+                (rgba.as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2]])).eq(actual
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
+                    .copied())
+            );
             // A value within float rounding of a clipping threshold may land on
             // either side of it; such pixels are compared without the overlay.
             let near = |v: f32| {
@@ -1026,7 +1487,35 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
                 "{label}: largest difference {worst}, {changed} of {} values",
                 rgb.len()
             );
-            assert!(worst <= 1, "{label}: largest difference {worst}");
+            // Inside this fixture's synthetic constant-color 3.03-pixel X-Trans stripe
+            // strip, GPU Texture's 1/8192 EV (`i16`) quantization can round a boundary
+            // pixel by 1 step (~2e-5), flipping `stripe_ca_sample`'s binary threshold on
+            // an isolated pixel under `ca == 2` just like the `4e-5 px` sample rounding
+            // noted on `centre` above. Keep strict `<= 1` everywhere else and bound
+            // isolated `ca == 2` outliers tightly.
+            let check_rgb_diff = |actual: &[u8], expected: &[u8], kind: &str| {
+                let worst = actual
+                    .iter()
+                    .zip(expected)
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                if spatial && ca == 2 {
+                    let over_one = actual
+                        .iter()
+                        .copied()
+                        .zip(expected.iter().copied())
+                        .filter(|&(a, b)| a.abs_diff(b) > 1)
+                        .count();
+                    assert!(
+                        worst <= 4 && over_one <= 6,
+                        "{label}: {kind} largest difference {worst} ({over_one} values > 1)"
+                    );
+                } else {
+                    assert!(worst <= 1, "{label}: {kind} largest difference {worst}");
+                }
+            };
+            check_rgb_diff(&actual, &rgb, "frame");
             let histogram = expected.histogram();
             // Counted from the same values, so within the GPU's float rounding.
             let clipped =
@@ -1047,17 +1536,24 @@ fn check_presented_previews(w: u32, h: u32, ca_only: bool) -> Result<()> {
             assert_eq!(navigator.width().max(navigator.height()), 20);
             let (tw, th, bytes) = frame.thumbnail.as_ref().unwrap();
             assert_eq!(((*tw).max(*th), bytes.len()), (30, (tw * th * 3) as usize));
+            // The vectorscope's copy is the plain photo reduced as the CPU reduces
+            // its pixels (`quality::reduced`): from 8-bit values, so within a
+            // level or two.
+            let (vw, vh, scope) = frame.scope.as_ref().unwrap();
+            let reduced = crate::develop::quality::reduced(&expected, 25);
+            assert_eq!((*vw, *vh), (reduced.width, reduced.height), "{label}");
+            let worst = scope
+                .iter()
+                .zip(reduced.rgb8())
+                .map(|(a, b)| a.abs_diff(b))
+                .max()
+                .unwrap();
+            assert!(worst <= 2, "{label}: vectorscope copy differs by {worst}");
             // The loupe's samples are the photo without the clipping overlay.
             let (sw, sh, samples) = frame.samples.as_ref().unwrap();
             assert_eq!((*sw, *sh), (frame.width, frame.height));
             let plain = expected.rgb8();
-            let worst = samples
-                .iter()
-                .zip(&plain)
-                .map(|(a, b)| a.abs_diff(*b))
-                .max()
-                .unwrap();
-            assert!(worst <= 1, "{label}: loupe samples differ by {worst}");
+            check_rgb_diff(samples, &plain, "loupe samples");
         }
     }
     Ok(())
@@ -1090,6 +1586,7 @@ fn panning_never_writes_the_drawn_region() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let recipe = Recipe {
         profile: Some(std::sync::Arc::new(
@@ -1099,7 +1596,7 @@ fn panning_never_writes_the_drawn_region() -> Result<()> {
         )),
         ..Default::default()
     };
-    let mut gpu = PreviewRenderer::with_gpu();
+    let mut gpu = PreviewRenderer::with_gpu(&Default::default());
     let cancel = AtomicBool::new(false);
     let mut drawn: Option<(wgpu::Texture, u64)> = None;
     for x in [0, 4, 8, 12, 16] {
@@ -1109,7 +1606,9 @@ fn panning_never_writes_the_drawn_region() -> Result<()> {
             monitor: None,
             navigator: None,
             thumbnail: None,
+            scope: None,
             samples: false,
+            pixels: false,
             drawn: drawn.iter().map(|(t, _)| t.clone()).collect(),
         };
         let Output::Frame(frame) = gpu.render_to(
@@ -1117,7 +1616,7 @@ fn panning_never_writes_the_drawn_region() -> Result<()> {
             &recipe,
             0,
             Some([x, 10, 60, 40]),
-            &cancel,
+            Cancel::new(&cancel),
             Some(&display),
         )?
         else {
@@ -1175,6 +1674,7 @@ fn gpu_masks_match_cpu_pixel_stage() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     });
     let n = 4000;
     let samples = Arc::new(Samples {
@@ -1243,7 +1743,7 @@ fn gpu_masks_match_cpu_pixel_stage() -> Result<()> {
     for (m, a) in r.masks.iter_mut().zip(adjust) {
         m.adjust = a;
     }
-    let mut gpu = Processor::new()?;
+    let mut gpu = Processor::new(&Default::default())?;
     let cancel = AtomicBool::new(false);
     let source = Source::from(image.as_ref());
     r.whites = 0.3;
@@ -1253,8 +1753,8 @@ fn gpu_masks_match_cpu_pixel_stage() -> Result<()> {
         r.effects.dehaze = dehaze;
         let mut params = pixel_params(source, &r).expect("GPU port covers this recipe");
         assert!(params.set_masks(source, &r, Some(&weights)));
-        let expected = develop_samples(source, &r, &samples, &cancel, Some(&weights))?;
-        let actual = gpu.develop(&samples, &params, &cancel)?;
+        let expected = develop_samples(source, &r, &samples, Cancel::new(&cancel), Some(&weights))?;
+        let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
         let d: Vec<f32> = actual
             .pixels
             .iter()
@@ -1289,8 +1789,10 @@ fn shaders_are_valid_wgsl() {
         color: false,
         local: false,
         dehaze: false,
+        hdr: false,
+        output_space: crate::color::OutputSpace::Srgb,
     };
-    let modules: [(&str, String, &[&str]); 6] = [
+    let modules: [(&str, String, &[&str]); 7] = [
         (
             "develop.wgsl",
             prelude.clone()
@@ -1300,7 +1802,12 @@ fn shaders_are_valid_wgsl() {
         ),
         (
             "develop.wgsl, lean variant",
-            prelude + &lean.constants() + include_str!("develop.wgsl"),
+            prelude.clone() + &lean.constants() + include_str!("develop.wgsl"),
+            &["develop"],
+        ),
+        (
+            "develop.wgsl, HDR variant",
+            prelude + &super::develop::Variant::HDR.constants() + include_str!("develop.wgsl"),
             &["develop"],
         ),
         (
@@ -1361,9 +1868,101 @@ fn previews_submit_only_once_the_window_surface_is_reconfigured() {
     preview.join().unwrap();
 }
 
+/// The device lets go of a photo that was left even when the next render uploads
+/// nothing: one with no display, as the whole photo's histogram at 100% is rendered,
+/// takes the CPU path, and the photo before it stayed on the device, its image and
+/// every cached stage keyed by it alive.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+#[allow(clippy::approx_constant)] // Exact camera matrix coefficients.
+fn the_device_lets_go_of_a_photo_left_when_the_next_render_uploads_none() -> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata},
+        camera_profiles::CameraProfile,
+        develop::{PreviewRenderer, quality::Output},
+    };
+    use std::sync::Arc;
+    let (w, h) = (157, 103);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        wb: [2.02, 1., 1.89],
+        cam_xyz: [
+            [1.1434, -0.4948, -0.121],
+            [-0.3746, 1.2042, 0.1903],
+            [-0.0666, 0.1479, 0.5235],
+        ],
+        ..Default::default()
+    };
+    let photo = |gain: f32| CameraImage {
+        width: w,
+        height: h,
+        pixels: (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let v = gain * (0.2 + 0.25 * (x * 0.17).sin() * (y * 0.11).cos());
+                [v * 1.3, v, v * 0.8]
+            })
+            .collect(),
+        metadata: metadata.clone(),
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    let profile = CameraProfile::camera_matrix_default(&metadata)
+        .unwrap()
+        .with_test_tables();
+    let recipe = Recipe {
+        profile: Some(Arc::new(profile)),
+        contrast: 0.3,
+        ..Default::default()
+    };
+    let display = super::Display {
+        slot: super::Slot::Whole,
+        clipping: crate::rendered::ClipOverlay::NONE,
+        monitor: None,
+        navigator: None,
+        thumbnail: None,
+        scope: None,
+        samples: false,
+        pixels: false,
+        drawn: Vec::new(),
+    };
+    let cancel = AtomicBool::new(false);
+    let mut renderer = PreviewRenderer::with_gpu(&Default::default());
+    let first = photo(1.);
+    let Output::Frame(_) = renderer.render_to(
+        &first,
+        &recipe,
+        90,
+        None,
+        Cancel::new(&cancel),
+        Some(&display),
+    )?
+    else {
+        panic!("{:?}", renderer.fallback_reason());
+    };
+    // The photo's level is on the device while it is the photo shown.
+    let on_device = |renderer: &PreviewRenderer| {
+        let resident = renderer.gpu().unwrap().resident.as_ref().unwrap();
+        (resident.photo.is_some(), resident.samples.len())
+    };
+    assert_eq!(on_device(&renderer), (true, 1));
+    let left = Arc::downgrade(first.recovered.get().unwrap());
+    drop(first);
+    // The next photo, rendered with no display: nothing is uploaded.
+    let second = photo(0.7);
+    renderer.render(&second, &recipe, 90, None, Cancel::new(&cancel))?;
+    assert_eq!(on_device(&renderer), (false, 0));
+    assert_eq!(left.strong_count(), 0, "the photo left is still held");
+    Ok(())
+}
+
 /// While the Basic sliders move, the Contrast pivot and the Shadows/Highlights map's
 /// base are kept with the photo's measures, the map's grids on the device, and the
-/// develop pass keeps its camera colour: every frame is the one a renderer that
+/// develop pass keeps its camera color: every frame is the one a renderer that
 /// measures and builds everything again presents.
 #[test]
 #[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
@@ -1402,6 +2001,7 @@ fn kept_stages_present_the_frames_of_a_fresh_renderer() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     });
     let profile = CameraProfile::camera_matrix_default(&metadata)
         .unwrap()
@@ -1418,11 +2018,13 @@ fn kept_stages_present_the_frames_of_a_fresh_renderer() -> Result<()> {
         monitor: None,
         navigator: None,
         thumbnail: None,
+        scope: None,
         samples: false,
+        pixels: false,
         drawn: Vec::new(),
     };
     let cancel = AtomicBool::new(false);
-    let mut warm = PreviewRenderer::with_gpu();
+    let mut warm = PreviewRenderer::with_gpu(&Default::default());
     let edits: [&dyn Fn(&mut Recipe); 12] = [
         &|_| {},
         &|_| {},
@@ -1439,7 +2041,7 @@ fn kept_stages_present_the_frames_of_a_fresh_renderer() -> Result<()> {
     ];
     let frame = |renderer: &mut PreviewRenderer, r: &Recipe| -> Result<Vec<u8>> {
         let Output::Frame(frame) =
-            renderer.render_to(&image, r, 90, None, &cancel, Some(&display))?
+            renderer.render_to(&image, r, 90, None, Cancel::new(&cancel), Some(&display))?
         else {
             panic!("{:?}", renderer.fallback_reason());
         };
@@ -1448,18 +2050,18 @@ fn kept_stages_present_the_frames_of_a_fresh_renderer() -> Result<()> {
     for edit in edits {
         edit(&mut recipe);
         let kept = frame(&mut warm, &recipe)?;
-        let fresh = frame(&mut PreviewRenderer::with_gpu(), &recipe)?;
+        let fresh = frame(&mut PreviewRenderer::with_gpu(&Default::default()), &recipe)?;
         assert!(kept == fresh, "{recipe:?}");
     }
-    // The camera colour was kept and read, not computed per frame.
+    // The camera color was kept and read, not computed per frame.
     let gpu = warm.gpu().unwrap();
     assert!(gpu.kept.iter().any(|k| k.read_once()));
     Ok(())
 }
 
 /// A develop pass recorded but never submitted, a render cancelled on the way, writes
-/// no kept camera colour, even once a pass over other samples is submitted: the next
-/// render of its samples computes the colour again rather than read what is not there.
+/// no kept camera color, even once a pass over other samples is submitted: the next
+/// render of its samples computes the color again rather than read what is not there.
 #[test]
 #[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
 fn an_unsubmitted_pass_leaves_its_kept_colour_unwritten() -> Result<()> {
@@ -1491,6 +2093,7 @@ fn an_unsubmitted_pass_leaves_its_kept_colour_unwritten() -> Result<()> {
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let samples = |step: usize| {
         Arc::new(Samples {
@@ -1513,18 +2116,18 @@ fn an_unsubmitted_pass_leaves_its_kept_colour_unwritten() -> Result<()> {
     };
     let mut params = pixel_params(Source::new(&image), &recipe).expect("supported recipe");
     params.color = Some(color_recipe(&recipe));
-    let mut gpu = Processor::new()?;
+    let mut gpu = Processor::new(&Default::default())?;
     let cancel = AtomicBool::new(false);
-    let expected = gpu.develop(&fit, &params, &cancel)?;
-    // The second render of the recipe would keep the colour, but is cancelled after
+    let expected = gpu.develop(&fit, &params, Cancel::new(&cancel))?;
+    // The second render of the recipe would keep the color, but is cancelled after
     // recording its pass.
     let mut encoder = gpu.device.create_command_encoder(&Default::default());
     gpu.record_develop(Input::Cpu(&fit), &params, &mut encoder);
     drop(encoder);
     // Zoomed in, the region renders and submits.
-    gpu.develop(&region, &params, &cancel)?;
+    gpu.develop(&region, &params, Cancel::new(&cancel))?;
     // Back at Fit.
-    let actual = gpu.develop(&fit, &params, &cancel)?;
+    let actual = gpu.develop(&fit, &params, Cancel::new(&cancel))?;
     assert_eq!(actual.pixels, expected.pixels);
     Ok(())
 }
@@ -1608,6 +2211,91 @@ fn installed_zoom_profile_cpu_gpu_agree() -> Result<()> {
         };
         metadata.lens_profiles = library.for_photo(&metadata);
         check_imported_profile_render(metadata, None)?;
+    }
+    Ok(())
+}
+
+/// A DNG's transparency mask (a panorama's empty corners) renders white alike on
+/// the CPU and the GPU, through the lens warp, at Fit, full size and a region.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn a_transparency_mask_renders_white_on_the_gpu_as_on_the_cpu() -> Result<()> {
+    use crate::{
+        camera_data::{Coverage, Metadata},
+        optics::{LensCorrection, Radial},
+    };
+    let knots: Vec<f32> = (0..9).map(|i| i as f32 / 8. * 1.3).collect();
+    let lens = LensCorrection {
+        source: "Synthetic".into(),
+        distortion: Some(Radial {
+            values: knots.iter().map(|r| 1. - 0.05 * r * r).collect(),
+            knots,
+        }),
+        ..Default::default()
+    };
+    assert!(lens.validate());
+    let (w, h) = (150u32, 100u32);
+    // A corner and a band with no image, as a stitch leaves them.
+    let values = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            if x + y < 60 || x > 130 { 0 } else { 255 }
+        })
+        .collect();
+    let metadata = Metadata {
+        make: "Synthetic".into(),
+        width: w,
+        height: h,
+        lens: Some(lens),
+        coverage: Some(std::sync::Arc::new(Coverage::new(w, h, values).unwrap())),
+        ..Default::default()
+    };
+    check_lens_render(metadata, None, &|r: &mut Recipe| {
+        r.lens_builtin = true;
+        r.lens_profile = false;
+    })
+}
+
+/// A DNG's always-on correction (warp, vignette and gain map) switched off
+/// (`Recipe::lens_file_correction`) renders alike on the CPU and the GPU: neither
+/// applies any of it, and the measures leave it out on both (#1289).
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn the_files_own_correction_switched_off_matches_cpu() -> Result<()> {
+    use crate::{
+        camera_data::Metadata,
+        optics::{GainGrid, LensCorrection, Radial},
+    };
+    let lens = LensCorrection {
+        source: LensCorrection::DNG_OPCODES.into(),
+        default_on: true,
+        vignetting: Radial::new(vec![0., 1.], vec![1., 1.8]),
+        vignetting_measured: true,
+        distortion: Radial::new(vec![0., 1.], vec![1., 0.96]),
+        gain_map: Some(GainGrid {
+            points: [2, 2],
+            spacing: [1., 1.],
+            planes: 3,
+            gains: vec![1., 1.2, 1.1, 1.3, 1., 1., 1.4, 1.1, 1., 1.2, 1., 1.5],
+            ..Default::default()
+        }),
+        centre: [0.52, 0.48],
+        ..Default::default()
+    };
+    assert!(lens.validate());
+    for on in [true, false] {
+        let metadata = Metadata {
+            make: "Synthetic".into(),
+            width: 150,
+            height: 100,
+            lens: Some(lens.clone()),
+            ..Default::default()
+        };
+        check_lens_render(metadata, None, &|r: &mut Recipe| {
+            r.lens_builtin = true;
+            r.lens_profile = false;
+            r.lens_file_correction = on;
+        })?;
     }
     Ok(())
 }
@@ -1699,8 +2387,8 @@ fn check_lens_render(
     };
     tweak(&mut recipe);
     assert!(
-        recipe.lens_correction(&metadata).is_some(),
-        "profile must be active"
+        recipe.lens_correction(&metadata).is_some() || !recipe.lens_file_correction,
+        "a correction must be active, unless the file's own is switched off"
     );
     let image = CameraImage {
         width: w,
@@ -1716,12 +2404,13 @@ fn check_lens_render(
         fast: false,
         scale_factor: 1.,
         scale_clipped: 0,
+        hdr: Default::default(),
     };
     let cancel = AtomicBool::new(false);
     let mut cpu = PreviewRenderer::default();
-    let mut gpu = PreviewRenderer::with_gpu();
+    let mut gpu = PreviewRenderer::with_gpu(&Default::default());
     for (max_edge, region) in [(75, None), (0, None), (0, Some([10, 10, 80, 60]))] {
-        let expected = cpu.render(&image, &recipe, max_edge, region, &cancel)?;
+        let expected = cpu.render(&image, &recipe, max_edge, region, Cancel::new(&cancel))?;
         if let Some(ref oracle) = oracle {
             // Recovery captures metadata with its pixels; use an independent
             // source for the oracle rather than mutating an already rendered image.
@@ -1738,7 +2427,7 @@ fn check_lens_render(
                 &oracle_recipe,
                 max_edge,
                 region,
-                &cancel,
+                Cancel::new(&cancel),
             )?;
             let worst = expected
                 .pixels
@@ -1759,11 +2448,19 @@ fn check_lens_render(
             monitor: None,
             navigator: None,
             thumbnail: None,
+            scope: None,
             samples: false,
+            pixels: false,
             drawn: Vec::new(),
         };
-        let Output::Frame(frame) =
-            gpu.render_to(&image, &recipe, max_edge, region, &cancel, Some(&display))?
+        let Output::Frame(frame) = gpu.render_to(
+            &image,
+            &recipe,
+            max_edge,
+            region,
+            Cancel::new(&cancel),
+            Some(&display),
+        )?
         else {
             panic!("GPU fallback: {:?}", gpu.fallback_reason());
         };
@@ -1780,5 +2477,3022 @@ fn check_lens_render(
             .unwrap();
         assert!(worst <= 1, "CPU/GPU differ by {worst}");
     }
+    Ok(())
+}
+
+/// Compares an HDR master's float values: relative to the value, or to 1% of graphics
+/// white below it. Returns the largest, the 99.9th percentile and the mean difference.
+fn hdr_differences(actual: &[[f32; 3]], expected: &[[f32; 3]]) -> (f32, f32, f32) {
+    let d: Vec<f32> = actual
+        .iter()
+        .flatten()
+        .zip(expected.iter().flatten())
+        .map(|(a, b)| (a - b).abs() / b.abs().max(0.01))
+        .collect();
+    let mean = d.iter().sum::<f32>() / d.len() as f32;
+    let mut sorted = d;
+    sorted.sort_by(f32::total_cmp);
+    (
+        sorted[sorted.len() - 1],
+        sorted[sorted.len() * 999 / 1000],
+        mean,
+    )
+}
+
+/// A photo of grays and colors from deep shadow to six stops above graphics white,
+/// with a camera-matrix profile (the default tone curve, whose HDR extension is the
+/// measured one), and its samples at full size.
+fn hdr_fixture() -> (
+    crate::camera_data::CameraImage,
+    std::sync::Arc<crate::develop::pipeline::Samples>,
+) {
+    use crate::camera_data::{CameraImage, Metadata};
+    use crate::develop::pipeline::Samples;
+    let (w, h) = (256u32, 16u32);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        wb: [1.; 3],
+        daylight_wb: [1.; 3],
+        matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        cam_xyz: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        ..Default::default()
+    };
+    let pixels: Vec<[f32; 3]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            // log2 scene value from −12 to +6 across, a color per row.
+            let v = (x as f32 / (w - 1) as f32 * 18. - 12.).exp2();
+            let tint =
+                [[1., 1., 1.], [1., 0.6, 0.3], [0.3, 0.7, 1.], [0.9, 1., 0.2]][(y % 4) as usize];
+            tint.map(|t| v * t)
+        })
+        .collect();
+    let image = CameraImage {
+        width: w,
+        height: h,
+        pixels: pixels.clone().into(),
+        metadata,
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    let samples = std::sync::Arc::new(Samples {
+        width: w,
+        height: h,
+        pixels,
+        positions: (0..w * h)
+            .map(|i| [(i % w) as f32, (i / w) as f32])
+            .collect(),
+    });
+    (image, samples)
+}
+
+/// The recipes an HDR master is rendered with in the parity tests: the default, and
+/// the controls the GPU port renders (Exposure, Whites, Blacks, white balance)
+/// at several limits.
+fn hdr_recipes(image: &crate::camera_data::CameraImage) -> Vec<Recipe> {
+    use crate::camera_profiles::CameraProfile;
+    let mut base = Recipe {
+        profile: CameraProfile::camera_matrix_default(&image.metadata).map(std::sync::Arc::new),
+        sharpening: 0.,
+        ..Default::default()
+    };
+    base.hdr.enabled = true;
+    base.hdr.limit = 4.;
+    let variants = [
+        Recipe::clone(&base),
+        Recipe {
+            exposure: 1.3,
+            ..base.clone()
+        },
+        Recipe {
+            exposure: -0.7,
+            whites: -0.6,
+            ..base.clone()
+        },
+        Recipe {
+            whites: -1.,
+            blacks: 0.5,
+            ..base.clone()
+        },
+        // Positive Whites, which follows the photo's level.
+        Recipe {
+            whites: 0.4,
+            ..base.clone()
+        },
+        // Clarity, the SDR operator unclipped.
+        Recipe {
+            effects: crate::model::effects::Effects {
+                clarity: 0.45,
+                ..base.effects.clone()
+            },
+            ..base.clone()
+        },
+        // Negative Clarity, stronger beside light above white.
+        Recipe {
+            effects: crate::model::effects::Effects {
+                clarity: -0.5,
+                ..base.effects.clone()
+            },
+            ..base.clone()
+        },
+        // Dehaze, the SDR operator unclipped, both ways.
+        Recipe {
+            effects: crate::model::effects::Effects {
+                dehaze: 0.9,
+                ..base.effects.clone()
+            },
+            ..base.clone()
+        },
+        Recipe {
+            effects: crate::model::effects::Effects {
+                dehaze: -0.25,
+                ..base.effects.clone()
+            },
+            ..base.clone()
+        },
+        Recipe {
+            blacks: -0.8,
+            incremental_temperature: 20.,
+            incremental_tint: -10.,
+            ..base.clone()
+        },
+        // The SDR rendition's sliders, which never change the master.
+        Recipe {
+            hdr: crate::model::hdr::HdrSettings {
+                sdr: crate::model::hdr::SdrRendition {
+                    brightness: 0.5,
+                    contrast: -0.3,
+                    blend: 0.4,
+                    ..Default::default()
+                },
+                ..base.hdr
+            },
+            ..base.clone()
+        },
+        // Shadows, the local tone map on scene values, unclipped above white.
+        Recipe {
+            shadows: 0.7,
+            ..base.clone()
+        },
+        Recipe {
+            shadows: -0.5,
+            exposure: 0.6,
+            ..base.clone()
+        },
+    ];
+    // Contrast, positive and negative, Levels, the point and parametric curves, and all
+    // of them together, after the profile's finish.
+    let mut parametric = base.clone();
+    parametric.effects.parametric = [0.3, -0.2, 0.25, -0.15];
+    let mut curves = base.clone();
+    curves.curve.points = vec![[0., 0.04], [0.3, 0.26], [0.7, 0.78], [1., 0.95]];
+    let mut levels = base.clone();
+    (levels.black_point, levels.white_point, levels.midtone) = (0.04, 1., 1.15);
+    // Channel curves after the master curve: one that brightens red and one that
+    // darkens blue, whose end slope is steeper than the identity.
+    let mut channels = curves.clone();
+    channels.effects.channels[0].points = vec![[0., 0.], [0.5, 0.63], [1., 1.]];
+    channels.effects.channels[2].points = vec![[0., 0.], [0.5, 0.39], [1., 1.]];
+    // Refine Saturation at 50% (strong S-curve) and 60% (gentle S-curve), light above
+    // white included.
+    let mut refine = curves.clone();
+    refine.curve.points = vec![
+        [0., 0.],
+        [64. / 255., 28. / 255.],
+        [128. / 255., 128. / 255.],
+        [192. / 255., 228. / 255.],
+        [1., 1.],
+    ];
+    refine.curve_saturation = 0.5;
+    let mut refine_60 = curves.clone();
+    refine_60.curve_saturation = 0.6;
+    let mut together = curves.clone();
+    together.contrast = 0.35;
+    together.effects.parametric = parametric.effects.parametric;
+    (together.black_point, together.white_point, together.midtone) = (0.02, 1., 0.9);
+    // The color stage: Saturation up and fading to gray, Vibrance, the color mixer's
+    // hue and saturation bands, and black & white.
+    let mut bands = base.clone();
+    bands.hsl[0] = [0.4, 0.5, 0.];
+    bands.hsl[4] = [-0.3, -0.6, 0.];
+    // Band Luminance, by each channel's level and lifted where the curve brightens,
+    // with and without other changes.
+    let mut luminance = base.clone();
+    luminance.hsl[1][2] = 1.;
+    luminance.hsl[2][2] = 0.4;
+    luminance.hsl[5][2] = -1.;
+    let mut luminance_mixed = bands.clone();
+    luminance_mixed.hsl[1][2] = -0.35;
+    luminance_mixed.saturation = -0.8;
+    let mut mono = base.clone();
+    mono.effects.monochrome = true;
+    mono.effects.gray_mix = [0.3, -0.7, 0.1, 0.2, -0.2, 0.9, 0., -0.4];
+    // Color grading in its HDR domain: tints and Luminance in every region, under
+    // Blending and Balance, after the color mixer.
+    let mut graded = base.clone();
+    graded.grading = [[0.58, 0.4, 0.2], [0.08, 0.3, -0.3], [0.11, 0.6, 0.5]];
+    graded.effects.global_grade = [0.6, 0.25, -0.2];
+    graded.effects.blending = 0.8;
+    graded.effects.balance = -0.3;
+    let mut graded_mixed = bands.clone();
+    graded_mixed.grading[2] = [0.6, 0.5, -0.6];
+    graded_mixed.saturation = 0.3;
+    // Grading tones the black & white gray (#1187).
+    let mut graded_mono = graded.clone();
+    graded_mono.effects.monochrome = true;
+    graded_mono.effects.gray_mix = mono.effects.gray_mix;
+    let variants = variants.into_iter().chain([
+        Recipe {
+            saturation: 0.4,
+            ..base.clone()
+        },
+        Recipe {
+            saturation: -0.8,
+            vibrance: 0.3,
+            ..base.clone()
+        },
+        Recipe {
+            vibrance: 0.6,
+            ..base.clone()
+        },
+        bands,
+        luminance,
+        luminance_mixed,
+        mono,
+        graded,
+        graded_mixed,
+        graded_mono,
+        // Texture: its image made on the CPU, as for the SDR rendition, then sampled on
+        // the device (it changes this fixture's master by up to 0.8 of a value).
+        Recipe {
+            effects: crate::model::effects::Effects {
+                texture: 0.5,
+                ..base.effects.clone()
+            },
+            ..base.clone()
+        },
+        Recipe {
+            effects: crate::model::effects::Effects {
+                texture: -0.6,
+                ..base.effects.clone()
+            },
+            ..base.clone()
+        },
+        Recipe {
+            contrast: 0.45,
+            ..base.clone()
+        },
+        Recipe {
+            contrast: -0.6,
+            ..base.clone()
+        },
+        levels,
+        curves,
+        parametric,
+        channels,
+        refine,
+        refine_60,
+        together,
+    ]);
+    // A steep master curve, whose output the hold takes back above 16 times white.
+    let mut steep = base.clone();
+    steep.curve.points = vec![[0., 0.], [0.5, 0.3], [1., 1.]];
+    // Curves whose last point is left of white, continued from it: the master's, and
+    // a channel's.
+    let mut left = base.clone();
+    left.curve.points = vec![[0., 0.], [0.5, 0.5], [0.9, 0.94]];
+    left.effects.channels[0].points = vec![[0., 0.], [0.78, 0.8]];
+    let variants: Vec<Recipe> = variants.into_iter().chain([steep, left]).collect();
+    // Looks, a table and a curve: one that lifts and ends at white (Lifted), one that
+    // ends below it (Extended); and an HDR profile with 3D tables.
+    let profile = base.profile.as_deref().unwrap().clone();
+    let with = |profile: CameraProfile| Recipe {
+        profile: Some(std::sync::Arc::new(profile)),
+        ..base.clone()
+    };
+    let variants = variants.into_iter().chain([
+        with(profile.clone().with_test_look(
+            8,
+            |v| 0.9 + 0.25 * v,
+            &[[0., 0.06], [0.5, 0.62], [1., 1.]],
+        )),
+        with(profile.clone().with_test_look(
+            8,
+            |v| 1.1 - 0.2 * v,
+            &[[0., 0.], [0.4, 0.45], [1., 0.86]],
+        )),
+        with(profile.clone().as_hdr_for_test()),
+        with(profile.clone().with_test_hdr_tables()),
+        // An ordinary profile's sRGB-encoded 3D look table, as camera-matching
+        // profiles have.
+        with(profile.clone().with_test_srgb_look()),
+        // An HDR profile's, as Nikon's Camera Standard HDR has: on the overrange
+        // encoding.
+        with(profile.clone().with_test_srgb_look().as_hdr_for_test()),
+        Recipe {
+            exposure: 0.6,
+            ..with(profile.clone().with_test_hdr_tables().as_hdr_for_test())
+        },
+        // A look's channel curves after its curve, each by its own rule: red lifted and
+        // ending at white, green unchanged, blue ending below white.
+        with(
+            profile
+                .clone()
+                .with_test_look(8, |v| 0.9 + 0.25 * v, &[[0., 0.06], [0.5, 0.62], [1., 1.]])
+                .with_test_look_channels([
+                    &[[0., 0.12], [0.5, 0.59], [1., 1.]],
+                    &[[0., 0.], [1., 1.]],
+                    &[[0., 0.], [0.5, 0.43], [1., 0.9]],
+                ]),
+        ),
+        // The same with the user's own curves: on a channel the look changes (red,
+        // after which the look's applies once) and on one it leaves alone (green).
+        {
+            let mut r = with(
+                profile
+                    .clone()
+                    .with_test_look(8, |v| 0.9 + 0.25 * v, &[[0., 0.06], [0.5, 0.62], [1., 1.]])
+                    .with_test_look_channels([
+                        &[[0., 0.12], [0.5, 0.59], [1., 1.]],
+                        &[[0., 0.], [1., 1.]],
+                        &[[0., 0.], [0.5, 0.43], [1., 0.9]],
+                    ]),
+            );
+            r.effects.channels[0].points = vec![[0., 0.], [0.5, 0.63], [1., 1.]];
+            r.effects.channels[1].points = vec![[0., 0.], [0.5, 0.4], [1., 1.]];
+            r
+        },
+        // The same channel curves on a look whose own curve is the identity.
+        with(
+            profile
+                .clone()
+                .with_test_look(1, |_| 1., &[[0., 0.], [1., 1.]])
+                .with_test_look_channels([
+                    &[[0., 0.12], [0.5, 0.59], [1., 1.]],
+                    &[[0., 0.], [1., 1.]],
+                    &[[0., 0.], [0.5, 0.43], [1., 0.9]],
+                ]),
+        ),
+        // An HDR profile with a look: the look's table and curve after its own.
+        with(
+            profile
+                .clone()
+                .with_test_hdr_tables()
+                .as_hdr_for_test()
+                .with_test_look(8, |v| 0.95 + 0.1 * v, &[[0., 0.], [0.5, 0.55], [1., 0.9]]),
+        ),
+    ]);
+    // Looks with an RGB table of each kind (1D and 3D, each encoding and gamut mode) at
+    // amounts below, at and above its own, on overrange-encoded values after the color
+    // mixer; one with an identity curve, and one with Saturation before it.
+    let rgb_looks = profile
+        .clone()
+        .with_test_look(8, |v| 1.05 - 0.1 * v, &[[0., 0.], [0.5, 0.56], [1., 1.]])
+        .with_test_rgb_tables()
+        .into_iter()
+        .chain(
+            profile
+                .with_test_look(1, |_| 1., &[[0., 0.], [1., 1.]])
+                .with_test_rgb_tables()
+                .into_iter()
+                .take(2),
+        )
+        .map(with)
+        .collect::<Vec<_>>();
+    let saturated = Recipe {
+        saturation: 0.3,
+        ..rgb_looks[1].clone()
+    };
+    let variants = variants.chain(rgb_looks).chain([saturated]);
+    variants
+        .map(|mut r| {
+            if r.whites < -0.9 {
+                r.hdr.limit = 8.;
+            }
+            r.resolved_hdr(&image.metadata).into_owned()
+        })
+        .collect()
+}
+
+/// The HDR master's per-pixel stage on the GPU agrees with the CPU reference in float
+/// space, above graphics white too: the scene tone stage's HDR Whites and Blacks and
+/// the profile's measured HDR tone curve.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn gpu_develop_matches_cpu_hdr_master() -> Result<()> {
+    use crate::develop::pipeline::{Source, develop_samples, pixel_params::pixel_params_hdr};
+    let (image, samples) = hdr_fixture();
+    let mut gpu = Processor::new(&Default::default())?;
+    let cancel = AtomicBool::new(false);
+    let source = Source::new(&image);
+    for (i, recipe) in hdr_recipes(&image).iter().enumerate() {
+        let params = pixel_params_hdr(source, recipe).expect("the GPU port covers this master");
+        let expected = develop_samples(source, recipe, &samples, Cancel::new(&cancel), None)?;
+        let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
+        let top = expected
+            .pixels
+            .iter()
+            .flatten()
+            .copied()
+            .fold(0f32, f32::max);
+        assert!(top > 2., "recipe {i}: the master reaches {top}");
+        // A neutral color's hue is undefined: under the color stage both renders give
+        // its float noise a hue, each its own, and the grids change value with hue even
+        // at no saturation. Its pixels are left out of those recipes' comparison.
+        let colour = recipe.saturation != 0.
+            || recipe.vibrance != 0.
+            || recipe.hsl.iter().flatten().any(|v| *v != 0.)
+            || recipe.effects.monochrome;
+        let compared = |pixels: &[[f32; 3]]| -> Vec<[f32; 3]> {
+            pixels
+                .iter()
+                .zip(&samples.pixels)
+                .filter(|(_, s)| !colour || s[0] != s[1] || s[1] != s[2])
+                .map(|(p, _)| *p)
+                .collect()
+        };
+        let (max, p999, mean) =
+            hdr_differences(&compared(&actual.pixels), &compared(&expected.pixels));
+        eprintln!("recipe {i}: max {max:.6}, 99.9% {p999:.6}, mean {mean:.8}");
+        assert!(
+            p999 < 2e-3 && max < 1e-2 && mean < 2e-4,
+            "recipe {i}: max {max}, 99.9% {p999}, mean {mean}"
+        );
+    }
+    // A converted raw's master is refused with an ordinary and with an HDR profile:
+    // the port renders none, and its SDR rendition is the print, on the GPU with an
+    // ordinary profile (`gpu_develop_matches_cpu_pixel_stage`), on the CPU with an
+    // HDR one, whose 3D tables the SDR port leaves to it.
+    let base = hdr_recipes(&image).remove(0);
+    let ordinary = base.profile.as_deref().unwrap().clone();
+    for profile in [ordinary.clone(), ordinary.as_hdr_for_test()] {
+        let hdr = profile.is_hdr();
+        let converted = Recipe {
+            negative: Some(crate::model::negative::NegativeConversion::new(
+                crate::model::negative::FilmType::Colour,
+            )),
+            profile: Some(std::sync::Arc::new(profile)),
+            ..base.clone()
+        };
+        let master = converted.resolved_hdr(&image.metadata).into_owned();
+        assert!(pixel_params_hdr(source, &master).is_none(), "{hdr}");
+        let sdr = converted.resolved(&image.metadata).into_owned();
+        assert_eq!(
+            crate::develop::pipeline::pixel_params::pixel_params(source, &sdr).is_some(),
+            !hdr
+        );
+    }
+    Ok(())
+}
+
+/// Reads a presented HDR texture (Rgba16Float) back as RGB floats.
+fn read_hdr_texture(gpu: &Processor, texture: &wgpu::Texture) -> Result<Vec<[f32; 3]>> {
+    let unhalf = |h: u16| -> f32 {
+        let sign = if h & 0x8000 != 0 { -1. } else { 1. };
+        let exponent = i32::from((h >> 10) & 0x1f);
+        let mantissa = f32::from(h & 0x3ff);
+        match exponent {
+            0 => sign * mantissa * 2f32.powi(-24),
+            31 => f32::NAN,
+            _ => sign * (1. + mantissa / 1024.) * 2f32.powi(exponent - 15),
+        }
+    };
+    let row = (texture.width() * 8).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+    let buffer = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: row as u64 * texture.height() as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        texture.as_image_copy(),
+        wgpu::TexelCopyBufferInfo {
+            buffer: &buffer,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(row),
+                rows_per_image: None,
+            },
+        },
+        texture.size(),
+    );
+    gpu.queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    let bytes = buffer.slice(..).get_mapped_range()?;
+    Ok(bytes
+        .chunks_exact(row as usize)
+        .flat_map(|r| r[..texture.width() as usize * 8].as_chunks::<8>().0.iter())
+        .map(|p| {
+            let h = |i: usize| unhalf(u16::from_ne_bytes([p[2 * i], p[2 * i + 1]]));
+            [h(0), h(1), h(2)]
+        })
+        .collect())
+}
+
+/// An HDR master's preview presented on the GPU is the CPU master, sharpened and
+/// limited, as extended sRGB held to the display's headroom: at full size and in a
+/// 100% region, against `render_hdr` and `render_hdr_region`. A Fit from the pyramid
+/// renders at its size. AI Denoise renders from the same source as the CPU master's.
+/// A master the port doesn't cover is left to the CPU.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn presented_hdr_previews_match_the_cpu_master() -> Result<()> {
+    use crate::color::hdr_output::extended_srgb;
+    use crate::develop::{PreviewRenderer, render_hdr, render_hdr_region};
+    let (image, _) = hdr_fixture();
+    let mut renderer = PreviewRenderer::with_gpu(&Default::default());
+    let cancel = AtomicBool::new(false);
+    let display = |slot| super::Display {
+        slot,
+        clipping: Default::default(),
+        monitor: None,
+        navigator: None,
+        thumbnail: None,
+        scope: None,
+        samples: false,
+        pixels: false,
+        drawn: Vec::new(),
+    };
+    let mut recipes = hdr_recipes(&image);
+    let mut sharpened = recipes[1].clone();
+    sharpened.sharpening = 0.6;
+    recipes.push(sharpened);
+    // AI Denoise at 60%, from a source with its own noise, sharpened.
+    let mut denoised = recipes[1].clone();
+    denoised.ai_denoise.enabled = true;
+    denoised.ai_denoise.amount = 0.6;
+    denoised.sharpening = 0.6;
+    recipes.push(denoised);
+    let source = crate::camera_data::CameraImage {
+        pixels: (image.pixels.iter().enumerate())
+            .map(|(k, p)| p.map(|v| v * (0.8 + (k % 7) as f32 * 0.05)))
+            .collect(),
+        ..image.clone()
+    };
+    let ai = crate::develop::AiSource::recover(source, Cancel::NEVER)?;
+    for (i, recipe) in recipes.iter().enumerate() {
+        let valid = recipe.checked()?;
+        let ai = recipe.ai_denoise.enabled.then_some(&ai);
+        renderer.set_ai(ai.cloned());
+        for headroom in [4., 40.] {
+            for region in [None, Some([37, 3, 150, 9])] {
+                let expected = match region {
+                    None => render_hdr(&image, &valid, ai, 0, Cancel::NEVER)?,
+                    Some(r) => render_hdr_region(&image, &valid, ai, r, Cancel::NEVER)?,
+                };
+                let slot = if region.is_some() {
+                    super::Slot::Region
+                } else {
+                    super::Slot::Whole
+                };
+                let frame = renderer
+                    .render_hdr_to(
+                        &image,
+                        recipe,
+                        0,
+                        region,
+                        headroom,
+                        Cancel::new(&cancel),
+                        &display(slot),
+                    )?
+                    .unwrap_or_else(|| panic!("recipe {i}: {:?}", renderer.fallback_reason()));
+                assert_eq!(
+                    (frame.texture.width(), frame.texture.height()),
+                    (expected.width, expected.height)
+                );
+                let actual = read_hdr_texture(renderer.gpu().unwrap(), &frame.texture)?;
+                let wanted: Vec<[f32; 3]> = expected
+                    .pixels
+                    .iter()
+                    .map(|p| extended_srgb(*p, headroom))
+                    .collect();
+                let top = wanted.iter().flatten().copied().fold(0f32, f32::max);
+                assert!(top > 1.2, "recipe {i}: shown up to {top}");
+                // As in the pixel stage's test: under the color stage, a neutral color's
+                // undefined hue is left out.
+                let colour = recipe.saturation != 0.
+                    || recipe.vibrance != 0.
+                    || recipe.hsl.iter().flatten().any(|v| *v != 0.)
+                    || recipe.effects.monochrome;
+                let [ox, oy, ..] = region.unwrap_or([0; 4]);
+                let neutral = |k: usize| {
+                    let (x, y) = (k as u32 % expected.width, k as u32 / expected.width);
+                    let s = image.pixels[((y + oy) * image.width + x + ox) as usize];
+                    s[0] == s[1] && s[1] == s[2]
+                };
+                let d: Vec<f32> = actual
+                    .iter()
+                    .zip(&wanted)
+                    .enumerate()
+                    .filter(|(k, _)| !colour || !neutral(*k))
+                    .flat_map(|(_, (a, b))| {
+                        (0..3).map(move |c| (a[c] - b[c]).abs() / b[c].abs().max(0.05))
+                    })
+                    .collect();
+                let mut sorted = d;
+                sorted.sort_by(f32::total_cmp);
+                let (p999, max) = (sorted[sorted.len() * 999 / 1000], sorted[sorted.len() - 1]);
+                eprintln!(
+                    "recipe {i}, headroom {headroom}, {region:?}: max {max:.5}, 99.9% {p999:.5}"
+                );
+                assert!(
+                    p999 < 5e-3 && max < 2e-2,
+                    "recipe {i}, headroom {headroom}, {region:?}: max {max}, 99.9% {p999}"
+                );
+            }
+        }
+        // Fit, from the pyramid: the master's size, values within its range.
+        let fit = renderer
+            .render_hdr_to(
+                &image,
+                recipe,
+                64,
+                None,
+                4.,
+                Cancel::new(&cancel),
+                &display(super::Slot::Whole),
+            )?
+            .expect("a Fit of the master");
+        assert_eq!((fit.texture.width(), fit.texture.height()), (64, 4));
+        let shown = read_hdr_texture(renderer.gpu().unwrap(), &fit.texture)?;
+        let top = crate::color::srgb_encode(4.);
+        assert!(
+            shown
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite() && *v <= top + 1e-2)
+        );
+    }
+    // An SDR edit is left to the CPU.
+    renderer.set_ai(None);
+    let mut sdr = recipes[0].clone();
+    sdr.hdr.enabled = false;
+    let none = renderer.render_hdr_to(
+        &image,
+        &sdr,
+        0,
+        None,
+        4.,
+        Cancel::new(&cancel),
+        &display(super::Slot::Whole),
+    )?;
+    assert!(none.is_none());
+    Ok(())
+}
+
+/// A 256 × 16 HDR file (PQ) whose light runs from 2^-10 to 2^5 times graphics white
+/// across, a color per row, paired with its SDR rendition as the decoder pairs them.
+fn hdr_file_fixture() -> crate::camera_data::CameraImage {
+    use crate::camera_data::{CameraImage, HdrLight, Metadata, Source};
+    let (w, h) = (256u32, 16u32);
+    let light: Vec<[f32; 3]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let v = (x as f32 / (w - 1) as f32 * 15. - 10.).exp2();
+            let tint =
+                [[1., 1., 1.], [1., 0.6, 0.3], [0.3, 0.7, 1.], [0.9, 1., 0.2]][(y % 4) as usize];
+            tint.map(|t| v * t)
+        })
+        .collect();
+    let hdr = HdrLight::new(
+        w,
+        h,
+        light.clone(),
+        crate::color::hdr_output::HdrTransfer::Pq,
+    )
+    .unwrap();
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        raw_width: w,
+        raw_height: h,
+        wb: [1.; 3],
+        daylight_wb: [1.; 3],
+        matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        source: Source::Rendered,
+        ..Default::default()
+    };
+    CameraImage {
+        width: w,
+        height: h,
+        recovered: Default::default(),
+        pixels: light.iter().map(|p| p.map(|v| v.clamp(0., 1.))).collect(),
+        metadata,
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    }
+    .with_hdr(std::sync::Arc::new(hdr))
+    .unwrap()
+}
+
+/// An HDR file's master presented on the GPU is the CPU master (`render_hdr` and
+/// `render_hdr_region`, from the pseudo-scene of its light) at its own settings, with
+/// Exposure (a gain of the light, a new scene for each), the HDR limit, and Rotate and
+/// crop, at full size and in a 100% region. A Fit and a 100% drag's preview render
+/// from reduced light at their sizes; a master the file refuses is left to the CPU.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn presented_hdr_files_match_the_cpu_master() -> Result<()> {
+    use crate::color::hdr_output::extended_srgb;
+    use crate::develop::{PreviewRenderer, render_hdr, render_hdr_region};
+    use crate::model::recipe::Recipe;
+    let image = hdr_file_fixture();
+    let mut renderer = PreviewRenderer::with_gpu(&Default::default());
+    let cancel = AtomicBool::new(false);
+    let display = |slot| super::Display {
+        slot,
+        clipping: Default::default(),
+        monitor: None,
+        navigator: None,
+        thumbnail: None,
+        scope: None,
+        samples: false,
+        pixels: false,
+        drawn: Vec::new(),
+    };
+    let base = Recipe::for_new_rendered(&image.metadata);
+    assert!(base.hdr.is_active());
+    let mut recipes = vec![base.clone()];
+    for exposure in [1., -0.7] {
+        let mut r = base.clone();
+        r.exposure = exposure;
+        recipes.push(r);
+    }
+    let mut limited = base.clone();
+    limited.hdr.limit = 3.;
+    recipes.push(limited);
+    let mut turned = base.clone();
+    turned.rotation = 1;
+    turned.crop = [0.1, 0., 0.9, 1.];
+    turned.exposure = 0.5;
+    recipes.push(turned);
+    for (i, recipe) in recipes.iter().enumerate() {
+        let valid = recipe.checked()?;
+        let full = crate::develop::Geometry::new(&image, &valid.resolved_hdr(&image.metadata), 0);
+        // A region within the photo as the recipe lays it out.
+        let inside = match full.width > full.height {
+            true => [37, 3, 150, 9],
+            false => [3, 37, 9, 150],
+        };
+        for headroom in [4., 40.] {
+            for region in [None, Some(inside)] {
+                let expected = match region {
+                    None => render_hdr(&image, &valid, None, 0, Cancel::NEVER)?,
+                    Some(r) => render_hdr_region(&image, &valid, None, r, Cancel::NEVER)?,
+                };
+                let slot = if region.is_some() {
+                    super::Slot::Region
+                } else {
+                    super::Slot::Whole
+                };
+                let frame = renderer
+                    .render_hdr_to(
+                        &image,
+                        recipe,
+                        0,
+                        region,
+                        headroom,
+                        Cancel::new(&cancel),
+                        &display(slot),
+                    )?
+                    .unwrap_or_else(|| panic!("recipe {i}: {:?}", renderer.fallback_reason()));
+                assert_eq!(
+                    (frame.texture.width(), frame.texture.height()),
+                    (expected.width, expected.height),
+                    "recipe {i}"
+                );
+                let actual = read_hdr_texture(renderer.gpu().unwrap(), &frame.texture)?;
+                let wanted: Vec<[f32; 3]> = expected
+                    .pixels
+                    .iter()
+                    .map(|p| extended_srgb(*p, headroom))
+                    .collect();
+                let top = wanted.iter().flatten().copied().fold(0f32, f32::max);
+                assert!(top > 1.2, "recipe {i}: shown up to {top}");
+                let mut d: Vec<f32> = actual
+                    .iter()
+                    .zip(&wanted)
+                    .flat_map(|(a, b)| {
+                        (0..3).map(move |c| (a[c] - b[c]).abs() / b[c].abs().max(0.05))
+                    })
+                    .collect();
+                d.sort_by(f32::total_cmp);
+                let (p999, max) = (d[d.len() * 999 / 1000], d[d.len() - 1]);
+                eprintln!(
+                    "file recipe {i}, headroom {headroom}, {region:?}: max {max:.5}, 99.9% {p999:.5}"
+                );
+                assert!(
+                    p999 < 5e-3 && max < 2e-2,
+                    "file recipe {i}, headroom {headroom}, {region:?}: max {max}, 99.9% {p999}"
+                );
+            }
+        }
+        // Fit, from light reduced to twice its edge: the size the CPU preview has,
+        // close to it.
+        let fit = renderer
+            .render_hdr_to(
+                &image,
+                recipe,
+                64,
+                None,
+                4.,
+                Cancel::new(&cancel),
+                &display(super::Slot::Whole),
+            )?
+            .expect("a Fit of the master");
+        let cpu = crate::develop::render_hdr_preview(&image, &valid, None, 64, Cancel::NEVER)?;
+        assert_eq!(
+            (fit.texture.width(), fit.texture.height()),
+            (cpu.width, cpu.height),
+            "recipe {i}"
+        );
+        let shown = read_hdr_texture(renderer.gpu().unwrap(), &fit.texture)?;
+        let luma = |p: &[f32; 3]| p[0] + p[1] + p[2];
+        let mean = |v: &mut dyn Iterator<Item = f32>| {
+            let (n, s) = v.fold((0, 0.), |(n, s), x| (n + 1, s + x));
+            s / n as f32
+        };
+        let gpu_mean = mean(&mut shown.iter().map(luma));
+        let cpu_mean = mean(&mut cpu.pixels.iter().map(|p| luma(&extended_srgb(*p, 4.))));
+        assert!(
+            (gpu_mean / cpu_mean - 1.).abs() < 0.02,
+            "recipe {i}: Fit mean {gpu_mean} against {cpu_mean}"
+        );
+        // A 100% drag's preview renders too.
+        let drag = renderer.render_hdr_region_preview_to(
+            &image,
+            recipe,
+            [0, 0, full.width, full.height],
+            4.,
+            Cancel::new(&cancel),
+            &display(super::Slot::Region),
+        )?;
+        assert!(drag.is_some(), "recipe {i}: a drag preview");
+    }
+    // A master the file refuses (Contrast is not measured on HDR files) is left to the
+    // CPU, as is the file's SDR rendition.
+    let mut refused = base.clone();
+    refused.contrast = 0.2;
+    let mut sdr = base;
+    sdr.hdr.enabled = false;
+    for recipe in [refused, sdr] {
+        let none = renderer.render_hdr_to(
+            &image,
+            &recipe,
+            0,
+            None,
+            4.,
+            Cancel::new(&cancel),
+            &display(super::Slot::Whole),
+        )?;
+        assert!(none.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn gpu_local_laplacian_guided_upsampling_matches_cpu_across_edges() -> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata},
+        camera_profiles::CameraProfile,
+        develop::pipeline::{Samples, Source, develop_samples, pixel_params::pixel_params},
+    };
+    use std::sync::Arc;
+    // Larger than MAP_EDGE (512) so the 512x64 map upsamples 2x, covering sharp
+    // odd-pixel edges, soft bokeh ramps, isolated multi-stop outliers, Clarity-only
+    // (`guided_off < 0`), and combined Highlights + Clarity grid offsets on GPU and CPU.
+    let (w, h) = (1024, 128);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        wb: [1.; 3],
+        daylight_wb: [1.; 3],
+        cam_xyz: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        ..Default::default()
+    };
+    let image = CameraImage {
+        width: w,
+        height: h,
+        pixels: (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                // Include isolated 1-pixel multi-stop outliers (`(512, 64)` dark speck in
+                // the bright square and `(60, 64)` bright specular in the -6 EV frame) and
+                // a soft bokeh ramp across the top strip (`y < 24`).
+                let lum = if x == 512 && y == 64 {
+                    (-9f32).exp2()
+                } else if x == 60 && y == 64 {
+                    1.0
+                } else if y < 24 && (280..360).contains(&x) {
+                    let t = (x - 280) as f32 / 80.;
+                    let s = t * t * (3. - 2. * t);
+                    (-3.5 * s).exp2()
+                } else if (381..643).contains(&x) && (25..103).contains(&y) {
+                    0.9
+                } else if x < 120 || x >= w - 120 {
+                    (-6f32).exp2()
+                } else {
+                    (-3.5f32).exp2()
+                };
+                [lum; 3]
+            })
+            .collect(),
+        metadata: metadata.clone(),
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    let samples = Arc::new(Samples {
+        width: w,
+        height: h,
+        pixels: image.pixels.to_vec(),
+        positions: (0..w * h)
+            .map(|i| [(i % w) as f32, (i / w) as f32])
+            .collect(),
+    });
+    let base = Recipe {
+        profile: Some(Arc::new(
+            CameraProfile::camera_matrix_default(&metadata).unwrap(),
+        )),
+        ..Default::default()
+    };
+    let mut gpu = Processor::new(&Default::default())?;
+    let cancel = AtomicBool::new(false);
+    let source = Source::new(&image);
+    for (name, edit) in [
+        (
+            "highlights-100",
+            Recipe {
+                highlights: -1.,
+                ..base.clone()
+            },
+        ),
+        (
+            "highlights+100",
+            Recipe {
+                highlights: 1.,
+                ..base.clone()
+            },
+        ),
+        (
+            "shadows+100",
+            Recipe {
+                shadows: 1.,
+                ..base.clone()
+            },
+        ),
+        (
+            "shadows-100",
+            Recipe {
+                shadows: -1.,
+                ..base.clone()
+            },
+        ),
+        ("clarity+100", {
+            let mut r = base.clone();
+            r.effects.clarity = 1.;
+            r
+        }),
+        ("highlights-100+clarity+100", {
+            let mut r = base;
+            r.highlights = -1.;
+            r.effects.clarity = 1.;
+            r
+        }),
+    ] {
+        let params = pixel_params(source, &edit).expect("supported recipe");
+        let expected = develop_samples(source, &edit, &samples, Cancel::new(&cancel), None)?;
+        let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
+        let max = actual
+            .pixels
+            .iter()
+            .flatten()
+            .zip(expected.pixels.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        assert!(max < 1e-4, "{name}: CPU/GPU difference {max}");
+    }
+    Ok(())
+}
+
+/// Develop's `PreviewRenderer` shares the GPU Laplacian pyramid runner (`pyramid.rs`) for
+/// Color NR, Luminance NR, and Texture (global and masked), matching both CPU previews and
+/// GPU Export at 100%, keeping the GPU healthy across cancellation and oversized inputs.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn preview_renderer_uses_shared_gpu_pyramids_for_nr_and_texture_with_cpu_and_export_parity()
+-> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata},
+        camera_profiles::CameraProfile,
+        color::OutputSpace,
+        develop::{
+            ExportBackend, ExportBackendPolicy, ExportFormat, PreviewRenderer,
+            gpu::{Display, Slot},
+            quality::Output,
+        },
+        model::{
+            masks::{LocalAdjust, MaskComponent, MaskGroup, MaskShape},
+            recipe::Recipe,
+        },
+        rendered::ClipOverlay,
+    };
+    use std::sync::Arc;
+
+    fn hash(x: u32, y: u32, c: u32) -> f32 {
+        let mut v =
+            x.wrapping_mul(0x9e3779b9) ^ y.wrapping_mul(0x85ebca6b) ^ c.wrapping_mul(0xc2b2ae35);
+        v ^= v >> 15;
+        v = v.wrapping_mul(0x2c1b3c6d);
+        v ^= v >> 12;
+        (v as f32 / u32::MAX as f32) * 2. - 1.
+    }
+    let (w, h) = (257u32, 193u32);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        wb: [1.05, 1.0, 0.96],
+        daylight_wb: [1.05, 1.0, 0.96],
+        matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        cam_xyz: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+        ..Default::default()
+    };
+    let pixels: Vec<[f32; 3]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            let bar = if ((x / 13) + (y / 11)) % 2 == 0 {
+                0.08
+            } else {
+                0.0
+            };
+            let base = [
+                (0.06 + 0.5 * fx + bar).min(0.9),
+                (0.08 + 0.55 * fy + bar).min(0.9),
+                (0.07 + 0.45 * (1. - fx)).min(0.9),
+            ];
+            std::array::from_fn(|c| {
+                (base[c] + 0.02 * base[c].sqrt() * hash(x, y, c as u32 + 1)).max(0.)
+            })
+        })
+        .collect();
+    let image = CameraImage {
+        width: w,
+        height: h,
+        recovered: Default::default(),
+        pixels: pixels.into(),
+        metadata,
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    let profile = Arc::new(CameraProfile::camera_matrix_default(&image.metadata).unwrap());
+
+    let mut gpu_preview = PreviewRenderer::with_gpu(&Default::default());
+    assert!(
+        gpu_preview.adapter_name().is_some(),
+        "hardware GPU required: {:?}",
+        gpu_preview.fallback_reason()
+    );
+    let mut cpu_preview = PreviewRenderer::default();
+
+    let mut r = Recipe {
+        profile: Some(profile),
+        exposure: 0.2,
+        shadows: 0.3,
+        highlights: -0.25,
+        noise_chroma: 0.45,
+        noise_luma: 0.5,
+        sharpening: 0.6,
+        ..Default::default()
+    };
+    r.effects.chroma_detail = 0.6;
+    r.effects.luma_detail = 0.4;
+    r.effects.luma_contrast = 0.3;
+    r.effects.texture = 0.55;
+    r.effects.clarity = 0.25;
+
+    let display = Display {
+        slot: Slot::Whole,
+        clipping: ClipOverlay::NONE,
+        monitor: None,
+        navigator: None,
+        thumbnail: None,
+        scope: None,
+        samples: true,
+        pixels: false,
+        drawn: Vec::new(),
+    };
+
+    // 0. Direct stage-level parity for `Processor::denoise` and `Processor::texture_detail`.
+    {
+        use crate::develop::recipe::RenderedRecipe;
+        let rec = crate::develop::quality::recovered(&image, Cancel::NEVER)?;
+        let denoise = r.denoise_with(None).expect("NR active");
+        let cpu_den = denoise.apply(&rec, Cancel::NEVER)?;
+        let mut proc = super::Processor::new(&Default::default())?;
+        let gpu_den = proc.denoise(&rec, denoise.chroma, denoise.luminance, Cancel::NEVER)?;
+        let den_max = cpu_den
+            .pixels
+            .iter()
+            .flatten()
+            .zip(gpu_den.pixels.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(den_max <= 1e-5, "GPU vs CPU denoise max diff {den_max}");
+        let cpu_tex = crate::develop::texture::TextureDetail::of(&cpu_den, 1.0, Cancel::NEVER)?;
+        let gpu_tex = proc.texture_detail(&cpu_den, 1.0, Cancel::NEVER)?;
+        let (iw, ih) = (cpu_den.width as usize, cpu_den.height as usize);
+        let mut tex_max_ev = 0f32;
+        for y in 0..ih {
+            for x in 0..iw {
+                let a = cpu_tex.at(x as f32, y as f32, iw, ih);
+                let b = gpu_tex.at(x as f32, y as f32, iw, ih);
+                for c in 0..3 {
+                    tex_max_ev = tex_max_ev.max((a[c] - b[c]).abs());
+                }
+            }
+        }
+        assert!(
+            tex_max_ev <= crate::develop::texture::DETAIL_STEP * 1.01,
+            "GPU vs CPU texture detail max EV diff {tex_max_ev}"
+        );
+    }
+
+    // 1. 100% GPU-presented preview matches CPU preview and GPU Export within <= 1/255.
+    let Output::Frame(frame) =
+        gpu_preview.render_to(&image, &r, 0, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("expected GPU-presented frame");
+    };
+    {
+        let b = gpu_preview.backend();
+        assert!(
+            b.resident_fallback.is_none() && b.pyramid_fallback.is_none(),
+            "GPU pyramid/resident path fell back: resident={:?}, pyramid={:?}",
+            b.resident_fallback,
+            b.pyramid_fallback
+        );
+    }
+    let (_, _, preview_rgb8) = frame.samples.expect("samples requested");
+    let cpu_full = cpu_preview.render(&image, &r, 0, None, Cancel::NEVER)?;
+    let cpu_rgb8 = cpu_full.rgb8();
+    let max_vs_cpu = preview_rgb8
+        .iter()
+        .zip(&cpu_rgb8)
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_vs_cpu <= 1,
+        "GPU preview vs CPU preview max 8-bit diff {max_vs_cpu} > 1"
+    );
+
+    let export_backend = ExportBackend::new(ExportBackendPolicy::Auto);
+    let exported = export_backend.render_export(
+        &image,
+        &r.checked()?,
+        None,
+        0,
+        OutputSpace::Srgb,
+        ExportFormat::Rgb8,
+        Cancel::NEVER,
+    )?;
+    assert!(export_backend.status().gpu_active && export_backend.status().cpu_renders == 0);
+    let max_vs_export = preview_rgb8
+        .iter()
+        .zip(exported.as_rgb8().unwrap())
+        .map(|(&a, &b)| a.abs_diff(b))
+        .max()
+        .unwrap_or(0);
+    assert!(
+        max_vs_export <= 1,
+        "GPU preview vs GPU export max 8-bit diff {max_vs_export} > 1"
+    );
+
+    // 2. Fit preview and masked Texture both match CPU and keep the GPU resident path active.
+    let fit_gpu = gpu_preview.render(&image, &r, 128, None, Cancel::NEVER)?;
+    let fit_cpu = cpu_preview.render(&image, &r, 128, None, Cancel::NEVER)?;
+    let fit_rms = (fit_gpu
+        .pixels
+        .iter()
+        .flatten()
+        .zip(fit_cpu.pixels.iter().flatten())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum::<f64>()
+        / (fit_gpu.pixels.len() * 3) as f64)
+        .sqrt();
+    assert!(fit_rms <= 1e-4, "Fit GPU vs CPU RMS {fit_rms} > 1e-4");
+    assert!(gpu_preview.backend().resident_fallback.is_none());
+
+    let mut masked_tex = r.clone();
+    masked_tex.effects.texture = -0.35;
+    masked_tex.masks.push(MaskGroup {
+        components: vec![MaskComponent::new(MaskShape::Linear {
+            from: [0.1, 0.2],
+            to: [0.9, 0.8],
+        })],
+        adjust: LocalAdjust {
+            texture: 0.6,
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let mask_gpu = gpu_preview.render(&image, &masked_tex, 0, None, Cancel::NEVER)?;
+    let mask_cpu = cpu_preview.render(&image, &masked_tex, 0, None, Cancel::NEVER)?;
+    let mask_rms = (mask_gpu
+        .pixels
+        .iter()
+        .flatten()
+        .zip(mask_cpu.pixels.iter().flatten())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum::<f64>()
+        / (mask_gpu.pixels.len() * 3) as f64)
+        .sqrt();
+    assert!(
+        mask_rms <= 1e-4,
+        "Masked texture GPU vs CPU RMS {mask_rms} > 1e-4"
+    );
+    assert!(gpu_preview.backend().resident_fallback.is_none());
+
+    // 3a. Early cancellation leaves the GPU pyramid/resident path healthy and does not poison caches.
+    let cancel = AtomicBool::new(true);
+    let mut changed = r.clone();
+    changed.noise_luma = 0.8;
+    assert!(
+        gpu_preview
+            .render(&image, &changed, 0, None, Cancel::new(&cancel))
+            .is_err()
+    );
+    assert!(
+        gpu_preview.backend().resident_fallback.is_none()
+            && gpu_preview.backend().pyramid_fallback.is_none()
+    );
+    cancel.store(false, std::sync::atomic::Ordering::Relaxed);
+    let after_cancel = gpu_preview.render(&image, &changed, 0, None, Cancel::new(&cancel))?;
+    let expected_after = cpu_preview.render(&image, &changed, 0, None, Cancel::NEVER)?;
+    let cancel_rms = (after_cancel
+        .pixels
+        .iter()
+        .flatten()
+        .zip(expected_after.pixels.iter().flatten())
+        .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+        .sum::<f64>()
+        / (after_cancel.pixels.len() * 3) as f64)
+        .sqrt();
+    assert!(cancel_rms <= 1e-4, "Post-cancel RMS {cancel_rms} > 1e-4");
+    assert!(
+        gpu_preview.backend().resident_fallback.is_none()
+            && gpu_preview.backend().pyramid_fallback.is_none()
+    );
+
+    // 3b. Mid-flight cancellation right after submission exercises `wait_cancellable` and
+    // staging-buffer unmap on a live GPU readback, then verifies the same processor recovers.
+    {
+        use super::pyramid::{GpuPyramid, PyramidHost};
+        use wgpu::util::DeviceExt;
+
+        struct CancelAfterSubmitHost<'a> {
+            inner: super::ProcessorHost<'a>,
+            cancel: &'a AtomicBool,
+        }
+        impl PyramidHost for CancelAfterSubmitHost<'_> {
+            type Error = anyhow::Error;
+            fn device(&self) -> &wgpu::Device {
+                self.inner.device()
+            }
+            fn submit(&self, encoder: wgpu::CommandEncoder) -> wgpu::SubmissionIndex {
+                let sub = self.inner.submit(encoder);
+                self.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                sub
+            }
+            fn wait(&self, submission: wgpu::SubmissionIndex, cancel: Cancel<'_>) -> Result<()> {
+                self.inner.wait(submission, cancel)
+            }
+            fn cancelled(&self) -> Self::Error {
+                self.inner.cancelled()
+            }
+            fn readback_error(&self, message: String) -> Self::Error {
+                self.inner.readback_error(message)
+            }
+            fn exceeds_limits(&self, message: String) -> Self::Error {
+                self.inner.exceeds_limits(message)
+            }
+        }
+
+        let mid_cancel = AtomicBool::new(false);
+        let proc = gpu_preview.gpu().expect("GPU processor active");
+        let runner = GpuPyramid::new(&proc.device);
+        let photo = proc
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("Mid-flight cancel test photo"),
+                contents: bytemuck::cast_slice(&image.pixels),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let host = CancelAfterSubmitHost {
+            inner: super::ProcessorHost {
+                device: &proc.device,
+                queue: &proc.queue,
+            },
+            cancel: &mid_cancel,
+        };
+        let err = runner
+            .compute_texture_detail(
+                &host,
+                &photo,
+                image.width,
+                image.height,
+                0,
+                Cancel::new(&mid_cancel),
+            )
+            .err()
+            .expect("mid-flight cancel after submit must abort readback");
+        assert!(
+            err.to_string().contains("Render superseded"),
+            "unexpected error after mid-flight cancel: {err}"
+        );
+        // Subsequent full render on the same `PreviewRenderer` / device still matches CPU.
+        let mut r_after = changed.clone();
+        r_after.effects.texture = -0.25;
+        let recovered_gpu = gpu_preview.render(&image, &r_after, 0, None, Cancel::NEVER)?;
+        let recovered_cpu = cpu_preview.render(&image, &r_after, 0, None, Cancel::NEVER)?;
+        let rec_rms = (recovered_gpu
+            .pixels
+            .iter()
+            .flatten()
+            .zip(recovered_cpu.pixels.iter().flatten())
+            .map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2))
+            .sum::<f64>()
+            / (recovered_gpu.pixels.len() * 3) as f64)
+            .sqrt();
+        assert!(
+            rec_rms <= 1e-4,
+            "Post mid-flight cancel RMS {rec_rms} > 1e-4"
+        );
+        assert!(
+            gpu_preview.backend().resident_fallback.is_none()
+                && gpu_preview.backend().pyramid_fallback.is_none()
+        );
+    }
+
+    // 4. Empty and oversized workgroup dimensions fail `fits_pyramid` cleanly without disabling GPU.
+    let empty_im = CameraImage {
+        width: 0,
+        height: 0,
+        pixels: Default::default(),
+        ..image.clone()
+    };
+    let gpu_proc = gpu_preview.gpu().unwrap();
+    assert!(!gpu_proc.fits_pyramid(&empty_im));
+    let max_wg = gpu_proc
+        .device
+        .limits()
+        .max_compute_workgroups_per_dimension;
+    let oversized_im = CameraImage {
+        width: max_wg.saturating_mul(16).saturating_add(1),
+        height: 1,
+        pixels: vec![[0.2; 3]; 1].into(),
+        ..image.clone()
+    };
+    assert!(!gpu_proc.fits_pyramid(&oversized_im));
+    assert!(
+        gpu_preview.backend().resident_fallback.is_none()
+            && gpu_preview.backend().pyramid_fallback.is_none()
+    );
+    Ok(())
+}
+
+/// SDR rendered-file S3 tone controls (default identity, Dehaze ±, Clarity ±, Highlights ±,
+/// Shadows ±, and Shadows+Highlights) must match between CPU and GPU within 1e-4, and default
+/// settings must round-trip the rendered pixels within ±1/255.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn rendered_s3_tone_controls_match_cpu_and_preserve_default_identity() -> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata},
+        develop::pipeline::{Samples, Source, develop_samples, pixel_params::pixel_params},
+    };
+    use std::sync::Arc;
+    let (w, h) = (160u32, 120u32);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        source: crate::camera_data::Source::Rendered,
+        wb: [1.; 3],
+        daylight_wb: [1.; 3],
+        ..Default::default()
+    };
+    // Synthetic linear sRGB rendered image (hazy bright sky on top, dark textured foreground below)
+    // converted to linear ProPhoto and inverted via `scene_from_rendered`, as `photo::open_source` does.
+    let orig_srgb_lin: Vec<[f32; 3]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = ((i % w) as f32 / w as f32, (i / w) as f32 / h as f32);
+            if y < 0.45 {
+                [0.65 + 0.25 * x, 0.70 + 0.20 * x, 0.80 + 0.15 * x]
+            } else {
+                let tex = if ((i % w) / 3 + (i / w) / 3) % 2 == 0 {
+                    1.2
+                } else {
+                    0.8
+                };
+                [
+                    (0.03 + 0.20 * x) * tex,
+                    (0.04 + 0.18 * x) * tex,
+                    (0.03 + 0.14 * x) * tex,
+                ]
+            }
+        })
+        .collect();
+    let scene_pixels: Vec<[f32; 3]> = orig_srgb_lin
+        .iter()
+        .map(|&p| {
+            let pro = crate::color::mul(crate::camera_profiles::RGB_TO_PRO, p);
+            crate::develop::rendered::scene_from_rendered(pro)
+        })
+        .collect();
+    let image = CameraImage {
+        width: w,
+        height: h,
+        pixels: scene_pixels.into(),
+        metadata: metadata.clone(),
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    let samples = Arc::new(Samples {
+        width: w,
+        height: h,
+        pixels: image.pixels.to_vec(),
+        positions: (0..w * h)
+            .map(|i| [(i % w) as f32, (i / w) as f32])
+            .collect(),
+    });
+    let base = Recipe::for_rendered(&metadata);
+    let mut gpu = Processor::new(&Default::default())?;
+    let cancel = AtomicBool::new(false);
+    let source = Source::new(&image);
+
+    let cases: [(&str, Recipe); 10] = [
+        ("default", base.clone()),
+        ("dehaze+75", {
+            let mut r = base.clone();
+            r.effects.dehaze = 0.75;
+            r
+        }),
+        ("dehaze+100", {
+            let mut r = base.clone();
+            r.effects.dehaze = 1.;
+            r
+        }),
+        ("dehaze-75", {
+            let mut r = base.clone();
+            r.effects.dehaze = -0.75;
+            r
+        }),
+        ("clarity+100", {
+            let mut r = base.clone();
+            r.effects.clarity = 1.;
+            r
+        }),
+        ("clarity-100", {
+            let mut r = base.clone();
+            r.effects.clarity = -1.;
+            r
+        }),
+        (
+            "highlights-100",
+            Recipe {
+                highlights: -1.,
+                ..base.clone()
+            },
+        ),
+        (
+            "highlights+100",
+            Recipe {
+                highlights: 1.,
+                ..base.clone()
+            },
+        ),
+        (
+            "shadows+100",
+            Recipe {
+                shadows: 1.,
+                ..base.clone()
+            },
+        ),
+        (
+            "s+100_h-100",
+            Recipe {
+                shadows: 1.,
+                highlights: -1.,
+                ..base
+            },
+        ),
+    ];
+
+    for (name, edit) in cases {
+        let params = pixel_params(source, &edit).expect("supported rendered recipe");
+        let expected = develop_samples(source, &edit, &samples, Cancel::new(&cancel), None)?;
+        let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
+        let max = actual
+            .pixels
+            .iter()
+            .flatten()
+            .zip(expected.pixels.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        assert!(max < 1e-4, "rendered {name}: CPU/GPU difference {max}");
+        if name == "default" {
+            // Verify default identity against the original rendered sRGB values within ±1/255
+            // (`develop_samples` outputs sRGB-encoded values in `[0, 1]`).
+            let max_id = expected
+                .pixels
+                .iter()
+                .zip(&orig_srgb_lin)
+                .flat_map(|(out_srgb, orig_lin)| {
+                    (0..3).map(move |c| {
+                        (out_srgb[c] - crate::color::srgb_encode(orig_lin[c].clamp(0., 1.))).abs()
+                    })
+                })
+                .fold(0f32, f32::max);
+            assert!(
+                max_id <= 1. / 255.,
+                "rendered default identity drifted: {max_id}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn gpu_rendered_exposure_matches_cpu_and_identity() -> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata, Source as ImageSource},
+        develop::{
+            pipeline::{Samples, Source, develop_samples, pixel_params},
+            rendered,
+        },
+    };
+    use rawmakase_model::camera_profiles::RGB_TO_PRO;
+    use std::sync::Arc;
+    let patches: Vec<[u8; 3]> = [
+        [0, 0, 0],
+        [48, 48, 48],
+        [128, 128, 128],
+        [240, 240, 240],
+        [255, 255, 255],
+        [143, 1, 0],
+        [206, 0, 0],
+        [255, 0, 0],
+        [0, 143, 1],
+        [0, 255, 0],
+        [0, 0, 142],
+        [0, 0, 255],
+        [144, 143, 0],
+        [0, 143, 143],
+        [143, 0, 142],
+        [216, 108, 0],
+        [65, 0, 128],
+        [255, 250, 240],
+    ]
+    .to_vec();
+    let decode = |v: u8| crate::color::srgb_decode(f32::from(v) / 255.);
+    let w = patches.len() as u32;
+    let image = rendered::to_scene(CameraImage {
+        width: w,
+        height: 1,
+        pixels: patches
+            .iter()
+            .map(|p| crate::color::mul(RGB_TO_PRO, p.map(decode)))
+            .collect(),
+        metadata: Metadata {
+            width: w,
+            height: 1,
+            source: ImageSource::Rendered,
+            wb: [1.; 3],
+            daylight_wb: [1.; 3],
+            ..Default::default()
+        },
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    });
+    let samples = Arc::new(Samples {
+        width: w,
+        height: 1,
+        pixels: image.pixels.to_vec(),
+        positions: (0..w).map(|x| [x as f32, 0.]).collect(),
+    });
+    let mut gpu = Processor::new(&Default::default())?;
+    let cancel = AtomicBool::new(false);
+    let source = Source::new(&image);
+    for exposure in [-1., 0., 1., 2., 3.] {
+        let recipe = Recipe {
+            exposure,
+            ..Recipe::for_rendered(&image.metadata)
+        };
+        let params = pixel_params::pixel_params(source, &recipe).expect("supported");
+        assert_eq!(params.get(pixel_params::slot::RENDERED_TONE), &[1.]);
+        let cpu = develop_samples(source, &recipe, &samples, Cancel::new(&cancel), None)?;
+        let actual = gpu.develop(&samples, &params, Cancel::new(&cancel))?;
+        let max_diff = actual
+            .pixels
+            .iter()
+            .flatten()
+            .zip(cpu.pixels.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_diff < 1e-4,
+            "Rendered Exposure {exposure}: CPU/GPU max diff {max_diff}"
+        );
+        if exposure == 0. {
+            for (i, want) in patches.iter().enumerate() {
+                let got_gpu = actual.pixels[i].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                let got_cpu = cpu.pixels[i].map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+                for c in 0..3 {
+                    assert!(
+                        got_gpu[c].abs_diff(want[c]) <= 1 && got_cpu[c].abs_diff(want[c]) <= 1,
+                        "Default identity patch {i} ({want:?}): cpu={got_cpu:?} gpu={got_gpu:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads `len` bytes back from a GPU buffer with `COPY_SRC`.
+fn read_buffer(gpu: &Processor, buffer: &wgpu::Buffer, len: usize) -> Result<Vec<u8>> {
+    let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Test readback"),
+        size: (len as u64).max(16),
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut encoder = gpu.device.create_command_encoder(&Default::default());
+    if len > 0 {
+        encoder.copy_buffer_to_buffer(buffer, 0, &staging, 0, len as u64);
+    }
+    gpu.queue.submit([encoder.finish()]);
+    staging.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+    gpu.device.poll(wgpu::PollType::wait_indefinitely())?;
+    let bytes = staging.slice(..len as u64).get_mapped_range()?;
+    let out = bytes.to_vec();
+    drop(bytes);
+    staging.unmap();
+    Ok(out)
+}
+
+/// Sliced buffer and pixel uploads write identical bytes across slice boundaries for
+/// both owned and patched pixel storage, handle empty and single-slice inputs, and
+/// reject misaligned lengths.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn sliced_uploads_match_exact_bytes_and_pixels_across_slice_boundaries() -> Result<()> {
+    use crate::camera_data::Pixels;
+
+    let gpu = Processor::new(&Default::default())?;
+    let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+
+    // Multi-slice raw byte upload whose length is not a multiple of the slice size.
+    let bytes: Vec<u8> = (0u32..53)
+        .flat_map(|i| (i.wrapping_mul(0x9e37_79b9)).to_le_bytes())
+        .collect();
+    let multi = gpu.upload_buffer_sliced("multi bytes", &bytes, usage, 64, Cancel::NEVER)?;
+    assert_eq!(read_buffer(&gpu, &multi, bytes.len())?, bytes);
+
+    // Single-slice byte upload (flushed when the readback copy submits).
+    let single = gpu.upload_buffer_sliced("single bytes", &bytes, usage, 512, Cancel::NEVER)?;
+    assert_eq!(read_buffer(&gpu, &single, bytes.len())?, bytes);
+
+    // Empty byte upload and invalid alignments/slice sizes.
+    let empty = gpu.upload_buffer_sliced("empty bytes", &[], usage, 64, Cancel::NEVER)?;
+    assert_eq!(empty.size(), 16);
+    assert!(
+        gpu.upload_buffer_sliced("unaligned", &[1, 2, 3], usage, 64, Cancel::NEVER)
+            .is_err()
+    );
+    assert!(
+        gpu.upload_buffer_sliced("zero slice", &bytes, usage, 0, Cancel::NEVER)
+            .is_err()
+    );
+
+    // Owned pixel upload across multiple slices (237 pixels, 64 pixels per slice).
+    let base: Vec<[f32; 3]> = (0..237)
+        .map(|i| [i as f32 * 0.25, (i as f32).sin(), -0.5 + i as f32 * 0.01])
+        .collect();
+    let own_pixels = Pixels::from(base.clone());
+    let own_buf = gpu.upload_pixels_sliced("own pixels", &own_pixels, usage, 64, Cancel::NEVER)?;
+    let own_read = read_buffer(&gpu, &own_buf, base.len() * 12)?;
+    assert_eq!(own_read, bytemuck::cast_slice::<[f32; 3], u8>(&base));
+
+    // Patched pixel upload across slice boundaries (Pixels::pair keeps a Patch).
+    // Slice 128..192 has no changes so Pixels::range exercises both the Borrowed
+    // and Owned paths, and `shares_buffer` verifies `whole` was never materialized.
+    let mut modified = base.clone();
+    let changes: Vec<(usize, [f32; 3])> = [0, 1, 63, 64, 65, 127, 236]
+        .into_iter()
+        .map(|i| {
+            let v = [10.0 + i as f32, -2.5, 0.125 * i as f32];
+            modified[i] = v;
+            (i, v)
+        })
+        .collect();
+    let (patched, shared_base) = Pixels::pair(base, changes).expect("valid patch pair");
+    assert!(patched.shares_buffer(&shared_base));
+    let patch_buf = gpu.upload_pixels_sliced("patch pixels", &patched, usage, 64, Cancel::NEVER)?;
+    assert!(
+        patched.shares_buffer(&shared_base),
+        "sliced upload must not materialize Pixels::Patch::whole"
+    );
+    let patch_read = read_buffer(&gpu, &patch_buf, modified.len() * 12)?;
+    assert_eq!(patch_read, bytemuck::cast_slice::<[f32; 3], u8>(&modified));
+
+    // Empty pixel upload.
+    let empty_px = gpu.upload_pixels_sliced(
+        "empty pixels",
+        &Pixels::from(Vec::new()),
+        usage,
+        64,
+        Cancel::NEVER,
+    )?;
+    assert_eq!(empty_px.size(), 16);
+    Ok(())
+}
+
+/// Lifecycle checks for sliced uploads and prompt GPU release: cancellation leaves the
+/// device usable, `forget_resident` prunes unreachable kept color entries, dropping a
+/// `Processor` on a shared device succeeds without affecting subsequent processors, and
+/// releasing or unwinding after device destruction never panics.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+#[allow(clippy::approx_constant)]
+fn sliced_upload_cancellation_and_prompt_release_lifecycle() -> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata, Pixels},
+        camera_profiles::CameraProfile,
+        develop::{PreviewRenderer, quality::Output},
+    };
+    use std::sync::Arc;
+
+    let (device, queue, info) = open(&Default::default(), "Test shared device")?;
+    let gpu = Processor::with_device(device.clone(), queue.clone(), &info)?;
+
+    // Pre-cancelled uploads report Cancelled without poisoning the shared device.
+    let cancelled = AtomicBool::new(true);
+    let err = gpu
+        .upload_buffer_sliced(
+            "cancelled bytes",
+            &[0u8; 256],
+            wgpu::BufferUsages::STORAGE,
+            64,
+            Cancel::new(&cancelled),
+        )
+        .unwrap_err();
+    assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+    let err = gpu
+        .upload_pixels_sliced(
+            "cancelled pixels",
+            &Pixels::from(vec![[0.5; 3]; 128]),
+            wgpu::BufferUsages::STORAGE,
+            64,
+            Cancel::new(&cancelled),
+        )
+        .unwrap_err();
+    assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+    // Mid-upload cancellation after the first slice submits must drop the partial
+    // buffer, poll cleanly, return Cancelled, and leave the device usable.
+    let mid_cancel = AtomicBool::new(false);
+    let bytes = vec![7u8; 256];
+    let mut slices_written = 0usize;
+    let err = gpu
+        .upload_sliced(
+            "mid-cancelled bytes",
+            bytes.len(),
+            64,
+            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            Cancel::new(&mid_cancel),
+            |queue, buffer, start, end| {
+                queue.write_buffer(buffer, start as u64, &bytes[start..end]);
+                slices_written += 1;
+                if slices_written == 1 {
+                    mid_cancel.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .unwrap_err();
+    assert_eq!(slices_written, 1);
+    assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+    // A subsequent upload on the same Processor succeeds with exact bytes.
+    let ok_buf = gpu.upload_buffer_sliced(
+        "after cancel",
+        &bytes,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        64,
+        Cancel::NEVER,
+    )?;
+    assert_eq!(read_buffer(&gpu, &ok_buf, bytes.len())?, bytes);
+    drop(ok_buf);
+    drop(gpu);
+
+    // Render Fit + 100% on a shared-device PreviewRenderer so resident photo, parked
+    // photo, samples, and kept color buffers are all populated.
+    let (w, h) = (160, 120);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        wb: [2.02, 1., 1.89],
+        cam_xyz: [
+            [1.1434, -0.4948, -0.121],
+            [-0.3746, 1.2042, 0.1903],
+            [-0.0666, 0.1479, 0.5235],
+        ],
+        ..Default::default()
+    };
+    let photo = CameraImage {
+        width: w,
+        height: h,
+        pixels: (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32, (i / w) as f32);
+                let v = 0.25 + 0.2 * (x * 0.13).sin() * (y * 0.11).cos();
+                [v * 1.2, v, v * 0.85]
+            })
+            .collect(),
+        metadata: metadata.clone(),
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    };
+    let profile = CameraProfile::camera_matrix_default(&metadata)
+        .unwrap()
+        .with_test_tables();
+    let mut recipe = Recipe {
+        profile: Some(Arc::new(profile)),
+        contrast: 0.2,
+        ..Default::default()
+    };
+    let display = super::Display {
+        slot: super::Slot::Whole,
+        clipping: crate::rendered::ClipOverlay::NONE,
+        monitor: None,
+        navigator: None,
+        thumbnail: None,
+        scope: None,
+        samples: false,
+        pixels: false,
+        drawn: Vec::new(),
+    };
+
+    let mut renderer = PreviewRenderer::with_processor(Processor::with_device(
+        device.clone(),
+        queue.clone(),
+        &info,
+    ));
+    // Two renders at Fit and two at 100% so `kept` entries are populated for both.
+    for exposure in [0.0, 0.3] {
+        recipe.exposure = exposure;
+        let Output::Frame(_) =
+            renderer.render_to(&photo, &recipe, 80, None, Cancel::NEVER, Some(&display))?
+        else {
+            panic!("Fit failed: {:?}", renderer.fallback_reason());
+        };
+        let Output::Frame(_) = renderer.render_to(
+            &photo,
+            &recipe,
+            0,
+            Some([0, 0, 80, 60]),
+            Cancel::NEVER,
+            Some(&display),
+        )?
+        else {
+            panic!("100% failed: {:?}", renderer.fallback_reason());
+        };
+    }
+
+    // Forgetting the current photo drops its samples and prunes its unreachable `kept` entry.
+    let current = renderer
+        .gpu()
+        .unwrap()
+        .resident
+        .as_ref()
+        .unwrap()
+        .photo
+        .as_ref()
+        .unwrap()
+        .0
+        .clone();
+    let kept_before = renderer.gpu().unwrap().kept.len();
+    assert!(kept_before >= 2);
+    renderer
+        .backend()
+        .gpu
+        .as_mut()
+        .unwrap()
+        .forget_resident(&current);
+    assert!(
+        renderer
+            .gpu()
+            .unwrap()
+            .resident
+            .as_ref()
+            .unwrap()
+            .photo
+            .is_none()
+    );
+    assert!(renderer.gpu().unwrap().kept.len() < kept_before);
+
+    // Dropping the renderer polls and releases while the shared device stays usable.
+    drop(renderer);
+
+    // A cancelled resident photo upload parks the previous image without evicting it on
+    // retry, so switching back reuses its original device buffer.
+    let mut reuse_gpu = Processor::with_device(device.clone(), queue.clone(), &info)?;
+    let img_a = Arc::new(photo.clone());
+    let img_b = Arc::new(photo.clone());
+    let buf_a = reuse_gpu.photo(&img_a, Cancel::NEVER)?;
+    let err = reuse_gpu
+        .photo(&img_b, Cancel::new(&cancelled))
+        .unwrap_err();
+    assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+    assert!(reuse_gpu.resident.as_ref().unwrap().photo.is_none());
+    let (parked_img, parked_buf) = reuse_gpu
+        .resident
+        .as_ref()
+        .unwrap()
+        .parked_photo()
+        .expect("previous photo must remain parked after cancelled upload");
+    assert!(parked_img.is_cpu(&img_a));
+    assert_eq!(*parked_buf, buf_a);
+    // Retrying img_b uploads it while keeping img_a parked with the same buffer.
+    let _buf_b = reuse_gpu.photo(&img_b, Cancel::NEVER)?;
+    let (parked_img, parked_buf) = reuse_gpu
+        .resident
+        .as_ref()
+        .unwrap()
+        .parked_photo()
+        .expect("parked photo must survive retry of cancelled upload");
+    assert!(parked_img.is_cpu(&img_a));
+    assert_eq!(*parked_buf, buf_a);
+    // Switching back to img_a hits the parked buffer without re-uploading.
+    assert_eq!(reuse_gpu.photo(&img_a, Cancel::NEVER)?, buf_a);
+    // Dropping a Processor while reconfiguring_surface() is held on the same thread
+    // must not deadlock on SURFACE.
+    {
+        let _reconfiguring = reconfiguring_surface();
+        drop(reuse_gpu);
+    }
+
+    let mut second = PreviewRenderer::with_processor(Processor::with_device(device, queue, &info));
+    let Output::Frame(_) =
+        second.render_to(&photo, &recipe, 80, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!(
+            "Second renderer on shared device failed: {:?}",
+            second.fallback_reason()
+        );
+    };
+    drop(second);
+
+    // Dropping, polling, or unwinding a Processor after its device is destroyed must never panic.
+    let (dev2, queue2, info2) = open(&Default::default(), "Test destroyed device")?;
+    let mut doomed = Processor::with_device(dev2.clone(), queue2, &info2)?;
+    let _buf = doomed.upload_pixels_sliced(
+        "doomed",
+        &Pixels::from(vec![[0.25; 3]; 128]),
+        wgpu::BufferUsages::STORAGE,
+        64,
+        Cancel::NEVER,
+    )?;
+    dev2.destroy();
+    doomed.forget_gone();
+    doomed.poll_release();
+    drop(doomed);
+
+    let (dev3, queue3, info3) = open(&Default::default(), "Test unwind device")?;
+    let doomed_unwind = Processor::with_device(dev3.clone(), queue3, &info3)?;
+    dev3.destroy();
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _hold = doomed_unwind;
+        panic!("simulated render panic");
+    }));
+    assert!(unwound.is_err());
+    Ok(())
+}
+
+/// GPU 2×2 `halve_rgb` pyramid halving matches CPU `Pyramid::level_for` across odd
+/// dimensions, signed negative pixels, and multiple steps; bounded sliced `readback_photo`
+/// reproduces exact pixels across multiple 12 MiB readback slices.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn gpu_halve_rgb_and_sliced_readback_match_cpu() -> Result<()> {
+    use crate::camera_data::{CameraImage, Metadata};
+    use std::sync::Arc;
+    let mut gpu = Processor::new(&Default::default())?;
+    let (w, h) = (515u32, 387u32);
+    let mut pixels = Vec::with_capacity((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let fx = x as f32 / w as f32;
+            let fy = y as f32 / h as f32;
+            // Include signed below-black noise, midtones, and bright highlights.
+            let sign = if (x + y) % 3 == 0 { -1. } else { 1. };
+            pixels.push([
+                sign * 0.04 + 0.35 * (fx * 17.0).sin().abs(),
+                if (x * 7 + y * 5) % 11 == 0 {
+                    -0.025
+                } else {
+                    0.2 + 0.6 * fy
+                },
+                0.15 + 1.4 * fx * fy - 0.03 * ((x ^ y) % 5) as f32,
+            ]);
+        }
+    }
+    let photo = Arc::new(CameraImage {
+        width: w,
+        height: h,
+        pixels: pixels.into(),
+        metadata: Metadata {
+            width: w,
+            height: h,
+            wb: [2.0, 1.0, 1.8],
+            ..Default::default()
+        },
+        recovered: Default::default(),
+        fast: false,
+        scale_factor: 1.,
+        scale_clipped: 0,
+        hdr: Default::default(),
+    });
+    let mut cpu_pyramid = crate::develop::pyramid::Pyramid::new(&photo);
+
+    let gpu_buf = gpu.upload_pixels(
+        "Odd halve test photo",
+        &photo.pixels,
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        Cancel::NEVER,
+    )?;
+    for (steps, needed) in [(1usize, 258.0f32), (2, 129.0), (3, 65.0)] {
+        let cpu_level = cpu_pyramid.level_for(&photo, needed);
+        let (lw, lh, gpu_pixels) = gpu.scoped_pyramid(|gpu| {
+            let device = &gpu.device;
+            let runner = gpu
+                .pyramid
+                .get_or_insert_with(|| super::pyramid::GpuPyramid::new(device));
+            let host = super::ProcessorHost {
+                device,
+                queue: &gpu.queue,
+            };
+            let (lw, lh, level_buf) =
+                runner.halve_to_level(&host, &gpu_buf, w, h, steps, Cancel::NEVER)?;
+            let out = super::pyramid::GpuPyramid::readback_photo(
+                &host,
+                &level_buf,
+                lw,
+                lh,
+                Cancel::NEVER,
+            )?;
+            Ok((lw, lh, out))
+        })?;
+        assert_eq!(
+            (lw, lh),
+            (cpu_level.width, cpu_level.height),
+            "steps={steps}"
+        );
+        let mut max_diff = 0f32;
+        for (a, b) in gpu_pixels.iter().zip(cpu_level.pixels.iter()) {
+            for c in 0..3 {
+                max_diff = max_diff.max((a[c] - b[c]).abs());
+            }
+        }
+        assert!(
+            max_diff <= 1e-6,
+            "steps={steps} GPU halve_rgb diverged from CPU Pyramid by {max_diff}"
+        );
+    }
+
+    // Multi-slice readback_photo (> 1,048,576 pixels = > 12 MiB) matches uploaded pixels
+    // bit-for-bit across slice boundaries and the partial tail slice.
+    let (big_w, big_h) = (1025u32, 1025u32);
+    let big_pixels: Vec<[f32; 3]> = (0..big_w * big_h)
+        .map(|i| {
+            let a = (i % 997) as f32 * 0.001;
+            let b = ((i / 997) % 991) as f32 * 0.001;
+            [a, b, a - b]
+        })
+        .collect();
+    let big_buf = gpu.upload_pixels(
+        "Multi-slice readback photo",
+        &crate::camera_data::Pixels::from(big_pixels.clone()),
+        wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        Cancel::NEVER,
+    )?;
+    let read_back = gpu.scoped_pyramid(|gpu| {
+        let host = super::ProcessorHost {
+            device: &gpu.device,
+            queue: &gpu.queue,
+        };
+        super::pyramid::GpuPyramid::readback_photo(&host, &big_buf, big_w, big_h, Cancel::NEVER)
+    })?;
+    assert_eq!(read_back, big_pixels);
+
+    // Direct parity of the new GPU-only pipeline (GPU chroma+luma NR -> GPU halve_rgb +
+    // GPU denoised_measurement) against the old path (GPU chroma+luma NR -> readback ->
+    // CPU Pyramid::level_for + CPU measurement_source).
+    let nr_recipe = Recipe {
+        noise_chroma: 0.35,
+        noise_luma: 0.25,
+        ..Default::default()
+    };
+    let denoise = crate::develop::recipe::RenderedRecipe::denoise_with(&nr_recipe, None).unwrap();
+    let tag = gpu.ensure_denoised_resident(&photo, &denoise, Cancel::NEVER)?;
+    let gpu_lvl = gpu
+        .denoised_level(&photo, &tag, 2, false, Cancel::NEVER)?
+        .expect("GPU denoised level must be built");
+    let gpu_meas = gpu
+        .denoised_measurement(&photo, &tag, true, Cancel::NEVER)?
+        .expect("GPU denoised measurement must be built");
+    let cpu_denoised = gpu
+        .readback_denoised(&photo, &denoise, false, Cancel::NEVER)?
+        .expect("GPU denoised buffer must read back");
+    let mut old_pyr = crate::develop::pyramid::Pyramid::new(&cpu_denoised);
+    let old_lvl = old_pyr.level_for(&cpu_denoised, 129.0);
+    let old_meas = crate::develop::pipeline::measurement_source(
+        cpu_denoised.as_ref().into(),
+        crate::develop::local_tone::MAP_EDGE,
+        true,
+    );
+    assert_eq!(
+        (gpu_lvl.width, gpu_lvl.height),
+        (old_lvl.width, old_lvl.height)
+    );
+    let lvl_max_diff = gpu_lvl
+        .pixels
+        .iter()
+        .flatten()
+        .zip(old_lvl.pixels.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        lvl_max_diff <= 1e-6,
+        "GPU halve_rgb vs old readback+CPU Pyramid diverged by {lvl_max_diff}"
+    );
+    assert_eq!(
+        (gpu_meas.width, gpu_meas.height),
+        (old_meas.width, old_meas.height)
+    );
+    let meas_max_diff = gpu_meas
+        .pixels
+        .iter()
+        .flatten()
+        .zip(old_meas.pixels.iter().flatten())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0f32, f32::max);
+    assert!(
+        meas_max_diff <= 1e-5,
+        "GPU box_reduce vs old readback+CPU measurement_source diverged by {meas_max_diff}"
+    );
+    Ok(())
+}
+
+/// GPU-only noise reduction keeps the full-resolution denoised result on the GPU without
+/// materializing a CPU copy for Fit, 100%, drag preview, Fit<->100% switches, and
+/// `display: None` Fit histogram renders; lazily materializes CPU pixels (with CPU parity)
+/// on retouching, Texture, Auto Mask, range masks, per-mask detail/finish, and unsupported
+/// or headless 100% paths; and releases buffers cleanly on NR changes, photo drop, and
+/// pyramid/resident fallback.
+#[test]
+#[ignore = "Requires a hardware compute adapter; run explicitly on supported machines"]
+fn gpu_only_denoise_lifecycle_parity_and_lazy_cpu_materialization() -> Result<()> {
+    use crate::{
+        camera_data::{CameraImage, Metadata},
+        camera_profiles::CameraProfile,
+        develop::{PreviewRenderer, quality::Output},
+        model::{
+            masks::{BrushStroke, LocalAdjust, MaskComponent, MaskGroup, MaskShape},
+            retouch::{RetouchMode, RetouchOp, RetouchShape},
+        },
+    };
+    use std::sync::Arc;
+    let (device, queue, info) = open(&Default::default(), "GPU-only denoise lifecycle test")?;
+    let (w, h) = (320u32, 240u32);
+    let metadata = Metadata {
+        width: w,
+        height: h,
+        wb: [2.02, 1.0, 1.89],
+        cam_xyz: [
+            [1.1434, -0.4948, -0.121],
+            [-0.3746, 1.2042, 0.1903],
+            [-0.0666, 0.1479, 0.524],
+        ],
+        ..Default::default()
+    };
+    let make_photo = |seed: u32| -> CameraImage {
+        let mut pixels = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let fx = x as f32 / w as f32;
+                let fy = y as f32 / h as f32;
+                let hval = x
+                    .wrapping_mul(374761393)
+                    .wrapping_add(y.wrapping_mul(668265263))
+                    .wrapping_add(seed.wrapping_mul(2246822519));
+                let noise = ((hval ^ (hval >> 13)) & 0xff) as f32 / 255.0 - 0.5;
+                let base = 0.18 + 0.45 * (fx * 6.0).sin().abs() * (fy * 5.0).cos().abs();
+                pixels.push([
+                    base * 1.15 + noise * 0.08,
+                    base + noise * 0.04,
+                    base * 0.85 - noise * 0.09,
+                ]);
+            }
+        }
+        CameraImage {
+            width: w,
+            height: h,
+            pixels: pixels.into(),
+            metadata: metadata.clone(),
+            recovered: Default::default(),
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+        }
+    };
+    let profile = Arc::new(
+        CameraProfile::camera_matrix_default(&metadata)
+            .unwrap()
+            .with_test_tables(),
+    );
+    let base_recipe = || {
+        let mut r = Recipe {
+            profile: Some(profile.clone()),
+            exposure: 0.25,
+            contrast: 0.15,
+            shadows: 0.3,
+            highlights: -0.25,
+            sharpening: 0.4,
+            noise_chroma: 0.35,
+            noise_luma: 0.25,
+            ..Default::default()
+        };
+        r.effects.clarity = 0.2;
+        r
+    };
+    let display = super::Display {
+        slot: super::Slot::Whole,
+        clipping: crate::rendered::ClipOverlay::NONE,
+        monitor: None,
+        navigator: None,
+        thumbnail: None,
+        scope: None,
+        samples: false,
+        pixels: false,
+        drawn: Vec::new(),
+    };
+    let region_100 = [32, 24, 160, 120];
+    let to_u8 = |rendered: &crate::rendered::Rendered| -> Vec<u8> {
+        rendered
+            .pixels
+            .iter()
+            .flat_map(|p| {
+                [
+                    (p[0].clamp(0., 1.) * 255.).round() as u8,
+                    (p[1].clamp(0., 1.) * 255.).round() as u8,
+                    (p[2].clamp(0., 1.) * 255.).round() as u8,
+                ]
+            })
+            .collect()
+    };
+    let assert_frame_matches_cpu =
+        |gpu: &Processor, frame: &super::Frame, cpu: &crate::rendered::Rendered, label: &str| {
+            let gpu_rgba = read_texture(gpu, &frame.texture).unwrap();
+            let cpu_rgba = to_u8(cpu);
+            assert_eq!(gpu_rgba.len(), cpu_rgba.len(), "{label}: size mismatch");
+            let max_diff = gpu_rgba
+                .iter()
+                .zip(&cpu_rgba)
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "{label}: GPU frame diverged from CPU reference by {max_diff}/255"
+            );
+        };
+    let assert_pixels_match_cpu =
+        |actual: &crate::rendered::Rendered, expected: &crate::rendered::Rendered, label: &str| {
+            let a = to_u8(actual);
+            let b = to_u8(expected);
+            assert_eq!(a.len(), b.len(), "{label}: size mismatch");
+            let max_diff = a
+                .iter()
+                .zip(&b)
+                .map(|(x, y)| x.abs_diff(*y))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= 2,
+                "{label}: rendered pixels diverged from CPU reference by {max_diff}/255"
+            );
+        };
+
+    let new_renderer = || {
+        PreviewRenderer::with_processor(Processor::with_device(
+            device.clone(),
+            queue.clone(),
+            &info,
+        ))
+    };
+
+    // 1. Fit, 100%, 100% drag preview, Fit<->100% switch, and display: None Fit histogram
+    //    all stay GPU-only (never materializing a CPU denoised copy) and match CPU parity.
+    let photo = make_photo(1);
+    let mut recipe = base_recipe();
+    let mut cpu = PreviewRenderer::default();
+    let mut gpu = new_renderer();
+
+    let cpu_fit = cpu.render(&photo, &recipe, 120, None, Cancel::NEVER)?;
+    let Output::Frame(f_fit) =
+        gpu.render_to(&photo, &recipe, 120, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("Fit failed: {:?}", gpu.fallback_reason());
+    };
+    assert!(
+        !gpu.has_cpu_denoised(),
+        "Fit must not materialize CPU denoise"
+    );
+    assert!(gpu.gpu().unwrap().denoised.is_some());
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_fit, &cpu_fit, "Fit 1");
+
+    let cpu_100 = cpu.render(&photo, &recipe, 0, Some(region_100), Cancel::NEVER)?;
+    let Output::Frame(f_100) = gpu.render_to(
+        &photo,
+        &recipe,
+        0,
+        Some(region_100),
+        Cancel::NEVER,
+        Some(&display),
+    )?
+    else {
+        panic!("100% failed: {:?}", gpu.fallback_reason());
+    };
+    assert!(
+        !gpu.has_cpu_denoised(),
+        "100% must not materialize CPU denoise"
+    );
+    let denoised_buf = gpu.gpu().unwrap().denoised.as_ref().unwrap().buffer.clone();
+    let resident_buf = gpu
+        .gpu()
+        .unwrap()
+        .resident
+        .as_ref()
+        .unwrap()
+        .photo
+        .as_ref()
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(
+        denoised_buf, resident_buf,
+        "100% resident path must bind the existing GPU denoised buffer directly"
+    );
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_100, &cpu_100, "100% 1");
+
+    // 100% drag preview also stays GPU-only.
+    let cpu_drag = cpu.render_region_preview(&photo, &recipe, region_100, Cancel::NEVER)?;
+    let Output::Frame(f_drag) =
+        gpu.render_region_preview_to(&photo, &recipe, region_100, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("100% drag preview failed: {:?}", gpu.fallback_reason());
+    };
+    assert!(!gpu.has_cpu_denoised());
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_drag, &cpu_drag, "100% drag preview");
+
+    // Switching Fit <-> 100% keeps GPU denoised buffer and matches CPU.
+    let Output::Frame(f_fit2) =
+        gpu.render_to(&photo, &recipe, 120, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("Fit 2 failed");
+    };
+    assert!(!gpu.has_cpu_denoised());
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_fit2, &cpu_fit, "Fit 2");
+    let Output::Frame(f_100_2) = gpu.render_to(
+        &photo,
+        &recipe,
+        0,
+        Some(region_100),
+        Cancel::NEVER,
+        Some(&display),
+    )?
+    else {
+        panic!("100% 2 failed");
+    };
+    assert!(!gpu.has_cpu_denoised());
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_100_2, &cpu_100, "100% 2");
+
+    // Desktop whole_histogram calls `render` (display: None) at Fit: must STILL stay GPU-only.
+    let hist_fit = gpu.render(&photo, &recipe, 120, None, Cancel::NEVER)?;
+    assert!(
+        !gpu.has_cpu_denoised(),
+        "display: None Fit histogram render must not materialize full-res CPU denoise"
+    );
+    assert_pixels_match_cpu(&hist_fit, &cpu_fit, "display: None Fit histogram");
+
+    // `k == 0` Fit (`max_edge > long_edge / 2`, as on a 4K/5K display) renders straight
+    // from `render_resident_gpu_level` without materializing CPU pixels.
+    let cpu_fit_k0 = cpu.render(&photo, &recipe, 240, None, Cancel::NEVER)?;
+    let Output::Frame(f_fit_k0) =
+        gpu.render_to(&photo, &recipe, 240, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("k == 0 Fit failed");
+    };
+    assert!(!gpu.has_cpu_denoised(), "k == 0 Fit must stay GPU-only");
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_fit_k0, &cpu_fit_k0, "k == 0 Fit");
+
+    // Only `photo` holds a strong reference to `recovered`.
+    let recovered_weak = Arc::downgrade(photo.recovered.get().unwrap());
+    assert_eq!(recovered_weak.strong_count(), 1);
+
+    // 2. Changing NR replaces the old GPU denoised buffer cleanly.
+    let old_tag = gpu.gpu().unwrap().denoised_tag().unwrap();
+    recipe.noise_luma = 0.45;
+    let cpu_nr2 = cpu.render(&photo, &recipe, 0, Some(region_100), Cancel::NEVER)?;
+    let Output::Frame(f_nr2) = gpu.render_to(
+        &photo,
+        &recipe,
+        0,
+        Some(region_100),
+        Cancel::NEVER,
+        Some(&display),
+    )?
+    else {
+        panic!("NR2 100% failed");
+    };
+    assert!(!gpu.has_cpu_denoised());
+    let new_tag = gpu.gpu().unwrap().denoised_tag().unwrap();
+    assert!(!Arc::ptr_eq(&old_tag, &new_tag));
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_nr2, &cpu_nr2, "NR slider change");
+    drop(old_tag);
+    drop(new_tag);
+
+    // 2b. Switching to another photo while BOTH decodes are alive replaces `gpu.denoised`
+    //     immediately via `release_replaced`.
+    let photo_live = make_photo(9);
+    let tag_before_switch = gpu.gpu().unwrap().denoised_tag().unwrap();
+    let cpu_live = cpu.render(&photo_live, &recipe, 120, None, Cancel::NEVER)?;
+    let Output::Frame(f_live) = gpu.render_to(
+        &photo_live,
+        &recipe,
+        120,
+        None,
+        Cancel::NEVER,
+        Some(&display),
+    )?
+    else {
+        panic!("Live photo switch Fit failed");
+    };
+    let tag_after_switch = gpu.gpu().unwrap().denoised_tag().unwrap();
+    assert!(!Arc::ptr_eq(&tag_before_switch, &tag_after_switch));
+    assert!(!gpu.has_cpu_denoised());
+    assert_frame_matches_cpu(gpu.gpu().unwrap(), &f_live, &cpu_live, "Live photo switch");
+    drop(tag_before_switch);
+    drop(tag_after_switch);
+    drop(photo_live);
+
+    // Restore `photo` as active before testing drop + forget_gone.
+    let Output::Frame(_) =
+        gpu.render_to(&photo, &recipe, 120, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("Restore photo failed");
+    };
+
+    // 3. Dropping `photo` releases `recovered` immediately, and the next render clears
+    //    `gpu.denoised` via `forget_gone`.
+    drop(photo);
+    assert_eq!(
+        recovered_weak.strong_count(),
+        0,
+        "GPU-only caches must not keep a dropped photo's recovered image alive"
+    );
+    let photo_b = make_photo(2);
+    let mut no_nr = base_recipe();
+    no_nr.noise_chroma = 0.0;
+    no_nr.noise_luma = 0.0;
+    let _ = gpu.render(&photo_b, &no_nr, 120, None, Cancel::NEVER)?;
+    assert!(
+        gpu.gpu().unwrap().denoised.is_none(),
+        "forget_gone must release GPU denoised buffer once its source photo is gone"
+    );
+    drop(gpu);
+
+    // 4. Lazy CPU materialization on every required CPU trigger, starting from a warm
+    //    GPU-only denoised Fit + 100% state.
+    let photo = make_photo(3);
+    let mut triggers: Vec<(&str, Recipe, bool)> = Vec::new();
+    {
+        let mut r = base_recipe();
+        r.effects.texture = 0.4;
+        triggers.push(("Texture at 100%", r, true));
+    }
+    {
+        let mut r = base_recipe();
+        r.retouch.push(RetouchOp {
+            mode: RetouchMode::Heal,
+            shape: RetouchShape::Spot {
+                center: [0.3, 0.3],
+                radius: 0.05,
+            },
+            feather: 0.5,
+            opacity: 1.0,
+            offset: [0.1, 0.05],
+            patch: None,
+        });
+        triggers.push(("Retouch spot", r, true));
+    }
+    {
+        let mut r = base_recipe();
+        r.masks.push(MaskGroup {
+            name: "AutoMask".into(),
+            components: vec![MaskComponent::new(MaskShape::Brush {
+                strokes: vec![BrushStroke {
+                    points: Arc::from([[0.25, 0.25], [0.4, 0.35]]),
+                    radius: 0.08,
+                    feather: 0.4,
+                    flow: 1.0,
+                    density: 1.0,
+                    erase: false,
+                    auto_mask: true,
+                }],
+            })],
+            adjust: LocalAdjust {
+                exposure: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        triggers.push(("Auto Mask brush", r, true));
+    }
+    {
+        let mut r = base_recipe();
+        r.masks.push(MaskGroup {
+            name: "LumaRange".into(),
+            components: vec![MaskComponent::new(MaskShape::LuminanceRange {
+                low: 0.2,
+                high: 0.7,
+                falloff: [0.1, 0.1],
+            })],
+            adjust: LocalAdjust {
+                exposure: 0.4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        triggers.push(("Luminance range mask", r, true));
+    }
+    {
+        let mut r = base_recipe();
+        r.masks.push(MaskGroup {
+            name: "MaskClarity".into(),
+            components: vec![MaskComponent::new(MaskShape::Linear {
+                from: [0.2, 0.2],
+                to: [0.8, 0.8],
+            })],
+            adjust: LocalAdjust {
+                clarity: 0.4,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        triggers.push(("Mask clarity", r, true));
+    }
+    {
+        let r = base_recipe();
+        triggers.push(("Headless 100% (display: None)", r, false));
+    }
+
+    for (label, trigger_recipe, with_display) in triggers {
+        let mut r_gpu = new_renderer();
+        let warm = base_recipe();
+        let Output::Frame(_) =
+            r_gpu.render_to(&photo, &warm, 120, None, Cancel::NEVER, Some(&display))?
+        else {
+            panic!("{label}: warm Fit failed");
+        };
+        let Output::Frame(_) = r_gpu.render_to(
+            &photo,
+            &warm,
+            0,
+            Some(region_100),
+            Cancel::NEVER,
+            Some(&display),
+        )?
+        else {
+            panic!("{label}: warm 100% failed");
+        };
+        assert!(
+            !r_gpu.has_cpu_denoised(),
+            "{label}: warm state should be GPU-only"
+        );
+        let warm_buf = r_gpu
+            .gpu()
+            .unwrap()
+            .denoised
+            .as_ref()
+            .unwrap()
+            .buffer
+            .clone();
+
+        let cpu_ref = cpu.render(&photo, &trigger_recipe, 0, Some(region_100), Cancel::NEVER)?;
+        if with_display {
+            match r_gpu.render_to(
+                &photo,
+                &trigger_recipe,
+                0,
+                Some(region_100),
+                Cancel::NEVER,
+                Some(&display),
+            )? {
+                Output::Frame(frame) => {
+                    assert_frame_matches_cpu(r_gpu.gpu().unwrap(), &frame, &cpu_ref, label);
+                }
+                Output::Pixels(px) => {
+                    assert_pixels_match_cpu(&px, &cpu_ref, label);
+                }
+            }
+        } else {
+            let px = r_gpu.render(&photo, &trigger_recipe, 0, Some(region_100), Cancel::NEVER)?;
+            assert_pixels_match_cpu(&px, &cpu_ref, label);
+        }
+        assert!(
+            r_gpu.has_cpu_denoised(),
+            "{label}: must materialize CPU denoised copy on demand"
+        );
+        assert!(
+            r_gpu.gpu().unwrap().denoised.is_none(),
+            "{label}: must release GPU-only denoised slot once materialized"
+        );
+        let resident = r_gpu.gpu().unwrap().resident.as_ref().unwrap();
+        let holds_warm_buf = resident.photo.as_ref().is_some_and(|(_, b)| *b == warm_buf)
+            || resident.parked_photo().is_some_and(|(_, b)| *b == warm_buf);
+        if label == "Auto Mask brush" {
+            assert!(
+                holds_warm_buf,
+                "{label}: resident path should reuse the existing GPU denoised buffer"
+            );
+        } else {
+            assert!(
+                !holds_warm_buf,
+                "{label}: must not leave unused full-size denoised GPU buffer pinned in Resident"
+            );
+        }
+    }
+
+    // 5. Simulated transient OOM (cleared `gpu.denoised` with an active tag in flight)
+    //    declines cleanly without tripping session-wide `pyramid_fallback`.
+    {
+        let mut r_oom = new_renderer();
+        let warm = base_recipe();
+        let recovered = crate::develop::quality::recovered(&photo, Cancel::NEVER)?;
+        let denoise = crate::develop::recipe::RenderedRecipe::denoise_with(&warm, None).unwrap();
+        let tag = r_oom
+            .backend()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .ensure_denoised_resident(&recovered, &denoise, Cancel::NEVER)?;
+        // Simulate `clear_device_caches()` after a transient OOM mid-render.
+        r_oom.backend().gpu.as_mut().unwrap().clear_device_caches();
+        assert!(r_oom.gpu().unwrap().denoised.is_none());
+        let lvl = r_oom
+            .backend()
+            .run_pyramid(Cancel::NEVER, |g| {
+                g.denoised_level(&recovered, &tag, 1, false, Cancel::NEVER)
+            })
+            .flatten();
+        assert!(lvl.is_none());
+        assert!(
+            r_oom.backend().pyramid_fallback.is_none(),
+            "missing denoised tag in denoised_level must not set pyramid_fallback"
+        );
+        let meas = r_oom
+            .backend()
+            .run_pyramid(Cancel::NEVER, |g| {
+                g.denoised_measurement(&recovered, &tag, true, Cancel::NEVER)
+            })
+            .flatten();
+        assert!(meas.is_none());
+        assert!(
+            r_oom.backend().pyramid_fallback.is_none(),
+            "missing denoised tag in denoised_measurement must not set pyramid_fallback"
+        );
+        // Subsequent render still uses GPU pyramids cleanly.
+        let Output::Frame(_) =
+            r_oom.render_to(&photo, &warm, 120, None, Cancel::NEVER, Some(&display))?
+        else {
+            panic!("Post-OOM Fit failed");
+        };
+        assert!(r_oom.backend().pyramid_fallback.is_none());
+        assert!(r_oom.gpu().unwrap().denoised.is_some());
+    }
+
+    // 6. Cancellation in all four new GPU-only entry points returns `Cancelled` without
+    //    setting `pyramid_fallback`, and cancelling `readback_denoised` preserves `denoised`.
+    {
+        let cancelled = std::sync::atomic::AtomicBool::new(true);
+        let mut r_can = new_renderer();
+        let warm = base_recipe();
+        let recovered = crate::develop::quality::recovered(&photo, Cancel::NEVER)?;
+        let denoise = crate::develop::recipe::RenderedRecipe::denoise_with(&warm, None).unwrap();
+        let err = r_can
+            .backend()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .ensure_denoised_resident(&recovered, &denoise, Cancel::new(&cancelled))
+            .err()
+            .expect("cancelled ensure_denoised_resident must fail");
+        assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+        assert!(r_can.gpu().unwrap().denoised.is_none());
+
+        let tag = r_can
+            .backend()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .ensure_denoised_resident(&recovered, &denoise, Cancel::NEVER)?;
+        let err = r_can
+            .backend()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .denoised_level(&recovered, &tag, 1, false, Cancel::new(&cancelled))
+            .err()
+            .expect("cancelled denoised_level must fail");
+        assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+        let err = r_can
+            .backend()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .denoised_measurement(&recovered, &tag, true, Cancel::new(&cancelled))
+            .err()
+            .expect("cancelled denoised_measurement must fail");
+        assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+        let err = r_can
+            .backend()
+            .gpu
+            .as_mut()
+            .unwrap()
+            .readback_denoised(&recovered, &denoise, false, Cancel::new(&cancelled))
+            .err()
+            .expect("cancelled readback_denoised must fail");
+        assert!(err.downcast_ref::<rawmakase_cancel::Cancelled>().is_some());
+        assert!(
+            r_can.gpu().unwrap().denoised.is_some(),
+            "cancelled readback_denoised must keep gpu.denoised for the superseding job"
+        );
+        assert!(r_can.backend().pyramid_fallback.is_none());
+    }
+
+    // 7. AI Denoise combined with manual Color/Luma NR stays GPU-only and matches CPU.
+    {
+        let ai_photo = make_photo(11);
+        let ai_src = crate::develop::AiSource::recover(ai_photo, Cancel::NEVER)?;
+        let mut ai_recipe = base_recipe();
+        ai_recipe.ai_denoise.enabled = true;
+        ai_recipe.ai_denoise.amount = 0.6;
+        let mut r_ai_cpu = PreviewRenderer::default();
+        r_ai_cpu.set_ai(Some(ai_src.clone()));
+        let mut r_ai_gpu = new_renderer();
+        r_ai_gpu.set_ai(Some(ai_src));
+        let cpu_ai_fit = r_ai_cpu.render(&photo, &ai_recipe, 120, None, Cancel::NEVER)?;
+        let Output::Frame(f_ai_fit) =
+            r_ai_gpu.render_to(&photo, &ai_recipe, 120, None, Cancel::NEVER, Some(&display))?
+        else {
+            panic!("AI+NR Fit failed");
+        };
+        assert!(!r_ai_gpu.has_cpu_denoised());
+        assert!(r_ai_gpu.gpu().unwrap().denoised.is_some());
+        assert_frame_matches_cpu(r_ai_gpu.gpu().unwrap(), &f_ai_fit, &cpu_ai_fit, "AI+NR Fit");
+        let cpu_ai_100 = r_ai_cpu.render(&photo, &ai_recipe, 0, Some(region_100), Cancel::NEVER)?;
+        let Output::Frame(f_ai_100) = r_ai_gpu.render_to(
+            &photo,
+            &ai_recipe,
+            0,
+            Some(region_100),
+            Cancel::NEVER,
+            Some(&display),
+        )?
+        else {
+            panic!("AI+NR 100% failed");
+        };
+        assert!(!r_ai_gpu.has_cpu_denoised());
+        assert_frame_matches_cpu(
+            r_ai_gpu.gpu().unwrap(),
+            &f_ai_100,
+            &cpu_ai_100,
+            "AI+NR 100%",
+        );
+    }
+
+    // 8. HDR preview (`render_hdr_to` and `render_hdr_region_preview_to`) stays GPU-only
+    //    and matches CPU HDR master.
+    {
+        let mut hdr_recipe = base_recipe();
+        hdr_recipe.shadows = 0.0;
+        hdr_recipe.highlights = 0.0;
+        hdr_recipe.hdr.enabled = true;
+        hdr_recipe.hdr.limit = 4.0;
+        let headroom = 4.0f32;
+        let valid = hdr_recipe.checked()?;
+        let expected_100 = crate::develop::quality::render_hdr_region(
+            &photo,
+            &valid,
+            None,
+            region_100,
+            Cancel::NEVER,
+        )?;
+        let mut r_hdr = new_renderer();
+        let hdr_fit = r_hdr
+            .render_hdr_to(
+                &photo,
+                &hdr_recipe,
+                120,
+                None,
+                headroom,
+                Cancel::NEVER,
+                &display,
+            )?
+            .expect("HDR Fit must render on GPU");
+        assert!(!r_hdr.has_cpu_denoised(), "HDR Fit must stay GPU-only");
+        assert_eq!(
+            (hdr_fit.texture.width(), hdr_fit.texture.height()),
+            (120, 90)
+        );
+        let hdr_100 = r_hdr
+            .render_hdr_to(
+                &photo,
+                &hdr_recipe,
+                0,
+                Some(region_100),
+                headroom,
+                Cancel::NEVER,
+                &display,
+            )?
+            .expect("HDR 100% must render on GPU");
+        assert!(!r_hdr.has_cpu_denoised(), "HDR 100% must stay GPU-only");
+        let actual = read_hdr_texture(r_hdr.gpu().unwrap(), &hdr_100.texture)?;
+        let wanted: Vec<[f32; 3]> = expected_100
+            .pixels
+            .iter()
+            .map(|p| crate::color::hdr_output::extended_srgb(*p, headroom))
+            .collect();
+        let max_hdr_diff = actual
+            .iter()
+            .flatten()
+            .zip(wanted.iter().flatten())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        assert!(
+            max_hdr_diff < 0.03,
+            "HDR 100% GPU-only diverged from CPU HDR master by {max_hdr_diff}"
+        );
+        let hdr_drag = r_hdr
+            .render_hdr_region_preview_to(
+                &photo,
+                &hdr_recipe,
+                region_100,
+                headroom,
+                Cancel::NEVER,
+                &display,
+            )?
+            .expect("HDR drag preview must render on GPU");
+        assert!(
+            !r_hdr.has_cpu_denoised(),
+            "HDR drag preview must stay GPU-only"
+        );
+        assert!(hdr_drag.texture.width() > 0 && hdr_drag.texture.height() > 0);
+    }
+
+    // 9. GPU measurement copy with `lens_file_correction = false`, cropped `default_crop`,
+    //    and negative film `set_measure_crop` matches CPU reference.
+    {
+        use crate::model::negative::{FilmType, NegativeConversion};
+        let mut cropped_photo = make_photo(13);
+        cropped_photo.metadata.crop_left = 16;
+        cropped_photo.metadata.crop_top = 12;
+        cropped_photo.metadata.crop_width = w - 32;
+        cropped_photo.metadata.crop_height = h - 24;
+        let mut neg_recipe = base_recipe();
+        neg_recipe.lens_file_correction = false;
+        neg_recipe.crop = [0.05, 0.05, 0.95, 0.95];
+        neg_recipe.negative = Some(NegativeConversion {
+            base: [1.4, 0.9, 1.2],
+            dmin: [0.1, 0.15, 0.2],
+            dmax: [1.6, 1.3, 1.5],
+            ..NegativeConversion::new(FilmType::Colour)
+        });
+        let mcrop = Some(crate::develop::MeasureCrop {
+            crop: [0.1, 0.1, 0.9, 0.9],
+            constrain_crop: false,
+        });
+        let mut r_neg_cpu = PreviewRenderer::default();
+        r_neg_cpu.set_measure_crop(mcrop);
+        let mut r_neg_gpu = new_renderer();
+        r_neg_gpu.set_measure_crop(mcrop);
+        let cpu_neg = r_neg_cpu.render(&cropped_photo, &neg_recipe, 120, None, Cancel::NEVER)?;
+        let Output::Frame(f_neg) = r_neg_gpu.render_to(
+            &cropped_photo,
+            &neg_recipe,
+            120,
+            None,
+            Cancel::NEVER,
+            Some(&display),
+        )?
+        else {
+            panic!("Negative cropped Fit failed");
+        };
+        assert!(!r_neg_gpu.has_cpu_denoised());
+        assert_frame_matches_cpu(
+            r_neg_gpu.gpu().unwrap(),
+            &f_neg,
+            &cpu_neg,
+            "Negative + crop + lens_file_correction=false",
+        );
+    }
+
+    // 10. Simulated pyramid_fallback and resident_fallback still render cleanly from
+    //     `recovered` with CPU parity and release unused GPU denoised memory.
+    let mut r_fb = new_renderer();
+    let warm = base_recipe();
+    let Output::Frame(_) =
+        r_fb.render_to(&photo, &warm, 120, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("fallback warm Fit failed");
+    };
+    assert!(r_fb.gpu().unwrap().denoised.is_some());
+    r_fb.backend().resident_fallback = Some("simulated resident fallback".into());
+    let cpu_100 = cpu.render(&photo, &warm, 0, Some(region_100), Cancel::NEVER)?;
+    let out_fb = r_fb.render_to(
+        &photo,
+        &warm,
+        0,
+        Some(region_100),
+        Cancel::NEVER,
+        Some(&display),
+    )?;
+    match out_fb {
+        Output::Frame(f) => {
+            assert_frame_matches_cpu(r_fb.gpu().unwrap(), &f, &cpu_100, "resident_fallback")
+        }
+        Output::Pixels(px) => assert_pixels_match_cpu(&px, &cpu_100, "resident_fallback"),
+    }
+    assert!(r_fb.has_cpu_denoised());
+    assert!(r_fb.gpu().unwrap().denoised.is_none());
+
+    let mut r_pfb = new_renderer();
+    let Output::Frame(_) =
+        r_pfb.render_to(&photo, &warm, 120, None, Cancel::NEVER, Some(&display))?
+    else {
+        panic!("pyramid_fallback warm Fit failed");
+    };
+    assert!(r_pfb.gpu().unwrap().denoised.is_some());
+    r_pfb.backend().pyramid_fallback = Some("simulated pyramid fallback".into());
+    let cpu_fit = cpu.render(&photo, &warm, 120, None, Cancel::NEVER)?;
+    let out_pfb = r_pfb.render_to(&photo, &warm, 120, None, Cancel::NEVER, Some(&display))?;
+    match out_pfb {
+        Output::Frame(f) => {
+            assert_frame_matches_cpu(r_pfb.gpu().unwrap(), &f, &cpu_fit, "pyramid_fallback")
+        }
+        Output::Pixels(px) => assert_pixels_match_cpu(&px, &cpu_fit, "pyramid_fallback"),
+    }
+    assert!(r_pfb.has_cpu_denoised());
+    assert!(
+        r_pfb.gpu().unwrap().denoised.is_none(),
+        "pyramid_fallback must drop any previous GPU-only denoised buffer"
+    );
     Ok(())
 }

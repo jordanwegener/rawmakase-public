@@ -5,8 +5,11 @@ is running. MIDI devices, the control client and the JSON protocol use named
 application operations and the same editor workflows for history, treatment,
 metadata, navigation, saving and rendering.
 
-Enable **Preferences > Automation > Allow local scripts and applications** first.
-External control is **off by default**. MIDI is configured separately and does not
+Enable **Allow local scripts and applications** first, under **Preferences >
+General > Scripting** or on the MCP extension's page (Preferences > Extensions >
+MCP > Settings): it is one setting, shown in both places. External control is
+**off by default**. MIDI devices are the bundled MIDI
+extension's, set up on its page in Preferences > Extensions; they do not
 require external control to be enabled.
 
 ## Command-line client
@@ -23,12 +26,43 @@ rawmakase control action treatment:bw
 rawmakase control save
 rawmakase control preview /absolute/path/preview.jpg
 rawmakase control export /absolute/path/finished.tif
+rawmakase control export /absolute/path/wide.tif --color-space prophoto
 ```
 
 On macOS the executable is inside `RAWmakase.app/Contents/MacOS/rawmakase`.
 The optional standalone client, `rawmakase-ctl`, has the same arguments without
 `control`; build it from this repository with
 `cargo install --locked --path tools/rawmakase-ctl`.
+
+Collections and collection sets can be listed, made and filled without the
+Library's dialogs. Each change is one undoable step, as the Collections panel
+makes it, and files on disk are never touched:
+
+```sh
+rawmakase control photos --captured 2026-09-25
+rawmakase control collections
+rawmakase control create-collection --set "Kansai trip"
+rawmakase control create-collection "09-25 Nara" --parent 12 101 102 103
+rawmakase control add-to-collection 13 104 105
+rawmakase control remove-from-collection 13 101
+```
+
+`photos --captured` takes a day, month or year (`2026-09-25`, `2026-09`,
+`2026`) and matches the capture time the catalog holds; each photo's
+`captured` is listed beside its id. `collections` lists the sets, collections
+and smart collections as the Collections panel shows them (the Quick
+Collection and Lightroom's unsaved creations aren't listed), each set before
+what is in it, with `id`, `name`, `kind` (`set`, `collection` or `smart`),
+`parent_id`, `photos` and `takes_photos`. A set's `photos` counts every photo
+in it once. A smart collection's `photos` is `null` while its photos are
+worked out (`smart: "pending"`) or when its rules can't be evaluated
+(`smart: "unsupported"`). A collection is made with the photos given, as
+Create Collection's Include selected photos does; a set takes none. A name
+already used in the same place is refused with `already_exists`, whose
+message names the id of the one there. Adding a photo already in the
+collection, or taking out one not in it, leaves it as it is; the reply counts
+the photos `added` or `removed`. Smart collections are made and edited in the
+Library; renaming, moving and deleting collections stay there too.
 
 `open` waits for decoding by default. `--no-wait` returns when opening starts;
 `--timeout` sets the wait limit. `photo next`, `photo prev` and `develop` initiate
@@ -80,7 +114,7 @@ buttons toggle their labels. Named `label:red` sets a label idempotently, while
 Panel actions hide or show the open module's panels, as the keyboard does:
 `panels:sides` (Tab), `panels:all` (Shift+Tab, with the filmstrip and status
 bar), and `panels:left`, `panels:right` and `panels:filmstrip` (F7, F8, F6).
-`panels:presets` folds or opens Develop's Presets and History panel, as its rail
+`panels:presets` folds or opens Develop's Presets, Looks and History panel, as its rail
 does. They need no photo. `state.panels` reports each panel of the open module as
 `shown` or `hidden`. A device button can also be set to `tab`, `shift+tab` or
 `f6`–`f8`.
@@ -97,7 +131,8 @@ the Library, a Copy Name or metadata field still being typed is saved first; if
 it cannot be, the action fails with `save_failed` and the chrome stays.
 
 Dialog actions report that the action was applied, but require user interaction.
-`auto_running` and `treatment_pending` describe asynchronous editor work.
+`auto_running` and `treatment_pending` describe asynchronous editor work;
+`output_waits` says why `preview` and `export` would answer `not_ready`.
 `open_failed` names the photo Develop could not open (a cut-short or
 unreadable file), with the reason in `open_error`, which stays while `message`
 moves on; `open` and MCP `open_photo` stop waiting for it with that error.
@@ -139,6 +174,20 @@ size. Export defaults to full size. Both accept JPEG, TIFF and PNG paths and use
 existing export pipeline. They never overwrite an existing file or change saved
 Export dialog settings.
 
+`export` writes sRGB unless `color_space` is `adobe-rgb` or `prophoto`
+(`--color-space` for `rawmakase control export`), with that space's embedded
+profile. ProPhoto RGB is written only as 16-bit TIFF: with a `.jpg` or `.png` path
+the request fails with `invalid_request` before a job starts, rather than being
+written in another space or format. A preview is always sRGB.
+
+Both wait for the open photo's edit to be final, as the Export dialog does:
+while a Lightroom edit is still being applied, camera profiles are being
+imported, or Auto, Upright or Auto Straighten is still working on it, they
+fail with `not_ready` and say why; `state.output_waits` gives the same reason
+while it holds, so a client can wait for it to be `null` and ask again. An
+edit that is protected (its History is from a newer RAWmakase, or it couldn't
+be read) fails with `protected` instead, since waiting doesn't clear it.
+
 The client waits for file publication by default. For asynchronous operation:
 
 ```sh
@@ -179,6 +228,19 @@ A successful reply includes `protocol`, the echoed `request_id`, `ok: true`,
 For `export`/`preview`, `result.status` tracks the output job separately.
 A failure uses `ok: false`, a stable `code` and a human-readable `error`.
 Every request has its own reply; concurrent clients do not share a result slot.
+
+A request sent by an extension's control adapter may name it in an optional
+`adapter` field, `<extension>/<adapter>` as the extension's manifest declares
+it; the bundled MCP server sends `"adapter":"rawmakase.mcp/mcp"` on every
+request (`rawmakase-ctl`'s `Connection::with_adapter`). The app runs such a
+request only while that adapter belongs to an extension loaded and enabled in
+**Preferences > Extensions**, checked when the request runs and again when a
+parked `wait` is answered: otherwise it fails with `adapter_disabled`, even
+when it was already queued or waiting as the extension was disabled. Requests
+without the field (`rawmakase control`, `rawmakase-ctl`, scripts) are
+unaffected. The field identifies the sender cooperatively; the token still
+decides who may control the app. It needs no new protocol version: an older
+app ignores it.
 Commands execute in queue order. The UI may still change between requests:
 use target guards for a sequence that must refer to the same edit.
 
@@ -186,7 +248,11 @@ use target guards for a sequence that must refer to the same edit.
 | --- | --- | --- |
 | `state` | — | State snapshot |
 | `capabilities` | — | Protocol, actions, parameters, ranges and scope support |
-| `photos` | optional `query`, `offset`, `limit` (maximum 500) | Catalog entries and total |
+| `photos` | optional `query`, `offset`, `limit` (maximum 500), `captured` (`YYYY-MM-DD`, `YYYY-MM` or `YYYY`) | Catalog entries, each with its `captured` time, and total |
+| `collections` | — | `collections`: sets, collections and smart collections, each set before its contents |
+| `create_collection` | `name`; optional `kind`: `collection` (the default) or `set`, `parent_id` (a set's id), `photo_ids` (a collection's photos) | `created`: the new collection or set, as `collections` lists it |
+| `add_to_collection`, `remove_from_collection` | `collection_id`, `photo_ids` (at least one) | `collection` as `collections` lists it, and the photos `added` and `removed` |
+| `set_photo_metadata` | `photo_id`; at least one of `title`, `caption`, `note` (empty text clears the field; one left out stays) | `photo`: its `id` and the fields set, as they are after the change (never a field not asked about); one undo step |
 | `presets` | optional `group` | Develop presets: `id`, `name`, `group`, `builtin`, `issue` |
 | `preset` | `id`, or `name` with optional `group`; optional `target` | `applied` preset and skipped settings |
 | `set` | `param`, finite `value`, optional `target` | Post-edit state |
@@ -198,7 +264,7 @@ use target guards for a sequence that must refer to the same edit.
 | `module` | `module`: `develop` or `library` | Post-action state |
 | `photo` | `step`: −1 or 1 | Selection change in Library; opened identity in Develop |
 | `save` | optional `target` | `saved: true` |
-| `preview`, `export` | absolute `path`, optional `max_edge`, optional `target` | Captured output job |
+| `preview`, `export` | absolute `path`, optional `max_edge`, optional `target`; `export` also optional `color_space`: `srgb` (the default), `adobe-rgb` or `prophoto` (TIFF only) | Captured output job |
 | `job` | `job_id` | Output status |
 | `build_previews` | optional `kind`: `standard` (the default) or `one_to_one` | `queued` and `skipped` (offline or not RAW) counts for the selection, as the thumbnail menu's Build Standard-Sized Previews; state's `building_previews` (`done`, `total`) shows progress while they build |
 | `wait` | `until`: `loaded` with `photo_id`, or `job` with `job_id`; optional `timeout_ms` (1…5000, default 1000) | State once the photo is loaded (or replaced by another, or could not be opened) or the job finished, status `applied`; or at `timeout_ms`, status `timed_out` |
@@ -206,8 +272,9 @@ use target guards for a sequence that must refer to the same edit.
 | `note` | integer `note` (0…127), `press`: `click`, `down`, `up` | Legacy device mapping |
 
 Raw socket `cc` and `note` requests use the fixed Loupedeck+ default mapping,
-independent of configured MIDI devices and their custom mappings. Their held
-modifiers are separate from physical devices. Use semantic `set`, `turn` and
+a compatibility adapter kept in the app, independent of the MIDI extension's
+devices and their custom mappings, and working with that extension disabled.
+Their held modifiers are separate from physical devices. Use semantic `set`, `turn` and
 `action` commands for device-independent scripting.
 
 The legacy `action` shortcut notation (`cmd+shift+z`, etc.) resolves to supported
@@ -225,9 +292,10 @@ different command ends that group. Auto tone and white-balance commands return
 `busy` if an automatic adjustment is already running.
 
 Common error codes include `invalid_request`, `unsupported_protocol`,
-`unauthorized`, `busy`, `stale_target`, `target_required`, `no_document`,
+`unauthorized`, `adapter_disabled`, `busy`, `stale_target`, `target_required`, `no_document`,
 `not_ready`, `unsupported_parameter`, `not_editable`, `protected`, `save_failed`,
-`already_exists` and `unknown_job`. `open` returns `not_editable` for a photo whose
+`already_exists`, `not_found`, `no_catalog`, `not_applied` (the catalog refused
+the change, with its reason) and `unknown_job`. `open` returns `not_editable` for a photo whose
 file is offline, or a JPEG, PNG or TIFF Develop can't edit (a CMYK JPEG, say);
 any other JPEG, PNG or TIFF opens as a RAW does. On a JPEG, PNG or TIFF,
 `temperature` and `tint` move its relative Temp and Tint (−100 to 100).
@@ -239,18 +307,21 @@ If execution already started but its reply times out, `outcome_unknown` means
 inspect state before retrying, especially for relative or toggle operations.
 There are no automatic mutation retries.
 
-Commands currently execute during desktop frames. A minimized/suspended window
-may not process them; queued requests then expire safely. This is live desktop
-control, not a headless daemon. For unattended rendering without a GUI, use
-`rawmakase render` and its recipe options.
+Commands execute in the desktop app's event loop, which keeps running while the
+window is behind other apps, occluded or minimized: macOS then stops drawing it,
+but requests, photo loading and saving go on. The pictures of photos opened
+meanwhile stay in memory until the window is drawn again. A suspended app (a closed laptop
+lid, say) doesn't process them; queued requests then expire safely. This is live
+desktop control, not a headless daemon. For unattended rendering without a GUI, use
+`rawmakase render` and its recipe options ([Headless rendering](headless.md)).
 
 ## Configuration and compatibility
 
 `automation.json` in the data directory stores `{"protocol":1,"socket":true}`.
-MIDI device instances and their independent mappings stay in version 2
-`midi.json`. Legacy single-device files migrate to one device entry. An explicit legacy `socket` choice in
-`midi.json` is read when no `automation.json` exists; saving Automation preferences
-moves that setting to `automation.json`. A fresh installation never enables the
+MIDI devices and their mappings are the bundled MIDI extension's, in its data
+folder ([MIDI devices](midi.md)). An explicit legacy `socket` choice in an
+unversioned `<data>/midi.json` is read when no `automation.json` exists;
+saving Automation preferences moves that setting to `automation.json`. A fresh installation never enables the
 socket implicitly. Turning it off removes the connection file and rejects queued
 requests from that listener.
 
@@ -259,6 +330,6 @@ app's data-directory policy (`RAWMAKASE_DATA_DIR` or the platform default).
 `--data-dir` can point the client to an app using an isolated data directory.
 
 An agent can invoke the CLI directly or implement an adapter over this protocol.
-The bundled `rawmakase mcp` adapter exposes editing tools and preview images over
-stdio without knowing MIDI numbers or keyboard shortcuts. See [MCP setup and
-editing workflow](mcp.md).
+The bundled MCP extension, which MCP clients start with `rawmakase mcp`, exposes
+editing tools and preview images over stdio without knowing MIDI numbers or
+keyboard shortcuts. See [MCP setup and editing workflow](mcp.md).

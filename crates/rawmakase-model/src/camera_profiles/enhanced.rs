@@ -54,6 +54,10 @@ impl RgbLook {
     pub fn apply(&self, rgb: [f32; 3]) -> [f32; 3] {
         self.table.apply(rgb, self.amount)
     }
+    /// Linear display RGB through the table in an HDR render ([`RgbTable::apply_hdr`]).
+    pub fn apply_hdr(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.table.apply_hdr(rgb, self.amount)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn for_test(table: RgbTable, amount: f32) -> Self {
         Self {
@@ -100,12 +104,18 @@ pub struct Enhanced {
     /// The HSV look table; camera-matching looks with an RGB table may have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) table: Option<Table>,
-    /// The RGB table of creative and camera-matching looks, which the colour stage
-    /// applies after the colour mixer (see `develop::pipeline`).
+    /// The RGB table of creative and camera-matching looks, which the color stage
+    /// applies after the color mixer (see `develop::pipeline`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) rgb: Option<RgbLook>,
     pub(super) curve: Box<CurveLut>,
-    /// Exposure, Saturation, colour mixer, parametric curve, split toning and
+    /// The look's Red, Green and Blue point curves (`crs:ToneCurvePV2012Red` and the
+    /// others), when one of them isn't the identity ([`Self::channels`]). Omitted
+    /// otherwise, so looks without them serialize as before, and releases that predate
+    /// them refuse a look that has them rather than render it without.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) channels: Option<Box<[CurveLut; 3]>>,
+    /// Exposure, Saturation, color mixer, parametric curve, split toning and
     /// vignette settings the look carries.
     #[serde(default, skip_serializing_if = "LookSettings::is_default")]
     pub settings: LookSettings,
@@ -127,6 +137,7 @@ impl Enhanced {
             table: Some(table),
             rgb: None,
             settings: LookSettings::default(),
+            channels: None,
             curve: Box::new(CurveLut::from_fn(|i| {
                 let x = i as f32 / 4096.;
                 x * x * (3. - 2. * x)
@@ -176,10 +187,11 @@ impl Enhanced {
             ),
             "Invalid look amount bounds"
         );
+        let curves =
+            std::iter::once(self.curve.as_ref()).chain(self.channels.iter().flat_map(|c| c.iter()));
         ensure!(
-            self.curve
-                .values()
-                .iter()
+            curves
+                .flat_map(|c| c.values())
                 .all(|v| v.is_finite() && (0. ..=1.).contains(v)),
             "Invalid look curve"
         );
@@ -187,11 +199,12 @@ impl Enhanced {
     }
     /// The look at a Profile Amount (1 is 100%), as Camera Raw 18.7 renders it. Up to
     /// 100% the table's shifts and scales, the curve's change and the internal
-    /// adjustments grow from none. Above, the table's shifts keep growing (within the
-    /// bounds its table stores), the curve is applied again at the excess, and the
-    /// adjustments grow at half the rate (+40 Shadows is +60 at 200%). An RGB table
-    /// applies at the Profile Amount times the look's own amount, within its bounds.
-    /// A look without an Amount stays at 100%.
+    /// adjustments grow linearly from none. Above 100%, the table's shifts keep growing
+    /// (within the bounds its table stores), the curve is applied again at the excess,
+    /// and every internal slider `v` (normalized to `[-1, 1]`, or `[-5, 5]` EV for
+    /// Exposure) scales via `a * v / (1 + (a - 1) * |v|)`. An RGB table applies at the
+    /// Profile Amount times the look's own amount, within its bounds. A look without an
+    /// Amount stays at 100%.
     pub fn at_amount(&self, amount: f32) -> Self {
         let Some(range) = self.amount.filter(|_| amount != 1.) else {
             return self.clone();
@@ -202,22 +215,10 @@ impl Enhanced {
             amount: t.table.amount(t.look_amount, amount),
             ..t.clone()
         });
-        let adjustment = if amount > 1. {
-            1. + (amount - 1.) * 0.5
-        } else {
-            amount
-        };
-        let curve = &self.curve;
-        Self {
-            highlights: self.highlights * adjustment,
-            shadows: self.shadows * adjustment,
-            clarity: self.clarity * adjustment,
-            contrast: self.contrast * adjustment,
-            blacks: self.blacks * adjustment,
-            settings: self.settings.scaled(adjustment),
-            table,
-            rgb,
-            curve: Box::new(CurveLut::from_fn(|i| {
+        // A look's curve at the Profile Amount: up to 100% a blend of no change and the
+        // curve; above, the curve applied again at the excess.
+        let scaled = |curve: &CurveLut| {
+            CurveLut::from_fn(|i| {
                 let y = curve.values()[i];
                 if amount > 1. {
                     y + (curve.evaluate_as_look(y) - y) * (amount - 1.)
@@ -225,9 +226,45 @@ impl Enhanced {
                     let x = i as f32 / 4096.;
                     x + (y - x) * amount
                 }
-            })),
+            })
+        };
+        let slider = |v: f32| LookSettings::scale_slider(v, amount);
+        Self {
+            highlights: slider(self.highlights),
+            shadows: slider(self.shadows),
+            clarity: slider(self.clarity),
+            contrast: slider(self.contrast),
+            blacks: slider(self.blacks),
+            settings: self.settings.scaled(amount),
+            table,
+            rgb,
+            curve: Box::new(scaled(&self.curve)),
+            channels: self
+                .channels
+                .as_ref()
+                .map(|c| Box::new(c.each_ref().map(scaled))),
             ..self.clone()
         }
+    }
+    /// The look's HSV table in HDR, as Camera Raw 18.7 applies a look's table there:
+    /// as the DNG SDK applies an HDR profile's (a 3D table on overrange-encoded
+    /// values), unclipped.
+    pub(super) fn apply_table_hdr(&self, rgb: [f32; 3]) -> [f32; 3] {
+        match &self.table {
+            Some(table) => table.apply_overrange(rgb, None, 0.),
+            None => rgb,
+        }
+    }
+    pub(super) fn curve(&self) -> &CurveLut {
+        &self.curve
+    }
+    /// The look's Red, Green and Blue curves, on sRGB-encoded ProPhoto RGB like
+    /// [`Self::curve`]; `None` when the look has none. Unlike its master curve, which
+    /// applies with the profile, Camera Raw 18.7 applies each one to its own channel
+    /// after the user's Exposure, Contrast and point curves, the user's channel curves
+    /// included, in SDR and in HDR (by the [`super::hdr_look::LookTone`] rule there).
+    pub fn channels(&self) -> Option<&[CurveLut; 3]> {
+        self.channels.as_deref()
     }
     pub(super) fn apply_table(&self, rgb: [f32; 3]) -> [f32; 3] {
         match &self.table {
@@ -389,9 +426,11 @@ pub(super) struct LookFile {
     restriction: String,
     copyright: String,
     look: Enhanced,
+    /// The look's settings as Lightroom writes them (see [`super::look_source`]).
+    source: Arc<super::look_source::LookSource>,
 }
 impl LookFile {
-    pub fn read(path: &Path) -> Result<Self> {
+    pub(super) fn read(path: &Path) -> Result<Self> {
         ensure!(
             std::fs::metadata(path)?.len() <= 16_000_000,
             "XMP profile too large"
@@ -399,7 +438,7 @@ impl LookFile {
         Self::parse(&std::fs::read_to_string(path)?)
     }
     /// Whether this look can go over `base`.
-    pub fn fits(&self, base: &CameraProfile) -> bool {
+    pub(super) fn fits(&self, base: &CameraProfile) -> bool {
         base.enhanced.is_none()
             && match &self.base {
                 LookBase::Named(name) => *name == base.name,
@@ -407,7 +446,7 @@ impl LookFile {
             }
     }
     /// The look over `base`, which carries the camera's matrices and tables.
-    pub fn compose(&self, base: &CameraProfile) -> Result<CameraProfile> {
+    pub(super) fn compose(&self, base: &CameraProfile) -> Result<CameraProfile> {
         ensure!(
             self.fits(base),
             "Missing base camera profile {}",
@@ -429,11 +468,13 @@ impl LookFile {
             ..self.look.clone()
         });
         p.validate()?;
+        // A profile made from the file is one a recipe may hold and a writer write.
+        super::look_source::register(self.source.clone(), true);
         Ok(p)
     }
     /// A look file's name and UUID, without reading its tables: what an import
     /// checks the names it gives against.
-    pub fn identity(text: &str) -> Result<(String, String)> {
+    pub(super) fn identity(text: &str) -> Result<(String, String)> {
         let doc = roxmltree::Document::parse(text)?;
         let d = look_description(&doc)?;
         Ok((
@@ -441,7 +482,24 @@ impl LookFile {
             d.attribute((CRS, "UUID")).unwrap_or("").into(),
         ))
     }
-    pub fn parse(text: &str) -> Result<Self> {
+    /// What the library manager shows of a look file, without reading its tables.
+    pub(super) fn summary(text: &str) -> Result<LookSummary> {
+        let doc = roxmltree::Document::parse(text)?;
+        let d = look_description(&doc)?;
+        let attr = |name| d.attribute((CRS, name)).unwrap_or("").to_string();
+        Ok(LookSummary {
+            name: look_name(d)?.into(),
+            uuid: attr("UUID"),
+            group: label(d, "Group").unwrap_or("").trim().into(),
+            base: match attr("CameraProfile") {
+                name if name.is_empty() => LookBase::Any,
+                name => LookBase::Named(name),
+            },
+            restriction: attr("CameraModelRestriction"),
+            adobe: super::look_source::is_adobe(&attr("Copyright")),
+        })
+    }
+    pub(super) fn parse(text: &str) -> Result<Self> {
         let doc = roxmltree::Document::parse(text)?;
         let d = look_description(&doc)?;
         let attr = |name| d.attribute((CRS, name)).unwrap_or("");
@@ -475,15 +533,33 @@ impl LookFile {
             "ShowInPresets",
             "ShowInQuickActions",
             "HasSettings",
+            // The point curve's name in Lightroom's menu; the curve's points are
+            // what renders.
+            "ToneCurveName2012",
             "Highlights2012",
             "Shadows2012",
             "Clarity2012",
             "Contrast2012",
             "Blacks2012",
         ];
+        // Settings Camera Raw 18.7 renders a look without: a look's sharpening and grain
+        // leave the render as it is without them, with the user's own sharpening or
+        // not, and `OverrideLookVignette` changes nothing whether true or false (third-
+        // party looks such as RNI's carry them).
+        const IGNORED: &[&str] = &[
+            "Sharpness",
+            "SharpenRadius",
+            "SharpenDetail",
+            "SharpenEdgeMasking",
+            "GrainAmount",
+            "GrainSize",
+            "GrainFrequency",
+            "OverrideLookVignette",
+        ];
         for a in d.attributes().filter(|a| a.namespace() == Some(CRS)) {
             ensure!(
                 META.contains(&a.name())
+                    || IGNORED.contains(&a.name())
                     || a.name().starts_with("Table_")
                     || LookSettings::reads(a.name()),
                 "Unsupported profile setting {}",
@@ -554,6 +630,7 @@ impl LookFile {
             _ => anyhow::bail!("Invalid profile amount flag"),
         };
         let mut curve = ToneCurve::default();
+        let mut channels: [Option<ToneCurve>; 3] = Default::default();
         for n in d
             .children()
             .filter(|n| n.is_element() && n.tag_name().namespace() == Some(CRS))
@@ -580,20 +657,17 @@ impl LookFile {
                     ..Default::default()
                 };
                 parsed.validate()?;
-                if key == "ToneCurvePV2012" {
-                    curve = parsed;
-                } else {
-                    ensure!(
-                        [
-                            "ToneCurvePV2012Red",
-                            "ToneCurvePV2012Green",
-                            "ToneCurvePV2012Blue"
-                        ]
-                        .contains(&key)
-                            && parsed.points == [[0., 0.], [1., 1.]],
-                        "Unsupported profile channel curve {key}"
-                    );
-                }
+                let channel = match key {
+                    "ToneCurvePV2012" => {
+                        curve = parsed;
+                        continue;
+                    }
+                    "ToneCurvePV2012Red" => 0,
+                    "ToneCurvePV2012Green" => 1,
+                    "ToneCurvePV2012Blue" => 2,
+                    _ => anyhow::bail!("Unsupported profile curve {key}"),
+                };
+                channels[channel] = Some(parsed);
             } else {
                 ensure!(
                     ["Name", "ShortName", "SortName", "Group", "Description"].contains(&key),
@@ -602,6 +676,9 @@ impl LookFile {
             }
         }
         let lut = CurveLut::new(&curve);
+        // A channel the look leaves out is the identity.
+        let channels = (!channels.iter().flatten().all(ToneCurve::is_identity))
+            .then(|| Box::new(channels.map(|c| CurveLut::new(&c.unwrap_or_default()))));
         let look = Enhanced {
             camera_look: None,
             uuid: attr("UUID").into(),
@@ -616,9 +693,15 @@ impl LookFile {
             table,
             rgb,
             curve: Box::new(lut),
+            channels,
             settings: LookSettings::parse(|key: &str| d.attribute((CRS, key)).unwrap_or(""))?,
         };
         look.validate_contents()?;
+        let source = super::look_source::LookSource::read(
+            d,
+            &look,
+            super::look_source::is_adobe(attr("Copyright")),
+        );
         Ok(Self {
             name: name.into(),
             group: label(d, "Group").unwrap_or("").trim().into(),
@@ -626,9 +709,90 @@ impl LookFile {
             restriction: attr("CameraModelRestriction").into(),
             copyright: attr("Copyright").into(),
             look,
+            source: Arc::new(source),
         })
     }
 }
+/// A look file's name, identity and place, as [`LookFile::summary`] reads them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct LookSummary {
+    pub name: String,
+    pub uuid: String,
+    pub group: String,
+    pub base: LookBase,
+    pub restriction: String,
+    /// Its copyright is Adobe's.
+    pub adobe: bool,
+}
+
+/// A look file's `text` with the label `element` (`Name` or `Group`) set to `value`
+/// in every language it has, and nothing else changed. A label the file lacks is
+/// added after the name, in the file's own prefixes; an empty `value` removes the
+/// label, which only a group may lack.
+pub(super) fn with_label(text: &str, element: &str, value: &str) -> Result<String> {
+    let doc = roxmltree::Document::parse(text)?;
+    let d = look_description(&doc)?;
+    let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    match d.children().find(|n| n.has_tag_name((CRS, element))) {
+        Some(found) if value.is_empty() => {
+            ensure!(element != "Name", "A profile needs a name");
+            // With the indentation before it, so no blank line is left behind.
+            let range = found.range();
+            let start = text[..range.start]
+                .rfind(|c: char| !c.is_whitespace())
+                .map_or(range.start, |i| i + 1);
+            edits.push((start..range.end, String::new()));
+        }
+        Some(found) => {
+            let items: Vec<_> = found
+                .descendants()
+                .filter(|n| n.has_tag_name((RDF, "li")))
+                .collect();
+            ensure!(
+                !items.is_empty(),
+                "This profile's {element} can't be changed"
+            );
+            for item in items {
+                let text_node = item
+                    .first_child()
+                    .filter(|t| t.is_text() && item.children().count() == 1)
+                    .with_context(|| format!("This profile's {element} can't be changed"))?;
+                edits.push((text_node.range(), crate::xml::escape_text(value)));
+            }
+        }
+        None if value.is_empty() => {}
+        None => {
+            let name = d
+                .children()
+                .find(|n| n.has_tag_name((CRS, "Name")))
+                .context("Missing profile name")?;
+            let prefix = |uri| {
+                d.lookup_prefix(uri)
+                    .filter(|p| !p.is_empty())
+                    .with_context(|| format!("This profile's {element} can't be added"))
+            };
+            let (crs, rdf, xml) = (prefix(CRS)?, prefix(RDF)?, "xml");
+            let at = name.range().end;
+            edits.push((
+                at..at,
+                format!(
+                    "\n   <{crs}:{element}>\n    <{rdf}:Alt>\n     \
+                     <{rdf}:li {xml}:lang=\"x-default\">{}</{rdf}:li>\n    \
+                     </{rdf}:Alt>\n   </{crs}:{element}>",
+                    crate::xml::escape_text(value)
+                ),
+            ));
+        }
+    }
+    // From the end, so earlier ranges stay where they were.
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut out = text.to_string();
+    for (range, value) in edits {
+        out.replace_range(range, &value);
+    }
+    Ok(out)
+}
+
 /// A look file's profile description, which must be a look.
 fn look_description<'a, 'input>(
     doc: &'a roxmltree::Document<'input>,
@@ -663,7 +827,7 @@ fn label<'a>(d: roxmltree::Node<'a, '_>, element: &str) -> Option<&'a str> {
 }
 #[cfg(any(test, feature = "test-support"))]
 #[cfg_attr(not(test), allow(dead_code))]
-pub mod tests {
+pub(super) mod tests {
     use super::*;
     /// A table's bytes in Adobe's encoding.
     pub(crate) fn encode(bytes: &[u8]) -> String {
@@ -689,6 +853,47 @@ pub mod tests {
         format!(
             r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="{RDF}"><r:Description xmlns:c="{CRS}" c:PresetType="Look" c:UUID="0123456789ABCDEF0123456789ABCDEF" c:CameraProfile="Test base" c:LookTable="0123456789ABCDEF0123456789ABCDEF" c:Table_0123456789ABCDEF0123456789ABCDEF="{table}"><c:Name><r:Alt><r:li xml:lang="x-default">Test look</r:li></r:Alt></c:Name></r:Description></r:RDF></x:xmpmeta>"#
         )
+    }
+    /// A look's fingerprint is the same for the profile a catalog reads back as for the
+    /// one the library made, for every kind of look: an HSV table with its Amount
+    /// bounds, black & white, internal sliders and settings, and a point curve (see
+    /// `look_source::fingerprint`).
+    #[test]
+    fn stored_settings_keep_their_fingerprint() -> Result<()> {
+        use crate::storage::recipe_assets::{Asset, AssetKind, AssetValue};
+        let mut base = CameraProfile::camera_matrix_default(&crate::camera_data::Metadata {
+            make: "Test".into(),
+            model: "Camera".into(),
+            cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+            ..Default::default()
+        })
+        .unwrap();
+        base.name = "Test base".into();
+        let xml = profile_xml(&fixture()).replace(
+            "c:PresetType=",
+            r#"c:SupportsAmount="True" c:ConvertToGrayscale="True" c:Contrast2012="+20" c:Shadows2012="+10" c:Clarity2012="+5" c:Blacks2012="-5" c:Saturation="-20" c:SplitToningShadowHue="44" c:SplitToningShadowSaturation="25" c:PostCropVignetteAmount="-8" c:PresetType="#,
+        ).replace(
+            "</c:Name>",
+            "</c:Name><c:ToneCurvePV2012><r:Seq><r:li>0, 0</r:li><r:li>128, 140</r:li><r:li>255, 255</r:li></r:Seq></c:ToneCurvePV2012>",
+        );
+        let made = std::sync::Arc::new(LookFile::parse(&xml)?.compose(&base)?);
+        let look = made.enhanced.as_ref().unwrap();
+        assert!(look.monochrome && look.amount.is_some() && look.table.is_some());
+        assert!(!look.settings.is_default() && look.contrast != 0.);
+        let stored = Asset::profile(&made);
+        let AssetValue::Profile(read) =
+            Asset::from_stored(&stored.id, AssetKind::Profile, &stored.compressed())
+                .map_err(|e| anyhow::anyhow!("{e}"))?
+                .value
+        else {
+            panic!("a profile")
+        };
+        assert_eq!(
+            super::super::look_source::fingerprint(read.enhanced.as_ref().unwrap()),
+            super::super::look_source::fingerprint(look)
+        );
+        assert!(super::super::look_source::find(&read).is_some());
+        Ok(())
     }
     #[test]
     fn sdk_base85_zlib_table_has_expected_hue_rotation() -> Result<()> {
@@ -765,11 +970,13 @@ pub mod tests {
         let half = look.at_amount(0.5);
         assert_eq!(half.table.unwrap().data[0], [60., 1., 1.]);
         assert_eq!(half.shadows, 0.2);
-        // Above 100% the internal adjustments grow at half the rate, the table's
-        // shifts keep growing and the curve is applied again.
+        // Above 100% internal sliders follow Camera Raw's odds curve
+        // `a * v / (1 + (a - 1) * |v|)`, the table's shifts keep growing and the
+        // curve is applied again.
         let double = look.at_amount(2.);
         assert_eq!(double.table.as_ref().unwrap().data[0], [240., 1., 1.]);
-        assert!((double.shadows - 0.6).abs() < 1e-6);
+        assert!((double.shadows - 0.8 / 1.4).abs() < 1e-6);
+        assert!((double.contrast - (-0.4 / 1.2)).abs() < 1e-6);
         let mid = 2048;
         let once = look.curve.values()[mid];
         let twice = look.curve.values()[(once * 4096.).round() as usize];
@@ -911,6 +1118,146 @@ pub mod tests {
         // Settings looks can't hold yet are still refused.
         let err = LookFile::parse(&xml.replace("c:Saturation=", "c:Dehaze=")).unwrap_err();
         assert!(format!("{err:#}").contains("Dehaze"), "{err:#}");
+        Ok(())
+    }
+
+    /// Issue 949: third-party looks (RNI's film profiles) list every Basic,
+    /// Calibration, Detail and Effects setting, mostly at their defaults. Those
+    /// Camera Raw applies are read; sharpening, grain and `OverrideLookVignette`,
+    /// which it ignores in a look, are accepted and ignored.
+    #[test]
+    fn third_party_looks_with_calibration_detail_and_grain_import() -> Result<()> {
+        let attributes = [
+            ("Version", "11.3"),
+            ("ProcessVersion", "11.0"),
+            ("Saturation", "-5"),
+            ("Sharpness", "40"),
+            ("ShadowTint", "+4"),
+            ("RedHue", "+10"),
+            ("RedSaturation", "-6"),
+            ("GreenHue", "0"),
+            ("GreenSaturation", "0"),
+            ("BlueHue", "-3"),
+            ("BlueSaturation", "+20"),
+            ("Vibrance", "-10"),
+            ("HueAdjustmentGreen", "+10"),
+            ("SaturationAdjustmentBlue", "+10"),
+            ("SharpenRadius", "+1.0"),
+            ("SharpenDetail", "25"),
+            ("SharpenEdgeMasking", "0"),
+            ("PostCropVignetteAmount", "0"),
+            ("GrainAmount", "0"),
+            ("Exposure2012", "0.00"),
+            ("Highlights2012", "-30"),
+            ("Shadows2012", "+50"),
+            ("Whites2012", "-10"),
+            ("Blacks2012", "-5"),
+            ("Texture", "+15"),
+            ("OverrideLookVignette", "False"),
+            ("ToneCurveName2012", "Custom"),
+            ("HasSettings", "True"),
+        ];
+        let text: String = attributes
+            .iter()
+            .map(|(k, v)| format!(r#"c:{k}="{v}" "#))
+            .collect();
+        let xml = profile_xml(&fixture()).replace("c:PresetType=", &format!("{text}c:PresetType="));
+        let s = LookFile::parse(&xml)?.look.settings;
+        assert_eq!((s.whites, s.vibrance, s.texture), (-0.1, -0.1, 0.15));
+        assert_eq!(s.calibration, [[0.1, -0.06], [0., 0.], [-0.03, 0.2]]);
+        assert_eq!(s.shadow_tint, 0.04);
+        assert_eq!(s.saturation, -0.05);
+        // Camera Raw ignores a look's grain at any amount.
+        LookFile::parse(&xml.replace(r#"c:GrainAmount="0""#, r#"c:GrainAmount="50""#))?;
+        // The new settings are checked against their range like the others.
+        let err =
+            LookFile::parse(&xml.replace(r#"c:RedHue="+10""#, r#"c:RedHue="+150""#)).unwrap_err();
+        assert!(format!("{err:#}").contains("RedHue"), "{err:#}");
+        Ok(())
+    }
+
+    /// A look file's point curves, as Lightroom writes them: the master curve and the
+    /// Red, Green and Blue ones, each a list of `"x, y"` points.
+    fn with_curves(xml: &str, curves: &[(&str, &[&str])]) -> String {
+        let elements: String = curves
+            .iter()
+            .map(|(key, points)| {
+                let items: String = points.iter().map(|p| format!("<r:li>{p}</r:li>")).collect();
+                format!("<c:{key}><r:Seq>{items}</r:Seq></c:{key}>")
+            })
+            .collect();
+        xml.replace("</c:Name>", &format!("</c:Name>{elements}"))
+    }
+
+    /// Issue 949: some of RNI's film looks (Kodak Portra 160) carry Red, Green and
+    /// Blue point curves. They import; a look whose channel curves are all the
+    /// identity, as most looks list them, holds none and serializes as before.
+    #[test]
+    fn looks_with_channel_curves_import() -> Result<()> {
+        const IDENTITY: &[&str] = &["0, 0", "255, 255"];
+        let red: &[&str] = &["0, 30", "128, 150", "255, 255"];
+        let xml = profile_xml(&fixture());
+        let identity = LookFile::parse(&with_curves(
+            &xml,
+            &[
+                ("ToneCurvePV2012", IDENTITY),
+                ("ToneCurvePV2012Red", IDENTITY),
+                ("ToneCurvePV2012Green", IDENTITY),
+                ("ToneCurvePV2012Blue", IDENTITY),
+            ],
+        ))?
+        .look;
+        assert!(identity.channels.is_none());
+        assert!(!serde_json::to_string(&identity)?.contains("channels"));
+
+        let look = LookFile::parse(&with_curves(
+            &xml,
+            &[
+                ("ToneCurvePV2012", IDENTITY),
+                ("ToneCurvePV2012Red", red),
+                ("ToneCurvePV2012Green", IDENTITY),
+                ("ToneCurvePV2012Blue", IDENTITY),
+            ],
+        ))?
+        .look;
+        let channels = look.channels.as_ref().expect("the red curve");
+        assert!(
+            !channels[0].is_identity() && channels[1].is_identity() && channels[2].is_identity()
+        );
+        // Red's black lifts to 30 of 255; the look's master curve is unchanged.
+        assert!((channels[0].values()[0] - 30. / 255.).abs() < 1e-6);
+        assert!(look.curve.is_identity());
+        let copy: Enhanced = serde_json::from_slice(&serde_json::to_vec(&look)?)?;
+        assert_eq!(copy, look);
+
+        // A look that leaves out a channel's curve has the identity there.
+        let partial = LookFile::parse(&with_curves(&xml, &[("ToneCurvePV2012Red", red)]))?.look;
+        assert_eq!(partial.channels, look.channels);
+
+        // Profile Amount scales them as it does the master curve.
+        let mut amounted = look.clone();
+        amounted.amount = Some(AmountRange {
+            table_min: 0.,
+            table_max: 2.,
+        });
+        let half = amounted.at_amount(0.5).channels.unwrap();
+        assert!((half[0].values()[0] - 15. / 255.).abs() < 1e-6);
+        assert!(
+            amounted
+                .at_amount(0.)
+                .channels
+                .unwrap()
+                .iter()
+                .all(CurveLut::is_identity)
+        );
+
+        // Other curves are still refused.
+        let err =
+            LookFile::parse(&with_curves(&xml, &[("ToneCurvePV2012Alpha", red)])).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("ToneCurvePV2012Alpha"),
+            "{err:#}"
+        );
         Ok(())
     }
 }

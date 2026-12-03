@@ -17,10 +17,12 @@ fn relative_paths_roundtrip() -> Result<()> {
         .env("RAWMAKASE_RELATIVE_PATH_TEST", "1")
         .env("RAWMAKASE_DATA_DIR", dir.path().join("data"))
         .output()?;
+    // libtest exits 0 when `--exact` matches nothing, so a renamed child would
+    // pass without running. Require that it ran.
+    let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        output.status.success(),
-        "{}\n{}",
-        String::from_utf8_lossy(&output.stdout),
+        output.status.success() && stdout.contains(" 1 passed;"),
+        "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
@@ -41,11 +43,19 @@ fn relative_paths_child() -> Result<()> {
         recipe
     );
     fs::write("photo.ARW", b"identity fixture")?;
-    legacy_sidecar::save(Path::new("photo.ARW"), &recipe, &ExportOptions::default())?;
+    legacy_sidecar::save(
+        Path::new("photo.ARW"),
+        &recipe,
+        &ExportOptions::default(),
+        &rawmakase::environment::data_dir(),
+    )?;
     assert_eq!(
-        legacy_sidecar::load(Path::new("photo.ARW"))?
-            .unwrap()
-            .recipe,
+        legacy_sidecar::load(
+            Path::new("photo.ARW"),
+            Some(&rawmakase::environment::data_dir())
+        )?
+        .unwrap()
+        .recipe,
         recipe
     );
     assert_eq!(storage::list_raws(Path::new("photo.ARW"))?.len(), 1);
@@ -80,9 +90,15 @@ fn malformed_legacy_recipes_are_errors_and_original_bytes_survive() -> Result<()
             fs::write(&preset, &bytes)?;
             fs::write(&sidecar, &bytes)?;
             assert!(presets::load_preset(&preset).is_err());
-            assert!(legacy_sidecar::load(&raw).is_err());
+            assert!(legacy_sidecar::load(&raw, Some(&rawmakase::environment::data_dir())).is_err());
             assert!(
-                legacy_sidecar::save(&raw, &Recipe::default(), &ExportOptions::default()).is_err()
+                legacy_sidecar::save(
+                    &raw,
+                    &Recipe::default(),
+                    &ExportOptions::default(),
+                    &rawmakase::environment::data_dir()
+                )
+                .is_err()
             );
             assert_eq!(fs::read(&sidecar)?, bytes);
         }
@@ -96,7 +112,12 @@ fn invalid_export_defaults_never_replace_saved_edits() -> Result<()> {
     let raw = dir.path().join("photo.ARW");
     fs::write(&raw, b"identity fixture")?;
     let recipe = Recipe::default();
-    let sidecar = legacy_sidecar::save(&raw, &recipe, &ExportOptions::default())?;
+    let sidecar = legacy_sidecar::save(
+        &raw,
+        &recipe,
+        &ExportOptions::default(),
+        &rawmakase::environment::data_dir(),
+    )?;
     let original = fs::read(&sidecar)?;
     let mut catalog = Catalog::create(&dir.path().join("photos.rawmakase"))?;
     catalog.add_folder(dir.path())?;
@@ -104,6 +125,7 @@ fn invalid_export_defaults_never_replace_saved_edits() -> Result<()> {
     catalog.save_edit(
         id,
         &raw,
+        &rawmakase::storage::Identity::read(&raw)?,
         &recipe,
         &ExportOptions::default(),
         rawmakase::catalog::HistoryUpdate::Keep,
@@ -112,23 +134,30 @@ fn invalid_export_defaults_never_replace_saved_edits() -> Result<()> {
         ExportOptions {
             quality: 0,
             max_edge: 0,
+            ..Default::default()
         },
         ExportOptions {
             quality: 101,
             max_edge: 0,
+            ..Default::default()
         },
         ExportOptions {
             quality: 92,
             max_edge: 30_001,
+            ..Default::default()
         },
     ] {
-        assert!(legacy_sidecar::save(&raw, &recipe, &options).is_err());
+        assert!(
+            legacy_sidecar::save(&raw, &recipe, &options, &rawmakase::environment::data_dir())
+                .is_err()
+        );
         assert_eq!(fs::read(&sidecar)?, original);
         assert!(
             catalog
                 .save_edit(
                     id,
                     &raw,
+                    &rawmakase::storage::Identity::read(&raw)?,
                     &recipe,
                     &options,
                     rawmakase::catalog::HistoryUpdate::Keep
@@ -152,6 +181,7 @@ fn invalid_export_defaults_never_replace_saved_edits() -> Result<()> {
             .save_edit(
                 id,
                 &raw,
+                &rawmakase::storage::Identity::read(&raw)?,
                 &recipe,
                 &ExportOptions::default(),
                 rawmakase::catalog::HistoryUpdate::Keep

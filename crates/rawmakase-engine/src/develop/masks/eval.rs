@@ -1,11 +1,12 @@
 //! Mask weights for a rendered region: each output pixel is traced back to image space
 //! (geometry, then lens distortion) and every mask evaluated there.
 use super::LocalDelta;
-use super::brush::{self, Raster, Space};
+use super::brush::{self, Raster};
 use super::range::{self, RangeInput};
 use crate::develop::Geometry;
 use crate::develop::masks::local::LocalDeltas;
 use crate::model::image_frame::ImageFrame;
+use crate::model::image_frame::LongEdge;
 use crate::model::masks::{MaskGroup, MaskOp, MaskShape};
 use crate::model::recipe::Recipe;
 use crate::rendered::unit_to_u8;
@@ -70,7 +71,7 @@ pub(crate) enum Selection {
     One(usize),
 }
 /// What a brush raster was made from: its strokes, the frame's proportions and, for
-/// Auto Mask, the image whose colours guided it.
+/// Auto Mask, the image whose colors guided it.
 struct RasterKey {
     strokes: u64,
     space: [u32; 2],
@@ -127,7 +128,7 @@ enum Shape {
         sin_cos: (f32, f32),
         feather: f32,
     },
-    Color(Vec<[f32; 3]>, f32),
+    Color(Vec<crate::model::masks::ColorSample>, f32),
     Luminance(f32, f32, [f32; 2]),
     /// Coverage over the whole image frame; `None` when its raster could not be
     /// provided, which contributes nothing (the app reports the missing asset before
@@ -168,13 +169,13 @@ struct Group {
 }
 /// Evaluates the recipe's masks at image-space positions.
 pub(crate) struct Weigher {
-    space: Space,
+    space: LongEdge,
     groups: Vec<Group>,
     deltas: Vec<LocalDelta>,
     ranges: bool,
 }
 impl Weigher {
-    /// `image` supplies Auto Mask colours and the image frame.
+    /// `image` supplies Auto Mask colors and the image frame.
     pub(crate) fn new(image: &CameraImage, masks: &[MaskGroup], selection: Selection) -> Self {
         Self::build(image, masks, selection, None)
     }
@@ -199,7 +200,7 @@ impl Weigher {
         cache: Option<(&mut RasterCache, Weak<CameraImage>)>,
     ) -> Self {
         let frame = ImageFrame::new(image);
-        let space = Space::new(frame.aspect());
+        let space = frame.long_edges();
         let guide = brush::Guide { image, frame };
         let mut cache = cache;
         let mut groups = Vec::new();
@@ -227,7 +228,7 @@ impl Weigher {
                                 Some((cache, guide_image)) => cache.get(
                                     RasterKey {
                                         strokes: brush::key(strokes),
-                                        space: space.scale.map(f32::to_bits),
+                                        space: space.scale().map(f32::to_bits),
                                         guide: auto.then(|| guide_image.clone()),
                                     },
                                     make,
@@ -259,7 +260,7 @@ impl Weigher {
                             Shape::Luminance(*low, *high, *falloff)
                         }
                         MaskShape::Bitmap(b) => Shape::Bitmap(
-                            rawmakase_model::storage::mask_assets::resolve(&b.id)
+                            rawmakase_model::storage::mask_assets::resolve_coverage(&b.id)
                                 .ok()
                                 .filter(|r| (r.width, r.height) == (b.width, b.height)),
                         ),
@@ -282,7 +283,7 @@ impl Weigher {
             ranges,
         }
     }
-    /// Whether the evaluated masks need developed colours.
+    /// Whether the evaluated masks need developed colors.
     pub(crate) fn needs_range(&self) -> bool {
         self.ranges
             && self.groups.iter().any(|g| {
@@ -291,7 +292,7 @@ impl Weigher {
                     .any(|c| matches!(c.shape, Shape::Color(..) | Shape::Luminance(..)))
             })
     }
-    /// Weight of group `g` at image position `p`, with the developed colour's Oklab
+    /// Weight of group `g` at image position `p`, with the developed color's Oklab
     /// for range components.
     fn weight(&self, g: &Group, p: [f32; 2], lab: Option<[f32; 3]>) -> f32 {
         let q = self.space.to(p);

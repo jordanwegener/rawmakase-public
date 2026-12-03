@@ -1764,6 +1764,87 @@
    }
   },
   {
+   "name": "look-color-bw",
+   "look": {
+    "file": "synthetic-color.xmp",
+    "amount": 1
+   },
+   "settings": {
+    "ConvertToGrayscale": "True"
+   }
+  },
+  {
+   "name": "look-mono-color",
+   "look": {
+    "file": "synthetic-mono.xmp",
+    "amount": 1
+   },
+   "settings": {
+    "ConvertToGrayscale": "False"
+   }
+  },
+  {
+   "name": "cube-creative-33-mono",
+   "look": {
+    "file": "cube-creative-33-mono.xmp",
+    "amount": 1
+   }
+  },
+  {
+   "name": "cube-creative-33-mono-grading-shadows-h210",
+   "look": {
+    "file": "cube-creative-33-mono.xmp",
+    "amount": 1
+   },
+   "settings": {
+    "SplitToningShadowHue": "210",
+    "SplitToningShadowSaturation": "50"
+   }
+  },
+  {
+   "name": "cube-creative-33-mono-grading-midtones-h30",
+   "look": {
+    "file": "cube-creative-33-mono.xmp",
+    "amount": 1
+   },
+   "settings": {
+    "ColorGradeMidtoneHue": "30",
+    "ColorGradeMidtoneSat": "50"
+   }
+  },
+  {
+   "name": "bw-grading-shadows-h210",
+   "settings": {
+    "ConvertToGrayscale": "True",
+    "SplitToningShadowHue": "210",
+    "SplitToningShadowSaturation": "50"
+   }
+  },
+  {
+   "name": "bw-grading-midtones-h30",
+   "settings": {
+    "ConvertToGrayscale": "True",
+    "ColorGradeMidtoneHue": "30",
+    "ColorGradeMidtoneSat": "50"
+   }
+  },
+  {
+   "name": "bw-grading-highlights-h30",
+   "settings": {
+    "ConvertToGrayscale": "True",
+    "SplitToningHighlightHue": "30",
+    "SplitToningHighlightSaturation": "50"
+   }
+  },
+  {
+   "name": "bw-grading-global-h210-s100",
+   "settings": {
+    "ConvertToGrayscale": "True",
+    "ColorGradeGlobalHue": "210",
+    "ColorGradeGlobalSat": "100"
+   }
+  },
+  {
    "name": "bw-mix-zero",
    "settings": {
     "ConvertToGrayscale": "True",
@@ -1950,6 +2031,150 @@
    "look": {
     "file": "synthetic-parametric.xmp",
     "amount": 2
+   }
+  },
+  {
+   "name": "look-channels-50",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 0.5
+   }
+  },
+  {
+   "name": "look-channels-100",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 1
+   }
+  },
+  {
+   "name": "look-channels-200",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 2
+   }
+  },
+  {
+   "name": "look-channels-curve-100",
+   "look": {
+    "file": "synthetic-channels-curve.xmp",
+    "amount": 1
+   }
+  },
+  {
+   "name": "look-channels-curve-200",
+   "look": {
+    "file": "synthetic-channels-curve.xmp",
+    "amount": 2
+   }
+  },
+  {
+   "name": "look-channels-red-100",
+   "look": {
+    "file": "synthetic-channels-red.xmp",
+    "amount": 1
+   }
+  },
+  {
+   "name": "look-channels-user-red",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 1
+   },
+   "curves": {
+    "ToneCurvePV2012": [
+     "0, 0",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Red": [
+     "0, 0",
+     "128, 100",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Green": [
+     "0, 0",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Blue": [
+     "0, 0",
+     "255, 255"
+    ]
+   }
+  },
+  {
+   "name": "look-channels-user-s",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 1
+   },
+   "curves": {
+    "ToneCurvePV2012": [
+     "0, 0",
+     "64, 48",
+     "128, 128",
+     "192, 208",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Red": [
+     "0, 0",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Green": [
+     "0, 0",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Blue": [
+     "0, 0",
+     "255, 255"
+    ]
+   }
+  },
+  {
+   "name": "look-channels-contrast+50",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 1
+   },
+   "settings": {
+    "Contrast2012": "+50"
+   }
+  },
+  {
+   "name": "look-channels-exposure+1",
+   "look": {
+    "file": "synthetic-channels.xmp",
+    "amount": 1
+   },
+   "settings": {
+    "Exposure2012": "+1.00"
+   }
+  },
+  {
+   "name": "look-curve-user-s",
+   "look": {
+    "file": "synthetic-curve.xmp",
+    "amount": 1
+   },
+   "curves": {
+    "ToneCurvePV2012": [
+     "0, 0",
+     "64, 48",
+     "128, 128",
+     "192, 208",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Red": [
+     "0, 0",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Green": [
+     "0, 0",
+     "255, 255"
+    ],
+    "ToneCurvePV2012Blue": [
+     "0, 0",
+     "255, 255"
+    ]
    }
   },
   {

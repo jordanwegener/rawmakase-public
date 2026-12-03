@@ -53,6 +53,28 @@ impl<'de> Deserialize<'de> for ToneCurve {
 }
 /// The most points a curve has.
 pub const MAX_POINTS: usize = 32;
+
+/// What [`ToneCurve::insert`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inserted {
+    /// Added a point, at this index.
+    Added(usize),
+    /// Nothing: a point is already at that input, at this index.
+    Existing(usize),
+    /// Nothing: the curve holds [`MAX_POINTS`]. The index is of the point
+    /// nearest where it would have gone.
+    Full(usize),
+}
+
+impl Inserted {
+    /// The index of the point added, or of the one that was already there or
+    /// is nearest.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Added(i) | Self::Existing(i) | Self::Full(i) => i,
+        }
+    }
+}
 /// How far apart consecutive inputs must be.
 pub const MIN_INPUT_SPACING: f32 = 0.00049;
 
@@ -81,23 +103,28 @@ impl ToneCurve {
         );
         Ok(())
     }
-    pub fn insert(&mut self, p: [f32; 2]) -> usize {
+    /// Adds a point at `p` (each clamped to 0..1), unless one is already at
+    /// that input or the curve holds [`MAX_POINTS`]; says which.
+    pub fn insert(&mut self, p: [f32; 2]) -> Inserted {
         let x = p[0].clamp(0., 1.);
         let y = p[1].clamp(0., 1.);
         if let Some(i) = self.points.iter().position(|q| (q[0] - x).abs() < 0.001) {
-            return i;
+            return Inserted::Existing(i);
         }
         let i = self.points.partition_point(|q| q[0] < x);
         if self.points.len() == MAX_POINTS {
-            return i.min(MAX_POINTS - 1);
+            return Inserted::Full(i.min(MAX_POINTS - 1));
         }
         self.points.insert(i, [x, y]);
         self.smooth = true;
-        i
+        Inserted::Added(i)
     }
-    pub fn move_point(&mut self, i: usize, p: [f32; 2]) {
+    /// Moves point `i` to `p`, kept between its neighbours' inputs (an end
+    /// point keeps its input unless the curve is natural); false, with
+    /// nothing changed, when there is no point `i`.
+    pub fn move_point(&mut self, i: usize, p: [f32; 2]) -> bool {
         if i >= self.points.len() {
-            return;
+            return false;
         }
         let last = self.points.len() - 1;
         let x = if i == 0 {
@@ -120,6 +147,7 @@ impl ToneCurve {
         };
         self.points[i] = [x, p[1].clamp(0., 1.)];
         self.smooth = true;
+        true
     }
     pub fn remove(&mut self, i: usize) -> bool {
         if i == 0 || i + 1 >= self.points.len() {
@@ -151,6 +179,40 @@ impl ToneCurve {
         let w0 = 2. * h1 + h0;
         let w1 = h1 + 2. * h0;
         (w0 + w1) / (w0 / a + w1 / b)
+    }
+    /// The identity over the whole domain: points on the diagonal from black to white.
+    /// A curve whose ends are inside 0–1 clamps the rest, so it is not one.
+    pub fn is_identity(&self) -> bool {
+        self.points.first() == Some(&[0., 0.])
+            && self.points.last() == Some(&[1., 1.])
+            && self.points.iter().all(|p| p[0] == p[1])
+    }
+    /// The curve's slope at its last point, before the output is clamped to 0–1: a
+    /// natural spline's own derivative there (which is negative where the spline
+    /// overshoots white), a legacy monotone curve's end tangent, a linear curve's last
+    /// segment. Camera Raw continues a point curve above white along it in HDR
+    /// ([`super::hdr_curve`]).
+    pub fn end_slope(&self) -> f32 {
+        if self.natural && self.smooth {
+            return NaturalSpline::new(&self.points).end_slope() as f32;
+        }
+        let last = self.points.len() - 1;
+        if self.smooth {
+            self.tangent(last)
+        } else {
+            self.slope(last - 1)
+        }
+    }
+    /// The curve at `n` inputs evenly spaced from 0 to 1, for drawing it:
+    /// `[input, output]` each. Fewer than two give the two ends.
+    pub fn sampled(&self, n: usize) -> Vec<[f32; 2]> {
+        let n = n.max(2);
+        (0..n)
+            .map(|i| {
+                let x = i as f32 / (n - 1) as f32;
+                [x, self.evaluate(x)]
+            })
+            .collect()
     }
     pub fn evaluate(&self, x: f32) -> f32 {
         if self.natural && self.smooth {
@@ -206,6 +268,13 @@ impl NaturalSpline {
         }
         Self { points, second }
     }
+    /// The derivative at the last point, where the second derivative is 0.
+    fn end_slope(&self) -> f64 {
+        let n = self.points.len();
+        let [a, b] = [self.points[n - 2], self.points[n - 1]];
+        let h = b[0] - a[0];
+        (b[1] - a[1]) / h + h * self.second[n - 2] / 6.
+    }
     fn evaluate(&self, x: f32) -> f32 {
         let x = x as f64;
         let last = self.points.len() - 1;
@@ -234,23 +303,36 @@ impl NaturalSpline {
 /// A curve sampled at 4097 points over 0..=1, read with linear interpolation: how
 /// the pipeline, the GPU port, the curve editor and camera profile looks all
 /// evaluate a tone curve. It serializes as its 4097 samples.
+///
+/// The samples (16 KiB) live on the heap. A render's curve set holds eight of these
+/// tables, and Rayon can nest whole renders on one worker thread while it waits for
+/// a join, so tables held inline put several copies of that set on a 2 MiB stack at
+/// once and overflowed it.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CurveLut([f32; 4097]);
+pub struct CurveLut(Box<[f32; 4097]>);
 impl CurveLut {
     /// The table whose sample `i` is `f(i)`.
     pub fn from_fn(f: impl FnMut(usize) -> f32) -> Self {
-        Self(std::array::from_fn(f))
+        let samples: Box<[f32]> = (0..4097).map(f).collect();
+        Self(samples.try_into().expect("4097 samples"))
     }
     pub fn new(curve: &ToneCurve) -> Self {
         if curve.natural && curve.smooth {
             let spline = NaturalSpline::new(&curve.points);
-            Self(std::array::from_fn(|i| spline.evaluate(i as f32 / 4096.)))
+            Self::from_fn(|i| spline.evaluate(i as f32 / 4096.))
         } else {
-            Self(std::array::from_fn(|i| curve.evaluate(i as f32 / 4096.)))
+            Self::from_fn(|i| curve.evaluate(i as f32 / 4096.))
         }
     }
     pub fn values(&self) -> &[f32; 4097] {
         &self.0
+    }
+    /// Whether every sample is its input, to rounding.
+    pub fn is_identity(&self) -> bool {
+        self.0
+            .iter()
+            .enumerate()
+            .all(|(i, y)| (y - i as f32 / 4096.).abs() < 1e-6)
     }
     pub fn evaluate(&self, x: f32) -> f32 {
         let p = x.clamp(0., 1.) * 4096.;
@@ -277,34 +359,143 @@ impl Serialize for CurveLut {
 impl<'de> Deserialize<'de> for CurveLut {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let samples = Vec::<f32>::deserialize(deserializer)?;
-        <[f32; 4097]>::try_from(samples.as_slice())
+        let len = samples.len();
+        Box::<[f32; 4097]>::try_from(samples.into_boxed_slice())
             .map(Self)
-            .map_err(|_| serde::de::Error::invalid_length(samples.len(), &"4097 curve samples"))
+            .map_err(|_| serde::de::Error::invalid_length(len, &"4097 curve samples"))
     }
 }
 
-/// Luma weights (Rec. 601) with which Refine Saturation measures a colour's lightness,
-/// in encoded ProPhoto RGB: fitted to Camera Raw 18.7 on the synthetic chart.
-const REFINE_LUMA: [f32; 3] = [0.299, 0.587, 0.114];
+/// Photoshop's luma weights with which Camera Raw 18.7's Refine Saturation measures a
+/// color's lightness in encoded ProPhoto RGB (measured to `[0.3000, 0.5900, 0.1100]` on
+/// the synthetic chart).
+const REFINE_LUMA: [f32; 3] = [0.30, 0.59, 0.11];
+
+/// Camera Raw 18.7's C1-smooth hue-preserving master point curve on encoded ProPhoto RGB.
+///
+/// Plain DNG RGBTone evaluates the curve at `lo` and `hi`, which creates a derivative kink
+/// wherever two channels cross (`mid == lo` or `mid == hi`). Camera Raw pulls the two
+/// evaluation points inward toward `mid` by `u = 0.5 * h * (1 - h)` where
+/// `h = (mid - lo) / (hi - lo)`, extrapolates the secant through `(a_in, curve(a_in))`
+/// and `(b_in, curve(b_in))` back to `lo` and `hi`, clamps those endpoints (`0..=1` when
+/// `white_bound`, `>= 0` in HDR), and maps `mid` linearly between them so
+/// `(mid - lo) / (hi - lo)` is preserved exactly. For any affine curve this reduces
+/// identically to applying `curve` per channel.
+fn master_tone(p: [f32; 3], curve: impl Fn(f32) -> f32, white_bound: bool) -> [f32; 3] {
+    let bound = |v: f32| {
+        if white_bound {
+            v.clamp(0., 1.)
+        } else {
+            v.max(0.)
+        }
+    };
+    let lo = p[0].min(p[1]).min(p[2]);
+    let hi = p[0].max(p[1]).max(p[2]);
+    let diff = hi - lo;
+    if diff <= 1e-8 {
+        return [bound(curve(lo)); 3];
+    }
+    let mid = (p[0] + p[1] + p[2] - lo - hi).clamp(lo, hi);
+    let h = (mid - lo) / diff;
+    let u = 0.5 * h * (1. - h);
+    let fa = curve(lo + u * (hi - mid));
+    let fb = curve(hi - u * (mid - lo));
+    let span = (fb - fa) / (1. - u);
+    let a = bound(fa - span * u * (1. - h));
+    let b = bound(fb + span * u * h);
+    p.map(|v| a + (b - a) * ((v - lo) / diff))
+}
+
+/// Camera Raw 18.7's master point curve with Refine Saturation (`amount` in 0–1; values
+/// above 1 render as 1) on encoded ProPhoto RGB `input`.
+///
+/// At 1 this renders the C1-smooth hue-preserving master curve. At 0 the color keeps its
+/// channel differences from `input` and takes its Photoshop luma (`0.30 R + 0.59 G + 0.11 B`)
+/// from the per-channel curved color `[curve(R), curve(G), curve(B)]`, scaled down only as
+/// far as needed to stay within 0–1. Intermediate amounts blend linearly between 0 and 1.
+pub fn apply_master(input: [f32; 3], curve: impl Fn(f32) -> f32, amount: f32) -> [f32; 3] {
+    apply_master_inner(input, curve, amount, true)
+}
+
+/// [`apply_master`] in an HDR master, on values that go on above white: kept within 0
+/// but not within 1 ([`super::hdr_curve::apply_master`]).
+pub(crate) fn apply_master_unbounded_above(
+    input: [f32; 3],
+    curve: impl Fn(f32) -> f32,
+    amount: f32,
+) -> [f32; 3] {
+    apply_master_inner(input, curve, amount, false)
+}
+
+fn apply_master_inner(
+    input: [f32; 3],
+    curve: impl Fn(f32) -> f32,
+    amount: f32,
+    white_bound: bool,
+) -> [f32; 3] {
+    let curved = master_tone(input, &curve, white_bound);
+    let amount = amount.clamp(0., 1.);
+    if amount == 1. {
+        return curved;
+    }
+    let bound = |v: f32| {
+        if white_bound {
+            v.clamp(0., 1.)
+        } else {
+            v.max(0.)
+        }
+    };
+    let per_channel = input.map(|v| bound(curve(v)));
+    refine(input, curved, per_channel, amount, white_bound)
+}
 
 /// Lightroom's Refine Saturation on the master point curve, in encoded ProPhoto RGB:
-/// `input` before the curve, `curved` after it. At 0 the colour keeps its channel
-/// differences from before the curve and takes its luma from `curved`, scaled down only
-/// as far as it must to stay within 0–1. Other amounts blend linearly, and amounts above
-/// 1 render as 1, as Camera Raw does.
-pub fn refine_saturation(input: [f32; 3], curved: [f32; 3], amount: f32) -> [f32; 3] {
+/// `input` before the curve, `curved` after the hue-preserving master curve, and
+/// `per_channel` after applying the curve to each channel independently. At 0 the color
+/// keeps its channel differences from `input` and takes its luma from `per_channel`,
+/// scaled down only as far as it must to stay within 0–1. Other amounts blend linearly
+/// toward `curved`, and amounts above 1 render as 1, as Camera Raw does.
+#[cfg(test)]
+pub(crate) fn refine_saturation(
+    input: [f32; 3],
+    curved: [f32; 3],
+    per_channel: [f32; 3],
+    amount: f32,
+) -> [f32; 3] {
+    refine(input, curved, per_channel, amount, true)
+}
+
+/// [`refine_saturation`] in an HDR master, on values that go on above white: kept within
+/// 0 but not within 1 ([`super::hdr_curve::refine_saturation`]).
+#[cfg(test)]
+pub(crate) fn refine_saturation_unbounded_above(
+    input: [f32; 3],
+    curved: [f32; 3],
+    per_channel: [f32; 3],
+    amount: f32,
+) -> [f32; 3] {
+    refine(input, curved, per_channel, amount, false)
+}
+
+fn refine(
+    input: [f32; 3],
+    curved: [f32; 3],
+    per_channel: [f32; 3],
+    amount: f32,
+    white_bound: bool,
+) -> [f32; 3] {
     let amount = amount.clamp(0., 1.);
     if amount == 1. {
         return curved;
     }
     let luma = |p: [f32; 3]| (0..3).map(|c| p[c] * REFINE_LUMA[c]).sum::<f32>();
-    let target = luma(curved);
+    let target = luma(per_channel);
     let base = luma(input);
     let offset = input.map(|v| v - base);
     let high = offset.into_iter().fold(0f32, f32::max);
     let low = offset.into_iter().fold(0f32, f32::min);
     let mut scale = 1f32;
-    if high > 1e-6 {
+    if white_bound && high > 1e-6 {
         scale = scale.min((1. - target) / high);
     }
     if low < -1e-6 {
@@ -377,16 +568,43 @@ mod tests {
     #[test]
     fn insert_move_remove_and_endpoints() -> Result<()> {
         let mut c = ToneCurve::default();
-        let i = c.insert([0.4, 0.3]);
-        assert_eq!(i, 1);
-        c.move_point(i, [0.65, 0.7]);
-        assert_eq!(c.points[i], [0.65, 0.7]);
-        c.move_point(0, [0.2, 0.1]);
+        assert_eq!(c.insert([0.4, 0.3]), Inserted::Added(1));
+        assert_eq!(c.insert([0.4005, 0.9]), Inserted::Existing(1));
+        assert!(c.move_point(1, [0.65, 0.7]));
+        assert_eq!(c.points[1], [0.65, 0.7]);
+        assert!(c.move_point(0, [0.2, 0.1]));
         assert_eq!(c.points[0], [0.2, 0.1]);
+        let before = c.clone();
+        assert!(!c.move_point(3, [0.5, 0.5]), "no point 3");
+        assert_eq!(c, before);
         assert!(!c.remove(0));
         assert!(c.remove(1));
         assert_eq!(c.points.len(), 2);
         c.validate()
+    }
+    #[test]
+    fn a_curve_is_sampled_evenly_from_end_to_end() {
+        let mut c = ToneCurve::default();
+        c.insert([0.5, 0.7]);
+        let s = c.sampled(5);
+        assert_eq!(s.len(), 5);
+        assert_eq!((s[0][0], s[4][0]), (0., 1.));
+        assert_eq!(s[2], [0.5, c.evaluate(0.5)]);
+        assert_eq!(c.sampled(0).len(), 2);
+    }
+    #[test]
+    fn a_full_curve_takes_no_point_and_says_so() {
+        let mut c = ToneCurve::default();
+        for k in 1..MAX_POINTS - 1 {
+            assert!(matches!(
+                c.insert([k as f32 / 40., 0.5]),
+                Inserted::Added(_)
+            ));
+        }
+        assert_eq!(c.points.len(), MAX_POINTS);
+        let before = c.clone();
+        assert_eq!(c.insert([0.99, 0.2]), Inserted::Full(MAX_POINTS - 1));
+        assert_eq!(c, before);
     }
     #[test]
     fn legacy_curve_keeps_exact_linear_shape() -> Result<()> {
@@ -445,5 +663,64 @@ mod tests {
             assert!((0. ..=1.).contains(&c.evaluate(i as f32 / 1000.)));
         }
         Ok(())
+    }
+
+    #[test]
+    fn apply_master_is_exact_on_affine_curves_preserves_hue_and_is_c1_smooth() {
+        // Affine curve: reduces identically to f(p) at Refine Saturation = 100.
+        let affine = |x: f32| (0.7 * x + 0.15).clamp(0., 1.);
+        for p in [
+            [0.85, 0.55, 0.10],
+            [0.20, 0.70, 0.90],
+            [0.50, 0.50, 0.50],
+            [0.0, 0.30, 1.0],
+        ] {
+            let got = apply_master(p, affine, 1.);
+            let want = p.map(affine);
+            for c in 0..3 {
+                assert!(
+                    (got[c] - want[c]).abs() < 1e-6,
+                    "{p:?}: {got:?} vs {want:?}"
+                );
+            }
+        }
+
+        // Strong S-curve: preserves encoded hue (mid - lo) / (hi - lo) even when
+        // extrapolated endpoints clip to 0 or 1.
+        let s = ToneCurve {
+            points: vec![
+                [0., 0.],
+                [64. / 255., 28. / 255.],
+                [128. / 255., 128. / 255.],
+                [192. / 255., 228. / 255.],
+                [1., 1.],
+            ],
+            ..Default::default()
+        };
+        let lut = CurveLut::new(&s);
+        for p in [[0.833, 0.6445, 0.2894], [0.9126, 0.2808, 0.0]] {
+            let out = apply_master(p, |x| lut.evaluate(x), 1.);
+            let hue = |v: [f32; 3]| {
+                let mut s = v;
+                s.sort_by(f32::total_cmp);
+                (s[1] - s[0]) / (s[2] - s[0])
+            };
+            assert!((hue(out) - hue(p)).abs() < 1e-5, "{p:?} -> {out:?}");
+        }
+
+        // C1 smoothness across channel crossings (G crossing B at 0.25 with R = 0.85):
+        // left and right finite differences of R with respect to G agree at G == B.
+        let eps = 1e-3f32;
+        let below = apply_master([0.85, 0.25 - eps, 0.25], |x| lut.evaluate(x), 1.);
+        let at = apply_master([0.85, 0.25, 0.25], |x| lut.evaluate(x), 1.);
+        let above = apply_master([0.85, 0.25 + eps, 0.25], |x| lut.evaluate(x), 1.);
+        for c in 0..3 {
+            let left = (at[c] - below[c]) / eps;
+            let right = (above[c] - at[c]) / eps;
+            assert!(
+                (left - right).abs() < 0.02,
+                "kink on channel {c}: left={left} right={right}"
+            );
+        }
     }
 }

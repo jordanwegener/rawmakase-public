@@ -1,5 +1,5 @@
 //! Sony ARW and SR2 (and the Sony bodies Hasselblad sold under its name): the
-//! raw image directory and how its data is coded, its size, colour filter and
+//! raw image directory and how its data is coded, its size, color filter and
 //! levels; the maker notes are `vendor::sony`'s.
 //!
 //! Sources: TIFF 6 and TIFF/EP (directories, strips, tiles, CFAPattern,
@@ -15,7 +15,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::sony;
-use std::sync::atomic::{AtomicBool, Ordering};
+use rawmakase_cancel::Cancel;
 
 /// Where an ARW's sensor data is and how it is coded.
 #[derive(Clone, Debug, Default)]
@@ -178,15 +178,15 @@ fn header(
 
 /// The DSLR-A100: no raw directory, but IFD0's SubIFDs tag holds where its
 /// ARW1 data starts, and Minolta's MRW blocks (in SR2Private) its size and
-/// white balance. Its colour filter starts with green, then red.
+/// white balance. Its color filter starts with green, then red.
 fn a100(t: &TiffFile) -> Result<RawInfo> {
     let ifd0 = &t.ifds[0];
     let model = t.text_upto(ifd0, 272, NAME_MAX).unwrap_or_default();
-    // Without a mosaic: the SRF's four-colour sensor, ARQ's pixel-shift
-    // composites of four colours per pixel.
+    // Without a mosaic: the SRF's four-color sensor, ARQ's pixel-shift
+    // composites of four colors per pixel.
     let unsupported = || {
         Error::Unsupported(format!(
-            "Sony RAW without a three-colour mosaic ({}): four colours or composites",
+            "Sony RAW without a three-color mosaic ({}): four colors or composites",
             model.trim()
         ))
     };
@@ -209,6 +209,7 @@ fn a100(t: &TiffFile) -> Result<RawInfo> {
     }));
     info.cam_mul = mrw.cam_mul;
     info.presets = mrw.presets;
+    info.camera_look = sony::camera_look(t);
     info.plan = Plan::Arw(ArwPlan {
         width,
         height,
@@ -223,10 +224,10 @@ fn a100(t: &TiffFile) -> Result<RawInfo> {
     Ok(info)
 }
 
-/// The strips or tiles of the raw image, and the tile size.
 /// Each strip's or tile's (offset, length) in the file.
 type Chunks = Vec<(u64, u64)>;
 
+/// The tile size, and the strips or tiles of the raw image.
 fn chunks(t: &TiffFile, ifd: &Ifd, width: u32, height: u32) -> Result<([u32; 2], Chunks)> {
     let (offsets, counts, tile) = match (t.int(ifd, 322), t.int(ifd, 323)) {
         (Some(tw), Some(th)) => {
@@ -251,7 +252,7 @@ fn chunks(t: &TiffFile, ifd: &Ifd, width: u32, height: u32) -> Result<([u32; 2],
     Ok((tile, chunks))
 }
 
-/// The colour filter from CFAPattern (red, green, blue), red first when the
+/// The color filter from CFAPattern (red, green, blue), red first when the
 /// file has none; the green sharing a row with blue is the second green.
 fn cfa(t: &TiffFile, ifd: &Ifd) -> Cfa {
     let pattern = t
@@ -281,7 +282,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &ArwPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let (width, height) = (plan.width as usize, plan.height as usize);
     let file = Bytes::new(
@@ -320,7 +321,7 @@ pub(crate) fn decode(
                 .zip(data.chunks_exact_mut(width))
                 .enumerate()
             {
-                if y % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                if y % 256 == 0 && cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
                 for (d, c) in dst.iter_mut().zip(row.as_chunks::<2>().0) {
@@ -339,7 +340,7 @@ pub(crate) fn decode(
                 .zip(data.chunks_exact_mut(width))
                 .enumerate()
             {
-                if y % 256 == 0 && cancel.load(Ordering::Relaxed) {
+                if y % 256 == 0 && cancel.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
                 crate::codec::sony::packed12(row, dst);
@@ -376,7 +377,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: plan.black,
         black_pattern: (0, 0, Vec::new()),
@@ -391,7 +392,7 @@ fn ycbcr_tiles<'a>(
     plan: &ArwPlan,
     strip: &impl Fn(usize) -> Result<&'a [u8]>,
     rgb: &mut [u16],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     let (width, height) = (plan.width as usize, plan.height as usize);
     let [tw, th] = plan.tile.map(|v| v as usize);
@@ -402,7 +403,7 @@ fn ycbcr_tiles<'a>(
     }
     let mut samples = Vec::new();
     for i in 0..tiles {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let tile = strip(i)?;
@@ -440,13 +441,13 @@ fn ycbcr_tiles<'a>(
 }
 
 /// Lossless JPEG tiles: each a frame half the tile's width and height whose
-/// four components are the tile's 2 × 2 colour cells (top left, top right,
+/// four components are the tile's 2 × 2 color cells (top left, top right,
 /// bottom left, bottom right).
 fn ljpeg_tiles<'a>(
     plan: &ArwPlan,
     strip: &impl Fn(usize) -> Result<&'a [u8]>,
     data: &mut [u16],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     let (width, height) = (plan.width as usize, plan.height as usize);
     let [tw, th] = plan.tile.map(|v| v as usize);
@@ -457,7 +458,7 @@ fn ljpeg_tiles<'a>(
     }
     let mut samples = Vec::new();
     for i in 0..tiles {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let tile = strip(i)?;
@@ -632,8 +633,32 @@ pub(crate) mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
+    }
+
+    /// The a7R IV's own tag says column 0, its default crop column 32, as its JPEG
+    /// and Camera Raw frame it. A crop along the other side keeps its own place.
+    #[test]
+    fn a_sony_crop_takes_its_place_from_the_default_crop_along_a_side_it_does_not_cut() {
+        let frame = |at: [u16; 2], size: [u16; 2]| {
+            let file = arw(
+                "ILCE-7RM4",
+                [40, 24],
+                [14, 1],
+                vec![
+                    (0x74c7, Value::Short(at.to_vec())),
+                    (0x74c8, Value::Short(size.to_vec())),
+                    (0xc61f, Value::Short(vec![4, 2])),
+                    (0xc620, Value::Short(vec![32, 20])),
+                ],
+                vec![0; 40 * 24 * 2],
+            );
+            crate::open(&file).unwrap().frame
+        };
+        assert_eq!(frame([0, 2], [32, 20]), [4, 2, 32, 20]);
+        assert_eq!(frame([0, 6], [32, 12]), [4, 6, 32, 12]);
+        assert_eq!(frame([12, 2], [16, 20]), [12, 2, 16, 20]);
     }
 
     #[test]
@@ -663,7 +688,7 @@ pub(crate) mod tests {
         assert_eq!(info.flip, 6);
         assert_eq!(info.frame, [2, 0, 4, 4]);
         assert_eq!(info.cam_mul, [2048., 1024., 1536., 1024.]);
-        assert_eq!(s.data, samples);
+        assert_eq!(s.data.u16s(), samples);
         // Red, green, green, blue as red, green, blue, second green.
         assert_eq!(s.black, [510, 511, 513, 512]);
         assert_eq!(s.white, 16300);
@@ -753,11 +778,11 @@ pub(crate) mod tests {
                 2000 + 4 * (c - 1000)
             }
         };
-        assert_eq!(u32::from(s.data[0]), point(1100));
-        assert_eq!(u32::from(s.data[2]), point(1000));
-        assert_eq!(u32::from(s.data[4]), point(1003));
-        assert_eq!(u32::from(s.data[1]), point(1050));
-        assert_eq!(u32::from(s.data[3]), point(1001));
+        assert_eq!(u32::from(s.data.u16s()[0]), point(1100));
+        assert_eq!(u32::from(s.data.u16s()[2]), point(1000));
+        assert_eq!(u32::from(s.data.u16s()[4]), point(1003));
+        assert_eq!(u32::from(s.data.u16s()[1]), point(1050));
+        assert_eq!(u32::from(s.data.u16s()[3]), point(1001));
         // Adobe's white for the NEX-5N.
         assert_eq!((s.black, s.white), ([512; 4], 16300));
     }
@@ -848,7 +873,7 @@ pub(crate) mod tests {
         );
         let (info, s) = decode(&file).unwrap();
         assert_eq!(info.variant, Variant::ArwLosslessJpeg);
-        assert_eq!(s.data, image);
+        assert_eq!(s.data.u16s(), image);
     }
 
     #[test]
@@ -857,7 +882,7 @@ pub(crate) mod tests {
         let luma: Vec<u16> = vec![1000, 1010, 1020, 1030, 1040, 1050, 1060, 1070];
         let (cb, cr) = (vec![16383 + 10, 16383], vec![16383 - 20, 16383]);
         let (tile, _) = crate::codec::ljpeg::tests::encode_sampled(
-            &[luma.clone(), cb, cr],
+            &[luma, cb, cr],
             &[(2, 2), (1, 1), (1, 1)],
             2,
             1,
@@ -886,7 +911,7 @@ pub(crate) mod tests {
         assert_eq!(info.variant, Variant::ArwYcbcr);
         assert!(info.sraw && info.balanced && info.cfa.is_none());
         assert_eq!((s.channels, s.black, s.white), (4, [1024; 4], 16383));
-        let pixel = |x: usize, y: usize| &s.data[(y * 4 + x) * 4..][..4];
+        let pixel = |x: usize, y: usize| &s.data.u16s()[(y * 4 + x) * 4..][..4];
         let [r, g, b] = crate::codec::sony::ycbcr_rgb(1050, 16393, 16363);
         assert_eq!(pixel(1, 1), [r, g, b, 0]);
         assert_eq!(pixel(2, 0), [1020, 1020, 1020, 0]);
@@ -918,7 +943,7 @@ pub(crate) mod tests {
             for end in (0..file.len()).step_by(3) {
                 let _ = decode(&file[..end]);
             }
-            let mut noisy = file.clone();
+            let mut noisy = file;
             for (i, b) in noisy.iter_mut().enumerate().skip(8) {
                 *b ^= (i * 7919 % 251) as u8;
             }

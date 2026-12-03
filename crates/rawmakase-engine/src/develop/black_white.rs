@@ -7,8 +7,9 @@ use std::sync::Arc;
 
 /// How the photo's colors spread, as Auto black & white measures them: the mean and
 /// covariance of its decoded camera values (white balanced as shot), without
-/// pixels near clipping. Measured once per photo; a white balance or profile is
-/// applied to the statistics, since both are linear.
+/// pixels near clipping, a scanned negative's converted first. Measured once per
+/// photo and conversion; a white balance or profile is applied to the statistics,
+/// since both are linear and come after the conversion.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorSpread {
     pub mean: [f64; 3],
@@ -17,20 +18,42 @@ pub struct ColorSpread {
 
 impl ColorSpread {
     /// Measures every `step`-th pixel in each direction of a photo up to about 1024
-    /// pixels on its long edge.
-    pub fn measure(im: &CameraImage) -> Self {
+    /// pixels on its long edge, through `negative`'s conversion when there is one:
+    /// the positive, which the white balance and profile render.
+    pub fn measure(
+        im: &CameraImage,
+        negative: Option<&crate::model::negative::NegativeConversion>,
+    ) -> Self {
+        let inversion =
+            negative.map(|n| super::negative::Inversion::new(n, im.metadata.is_rendered()));
         let step = (im.width.max(im.height) / 1024).max(1) as usize;
         let (mut n, mut sum, mut products) = (0f64, [0f64; 3], [[0f64; 3]; 3]);
+        let width = im.width as usize;
         for y in (0..im.height as usize).step_by(step) {
-            let row = &im.pixels[y * im.width as usize..][..im.width as usize];
+            // A row at a time: a decode kept as its recovered image's buffer is
+            // never copied out whole.
+            let row = im.pixels.range(y * width..(y + 1) * width);
             for p in row.iter().step_by(step) {
-                let peak = (0..3)
-                    .map(|c| p[c] / im.metadata.wb[c].max(0.001))
-                    .fold(0f32, f32::max);
-                if peak > CLIPPED || !p.iter().all(|v| v.is_finite()) {
+                let clipped = if inversion.is_some() {
+                    // Use the shared negative clip threshold (`negative::clipped`, 0.98 in
+                    // scan linear space) for both RAW and rendered negative scans: rendered
+                    // scans' pseudo-scene exceeds 1.0, and brightly exposed negative film
+                    // bases sit near the top of the scan where all negative measurements
+                    // share the same clip cut-off.
+                    super::negative::clipped(*p, &im.metadata)
+                } else {
+                    let peak = (0..3)
+                        .map(|c| p[c] / im.metadata.wb[c].max(0.001))
+                        .fold(0f32, f32::max);
+                    peak > CLIPPED
+                };
+                if clipped || !p.iter().all(|v| v.is_finite()) {
                     continue;
                 }
-                let p = p.map(f64::from);
+                let p = inversion
+                    .as_ref()
+                    .map_or(*p, |n| n.apply(*p))
+                    .map(f64::from);
                 n += 1.;
                 for i in 0..3 {
                     sum[i] += p[i];
@@ -40,6 +63,36 @@ impl ColorSpread {
                 }
             }
         }
+        Self::finish(n, sum, products)
+    }
+
+    /// As [`Self::measure`], for `r`: a regular photo measures the full frame unchanged;
+    /// a converted negative samples inside `r`'s crop so a cropped-out black film holder
+    /// cannot dominate the mean and covariance.
+    pub fn for_recipe(im: &CameraImage, r: &Recipe) -> Self {
+        let Some(negative) = r.negative.as_ref() else {
+            return Self::measure(im, None);
+        };
+        let inversion = super::negative::Inversion::new(negative, im.metadata.is_rendered());
+        let grid = super::auto::crop_grid_at(im, r, 1024, 0.);
+        let (mut n, mut sum, mut products) = (0f64, [0f64; 3], [[0f64; 3]; 3]);
+        for (_, p) in grid.samples {
+            if super::negative::clipped(p, &im.metadata) || !p.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let p = inversion.apply(p).map(f64::from);
+            n += 1.;
+            for i in 0..3 {
+                sum[i] += p[i];
+                for j in 0..3 {
+                    products[i][j] += p[i] * p[j];
+                }
+            }
+        }
+        Self::finish(n, sum, products)
+    }
+
+    fn finish(n: f64, sum: [f64; 3], products: [[f64; 3]; 3]) -> Self {
         let n = n.max(1.);
         let mean = sum.map(|s| s / n);
         let covariance = std::array::from_fn(|i| {
@@ -112,7 +165,14 @@ pub(crate) fn gray_grid(mix: [f32; 8]) -> Vec<[f32; 3]> {
 
 /// The gray a color (linear display RGB) becomes under `grid`, as linear luminance.
 pub(crate) fn gray(grid: &[[f32; 3]], rgb: [f32; 3]) -> f32 {
-    let scaled = super::color_mixer::tables(grid, rgb.map(|v| v.max(0.)));
+    gray_in(grid, rgb, super::color_mixer::Lookup::Sdr)
+}
+
+/// [`gray`], looked up as `lookup` says: an HDR master's gray is unclipped above white,
+/// and the mix's factor is the one at [`super::color_mixer::HDR_VALUE`] there, as Camera
+/// Raw 18.7 renders it (docs/hdr.md#the-color-stage).
+pub(crate) fn gray_in(grid: &[[f32; 3]], rgb: [f32; 3], lookup: super::color_mixer::Lookup) -> f32 {
+    let scaled = super::color_mixer::tables_in(grid, rgb.map(|v| v.max(0.)), lookup);
     (crate::color::luminance(scaled)).max(0.)
 }
 
@@ -225,6 +285,9 @@ impl ColorSpread {
     }
 }
 
+/// The profile Lightroom's Treatment switches a color photo to.
+const ADOBE_MONOCHROME: &str = "Adobe Monochrome";
+
 /// Setting a recipe's Treatment, with the Auto mix it measures.
 pub trait TreatmentChoice {
     /// Sets the Treatment. Converting to black & white sets the Auto mix when the mix
@@ -232,14 +295,21 @@ pub trait TreatmentChoice {
     /// converting to black and white"); a mix already set (by hand, by Auto, or kept
     /// from an earlier conversion) stays, as do the color mixer's settings.
     fn set_treatment(&mut self, treatment: Treatment, first: Option<AutoMix>);
-    /// Lightroom's Treatment switcher: as [`Recipe::set_treatment`], and choosing Color
-    /// while a black & white profile is in use changes to `color_profile`, the photo's
-    /// default, since the profile alone would keep it black & white.
+    /// Lightroom's Treatment switcher: as [`Recipe::set_treatment`], and the profile
+    /// changes with it, as in Lightroom Classic. Choosing Color while a black & white
+    /// profile is in use changes to `color_profile`, the photo's default, since the
+    /// profile alone would keep it black & white. Choosing Black & White from a color
+    /// profile changes to Adobe Monochrome when `profiles` (the photo's) has it;
+    /// Lightroom always does, dropping a color look (recorded in Lightroom Classic 15
+    /// for Adobe Color, a creative look and a `.cube` look that supports monochrome,
+    /// #666). Without it the profile stays, so Color still returns to it: going back
+    /// to the photo's default needs a black & white profile to leave.
     fn choose_treatment(
         &mut self,
         treatment: Treatment,
         first: Option<AutoMix>,
         color_profile: Option<Arc<CameraProfile>>,
+        profiles: &[Arc<CameraProfile>],
         m: &Metadata,
     );
     /// Keeps the Treatment with the profile, as Lightroom does: choosing a black &
@@ -264,10 +334,26 @@ impl TreatmentChoice for Recipe {
         treatment: Treatment,
         first: Option<AutoMix>,
         color_profile: Option<Arc<CameraProfile>>,
+        profiles: &[Arc<CameraProfile>],
         m: &Metadata,
     ) {
-        if treatment == Treatment::Color && is_monochrome(self.profile.as_deref()) {
-            self.profile = color_profile.filter(|p| !is_monochrome(Some(p)));
+        let monochrome = is_monochrome(self.profile.as_deref());
+        let profile = match treatment {
+            Treatment::Color if monochrome => {
+                Some(color_profile.filter(|p| !is_monochrome(Some(p))))
+            }
+            Treatment::BlackWhite if !monochrome => profiles
+                .iter()
+                .find(|p| {
+                    p.name == ADOBE_MONOCHROME
+                        && is_monochrome(Some(p))
+                        && p.ensure_camera(m).is_ok()
+                })
+                .map(|p| Some(p.clone())),
+            _ => None,
+        };
+        if let Some(profile) = profile {
+            self.profile = profile;
             // A newly chosen profile starts at 100%, as in Lightroom.
             self.profile_amount = 1.;
             self.profile_changed(m);
@@ -464,6 +550,59 @@ mod tests {
         assert_eq!(r.effects.gray_mix, [0.; 8]);
     }
 
+    /// Black & White from a color profile changes to Adobe Monochrome, as Lightroom
+    /// Classic's Treatment does, when the photo has it (#666); without it the profile
+    /// stays, and Color returns to it.
+    #[test]
+    fn black_white_changes_a_color_profile_as_lightroom_does() {
+        let m = metadata();
+        let base = Arc::new(CameraProfile::camera_matrix_default(&m).unwrap());
+        assert!(base.enhanced.is_none());
+        let look = {
+            let mut p = (*base).clone().with_test_tables();
+            p.name = "Color look".into();
+            p.enhanced.as_mut().unwrap().base_name = base.name.clone();
+            Arc::new(p)
+        };
+        let adobe = {
+            let mut p = (*monochrome_profile(&m)).clone();
+            p.name = ADOBE_MONOCHROME.into();
+            Arc::new(p)
+        };
+        let with = |profile: &Arc<CameraProfile>| Recipe {
+            profile: Some(profile.clone()),
+            profile_amount: 0.5,
+            ..Recipe::with_profiles(&m, &[])
+        };
+        let all = [base.clone(), look.clone(), adobe.clone()];
+        // A color look, or a profile that isn't one, goes to Adobe Monochrome at 100%.
+        for from in [&look, &base] {
+            let mut r = with(from);
+            r.choose_treatment(Treatment::BlackWhite, None, None, &all, &m);
+            assert!(Arc::ptr_eq(r.profile.as_ref().unwrap(), &adobe));
+            assert_eq!(r.profile_amount, 1.);
+            assert_eq!(r.treatment(), Treatment::BlackWhite);
+        }
+        // Without Adobe Monochrome the profile and its Amount stay, and Color brings
+        // the photo back as it was.
+        let without = [base.clone(), look.clone()];
+        let mut r = with(&look);
+        r.choose_treatment(Treatment::BlackWhite, None, None, &without, &m);
+        assert!(Arc::ptr_eq(r.profile.as_ref().unwrap(), &look));
+        assert_eq!(r.profile_amount, 0.5);
+        assert!(r.effects.monochrome);
+        r.choose_treatment(Treatment::Color, None, Some(base), &without, &m);
+        assert!(Arc::ptr_eq(r.profile.as_ref().unwrap(), &look));
+        assert_eq!(r.treatment(), Treatment::Color);
+        // A black & white profile is kept, and Color goes back to the photo's default.
+        let mut r = with(&adobe);
+        r.choose_treatment(Treatment::BlackWhite, None, None, &all, &m);
+        assert!(Arc::ptr_eq(r.profile.as_ref().unwrap(), &adobe));
+        r.choose_treatment(Treatment::Color, None, Some(look.clone()), &all, &m);
+        assert!(Arc::ptr_eq(r.profile.as_ref().unwrap(), &look));
+        assert_eq!(r.treatment(), Treatment::Color);
+    }
+
     #[test]
     fn black_white_profiles_carry_the_treatment() {
         let m = metadata();
@@ -482,7 +621,7 @@ mod tests {
         assert!(r.effects.monochrome);
         assert_ne!(r.effects.gray_mix, [0.; 8]);
         // Color with that profile in use goes back to a color profile.
-        r.choose_treatment(Treatment::Color, auto, color.clone(), &m);
+        r.choose_treatment(Treatment::Color, auto, color.clone(), &[], &m);
         assert_eq!(r.treatment(), Treatment::Color);
         assert!(!is_monochrome(r.profile.as_deref()));
         // Leaving a black & white profile for a color one converts back too.

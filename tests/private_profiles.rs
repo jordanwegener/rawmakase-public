@@ -3,6 +3,7 @@ use rawmakase::{
     camera_data::{CameraImage, Metadata},
     camera_profiles, develop,
 };
+use rawmakase_cancel::Cancel;
 #[test]
 #[ignore = "User-provided private DCP files; set RAWMAKASE_PROFILES"]
 fn imported_profiles_render_and_roundtrip() -> anyhow::Result<()> {
@@ -45,9 +46,10 @@ fn imported_profiles_render_and_roundtrip() -> anyhow::Result<()> {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
             recovered: Default::default(),
         };
-        let out = develop::render(&im, &recipe.checked()?, 0)?;
+        let out = develop::render(&im, &recipe.checked()?, 0, Cancel::NEVER)?;
         assert!(
             out.pixels
                 .iter()
@@ -68,10 +70,13 @@ fn imported_profiles_render_and_roundtrip() -> anyhow::Result<()> {
 #[test]
 #[ignore = "Explicitly imported private DCP/XMP profiles; no Adobe directory discovery"]
 fn imported_enhanced_profiles_match_camera_and_resolve_xmp() -> anyhow::Result<()> {
-    let raw = rawmakase::photo::open(&std::path::PathBuf::from(std::env::var(
-        "RAWMAKASE_PROFILE_RAW",
-    )?))?;
-    let (profiles, errors) = camera_profiles::installed(&raw.metadata);
+    let raw = rawmakase::photo::open(
+        &std::path::PathBuf::from(std::env::var("RAWMAKASE_PROFILE_RAW")?),
+        &rawmakase::photo::LensProfiles::none(),
+    )?;
+    let (profiles, errors) =
+        camera_profiles::ProfileLibrary::in_data_dirs(&rawmakase::environment::asset_dirs())
+            .installed(&raw.metadata);
     assert!(errors.is_empty(), "{errors:?}");
     for name in [
         "Adobe Color",
@@ -90,7 +95,13 @@ fn imported_enhanced_profiles_match_camera_and_resolve_xmp() -> anyhow::Result<(
             look.uuid
         );
         let preset = rawmakase::xmp::parse(std::path::Path::new("reference.xmp"), &xml)?;
-        let recipe = preset.apply(&Recipe::default(), &raw.metadata, &profiles, None)?;
+        let recipe = preset.apply(
+            &Recipe::default(),
+            &raw.metadata,
+            &profiles,
+            None,
+            &rawmakase::lens::lensfun::installed::Handle::none(),
+        )?;
         assert_eq!(recipe.profile.as_ref().unwrap().name, name);
         let saved = serde_json::to_vec(&recipe)?;
         let loaded: Recipe = serde_json::from_slice(&saved)?;
@@ -111,9 +122,10 @@ fn imported_enhanced_profiles_match_camera_and_resolve_xmp() -> anyhow::Result<(
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
             recovered: Default::default(),
         };
-        let full = develop::render(&image, &recipe.checked()?, 0)?;
+        let full = develop::render(&image, &recipe.checked()?, 0, Cancel::NEVER)?;
         let tile = develop::render_region(&image, &recipe.checked()?, [4, 4, 8, 8])?;
         for y in 0..8 {
             for x in 0..8 {

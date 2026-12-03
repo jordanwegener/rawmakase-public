@@ -2,7 +2,7 @@
 //! Develop and the filmstrip, every selected photo from the grid. Each is one
 //! transaction and is handed to the shared undo log once saved.
 use super::{Library, Place};
-use crate::app::photo_metadata::Edit;
+use crate::app::library::photo_metadata::Edit;
 use crate::catalog::{Photo, PhotoId};
 use anyhow::Result;
 
@@ -77,11 +77,11 @@ impl Library {
         let position = self
             .visible
             .iter()
-            .position(|i| self.session.photos[*i].id == lead);
+            .position(|i| self.session.photos()[*i].id == lead);
         let following: Vec<_> = position.map_or_else(Vec::new, |at| {
             self.visible[at + 1..]
                 .iter()
-                .map(|i| self.session.photos[*i].id)
+                .map(|i| self.session.photos()[*i].id)
                 .filter(|id| !ids.contains(id))
                 .collect()
         });
@@ -106,12 +106,12 @@ impl Library {
         let next = following.into_iter().find(|next| {
             self.visible
                 .iter()
-                .any(|i| self.session.photos[*i].id == *next)
+                .any(|i| self.session.photos()[*i].id == *next)
         });
         let still_visible = self
             .visible
             .iter()
-            .any(|i| self.session.photos[*i].id == lead);
+            .any(|i| self.session.photos()[*i].id == lead);
         let advance = advance && changes.len() == 1;
         // Without Shift, the photo the filter hid gives way to the one shown.
         let mut moved = None;
@@ -120,7 +120,7 @@ impl Library {
                 if still_visible {
                     Some(lead)
                 } else {
-                    self.visible.last().map(|i| self.session.photos[*i].id)
+                    self.visible.last().map(|i| self.session.photos()[*i].id)
                 }
             });
             // Photos still selected and shown stay selected.
@@ -137,7 +137,7 @@ impl Library {
             return Ok(if advance { next } else { moved });
         }
         self.done.push(MetadataCommand {
-            sequence: crate::edit_session::sequence(),
+            sequence: crate::app::shell::undo::sequence(),
             before,
             after: changes,
             place_before,

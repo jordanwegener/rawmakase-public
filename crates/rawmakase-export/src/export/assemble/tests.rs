@@ -16,6 +16,10 @@ fn camera() -> CameraExif {
             Field::ascii(0x9003, "2020:01:02 03:04:05"),
             Field::ascii(0x9291, "50"),
             Field::ascii(0x9011, "+01:00"),
+            Field::ascii(0x9004, "2020:01:02 03:04:05"),
+            Field::ascii(0x9292, "50"),
+            Field::ascii(0x9012, "+01:00"),
+            Field::ascii(0x9010, "+01:00"),
             Field::ascii(0xa434, "Lens"),
         ],
         gps: vec![Field::ascii(0x0001, "N")],
@@ -222,6 +226,13 @@ fn a_capture_time_from_the_catalog_replaces_the_cameras() {
         assert_eq!(text(&a, 0x9291).as_deref(), Some(subsec));
         // Never the camera's offset with another time.
         assert_eq!(text(&a, 0x9011).as_deref(), offset);
+        // DateTimeDigitized (exiftool's CreateDate) moves with it, so
+        // nothing sorting by it puts the photo back in the camera's place.
+        assert_eq!(text(&a, 0x9004).as_deref(), Some("2024:05:01 12:30:15"));
+        assert_eq!(text(&a, 0x9292).as_deref(), Some(subsec));
+        assert_eq!(text(&a, 0x9012).as_deref(), offset);
+        // OffsetTime is DateTime's, the file's own.
+        assert_eq!(text(&a, 0x9010).as_deref(), Some("+01:00"));
         let created = a.xmp.unwrap().created.unwrap();
         assert_eq!(
             created,
@@ -237,6 +248,41 @@ fn a_capture_time_from_the_catalog_replaces_the_cameras() {
     );
     assert_eq!(text(&a, 0x9291).as_deref(), Some("50"));
     assert_eq!(text(&a, 0x9011).as_deref(), Some("+01:00"));
+    assert_eq!(text(&a, 0x9004).as_deref(), Some("2020:01:02 03:04:05"));
+    assert_eq!(text(&a, 0x9012).as_deref(), Some("+01:00"));
+    // A scan's digitized date, later than the moment it shows, stays.
+    let mut scan = camera();
+    for f in scan.exif.iter_mut().filter(|f| f.tag == 0x9004) {
+        *f = Field::ascii(0x9004, "2024:03:04 10:00:00");
+    }
+    let mut v = values(0, &[]);
+    v.descriptive.capture = Some(Capture {
+        captured: "1985-06-01T12:00:00".into(),
+        subsec: None,
+        offset: None,
+    });
+    let a = assemble(Policy::of(&settings(Include::All)), Some(&scan), None, &v);
+    assert_eq!(text(&a, 0x9003).as_deref(), Some("1985:06:01 12:00:00"));
+    assert_eq!(text(&a, 0x9004).as_deref(), Some("2024:03:04 10:00:00"));
+    assert_eq!(text(&a, 0x9292).as_deref(), Some("50"));
+    // One moment apart by its offset, or none: the digitized date stays, or
+    // is not made up.
+    let mut offset_apart = camera();
+    for f in offset_apart.exif.iter_mut().filter(|f| f.tag == 0x9012) {
+        *f = Field::ascii(0x9012, "+00:00");
+    }
+    let mut no_digitized = camera();
+    no_digitized
+        .exif
+        .retain(|f| ![0x9004, 0x9292, 0x9012].contains(&f.tag));
+    for (file, kept) in [
+        (offset_apart, Some("2020:01:02 03:04:05")),
+        (no_digitized, None),
+    ] {
+        let a = assemble(Policy::of(&settings(Include::All)), Some(&file), None, &v);
+        assert_eq!(text(&a, 0x9004).as_deref(), kept);
+    }
+    assert_eq!(text(&a, 0x9012).as_deref(), Some("+01:00"));
 }
 
 #[test]
@@ -349,4 +395,32 @@ fn text_too_long_for_exif_goes_in_the_xmp_only() {
     );
     assert_eq!(text(&a, CAPTION), None);
     assert_eq!(a.xmp.unwrap().caption, LangAlt::new(&long).0);
+}
+
+/// A catalog location read from the file's own EXIF exports as the file's
+/// GPS directory whole, its time, direction and other tags kept; one
+/// changed since writes the location alone.
+#[test]
+fn a_location_read_from_the_files_gps_keeps_its_other_tags() {
+    let mut file = camera();
+    file.gps = crate::exif::gps_fixture::coordinates(
+        "N",
+        [(40, 1), (42, 1), (5363, 100)],
+        "W",
+        [(73, 1), (59, 1), (5480, 100)],
+    );
+    // GPSImgDirection.
+    file.gps
+        .push(crate::exif::Field::rational(0x0011, 2705, 10));
+    let mut v = values(0, &[]);
+    v.descriptive.location = file.location();
+    let a = assemble(Policy::of(&settings(Include::All)), Some(&file), None, &v);
+    assert_eq!(a.exif.gps, file.gps);
+    v.descriptive.location = Some(Location::At {
+        lat: 40.7,
+        lon: -74.,
+        alt: None,
+    });
+    let a = assemble(Policy::of(&settings(Include::All)), Some(&file), None, &v);
+    assert!(!a.exif.gps.iter().any(|f| f.tag == 0x0011));
 }

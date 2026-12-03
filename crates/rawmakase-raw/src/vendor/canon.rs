@@ -35,6 +35,9 @@ pub(crate) struct Notes {
     pub wb_info: Vec<i32>,
     /// The white balance setting ShotInfo (0x0004) records.
     pub wb_setting: Option<u32>,
+    /// FileInfo's focus distance in metres: the middle of its upper and lower bounds, infinity
+    /// when the upper one is, 0 when unknown.
+    pub focus_distance: f32,
     /// Highlight Tone Priority as CustomFunctions2 (0x0099) records it.
     pub custom_htp: Option<u32>,
 }
@@ -50,25 +53,52 @@ const MAX_CUSTOM_FUNCTIONS: usize = 16384;
 const MAX_LENS: usize = 256;
 const MAX_WB_INFO: usize = 96;
 
-/// Reads the maker note directory `note` of the TIFF `t`.
+/// Canon Picture Style codes (Processing 0x00A0, word 10; ExifTool's Canon tag
+/// documentation). Emitted names are stable persisted keys.
+const PICTURE_STYLES: &[(u32, &str)] = &[
+    (0x87, "Auto"),
+    (0x81, "Standard"),
+    (0x82, "Portrait"),
+    (0x83, "Landscape"),
+    (0x88, "Fine Detail"),
+    (0x84, "Neutral"),
+    (0x85, "Faithful"),
+    (0x86, "Monochrome"),
+    (0x21, "User Defined 1"),
+    (0x22, "User Defined 2"),
+    (0x23, "User Defined 3"),
+    (0x41, "Picture Style File 1"),
+    (0x42, "Picture Style File 2"),
+    (0x43, "Picture Style File 3"),
+];
+
+/// Canon Picture Style names offered as suggestions for picture-style defaults.
+pub(crate) const KNOWN_LOOKS: &[&str] = &[
+    "Auto",
+    "Standard",
+    "Portrait",
+    "Landscape",
+    "Fine Detail",
+    "Neutral",
+    "Faithful",
+    "Monochrome",
+    "User Defined 1",
+    "User Defined 2",
+    "User Defined 3",
+    "Picture Style File 1",
+    "Picture Style File 2",
+    "Picture Style File 3",
+];
+
 /// The Picture Style of the maker notes' Processing record (0x00A0, its 11th value).
 pub(crate) fn picture_style(t: &TiffFile, note: &Ifd) -> Option<String> {
     let v = *t.ints_upto(note, 0x00a0, 11)?.get(10)?;
-    Some(match v {
-        0x81 => "Standard".into(),
-        0x82 => "Portrait".into(),
-        0x83 => "Landscape".into(),
-        0x84 => "Neutral".into(),
-        0x85 => "Faithful".into(),
-        0x86 => "Monochrome".into(),
-        0x87 => "Auto".into(),
-        0x88 => "Fine Detail".into(),
-        0x21..=0x23 => format!("User Defined {}", v - 0x20),
-        0x41..=0x43 => format!("Picture Style File {}", v - 0x40),
-        _ => return None,
-    })
+    PICTURE_STYLES
+        .iter()
+        .find_map(|&(code, name)| (code == v).then(|| name.to_owned()))
 }
 
+/// Reads the maker note directory `note` of the TIFF `t`.
 pub(crate) fn read(t: &TiffFile, note: &Ifd) -> Notes {
     let mut n = Notes {
         model_id: t.int(note, 0x0010).unwrap_or(0),
@@ -124,6 +154,10 @@ pub(crate) fn read(t: &TiffFile, note: &Ifd) -> Notes {
         .map(|v| v as i32)
         .collect();
     n.wb_setting = t.ints_upto(note, 0x0004, 8).and_then(|v| v.get(7).copied());
+    // FileInfo (0x0093) words 20 and 21 are the bounds in 0.01 m; 65535 is infinity.
+    if let Some(v) = t.ints_upto(note, 0x0093, 22).filter(|v| v.len() > 21) {
+        n.focus_distance = focus_metres(v[20], v[21]);
+    }
     if let Some(raw) = t.raw_upto(note, 0x0099, MAX_CUSTOM_FUNCTIONS) {
         n.custom_htp = custom_function(&raw, t.little(), 0x0203);
     }
@@ -164,6 +198,7 @@ impl Notes {
             info.cam_mul = as_shot.map(|v| v as f32);
             info.presets.daylight = [daylight[0], daylight[1], daylight[2]].map(|v| v as f32);
         }
+        info.focus_distance = self.focus_distance;
         if info.lens.is_empty()
             && let Some(lens) = &self.lens
         {
@@ -313,7 +348,7 @@ impl Notes {
 /// small RAWs, which Adobe records as its AnalogBalance (green over each
 /// channel's level); RAWmakase takes it back to the mosaic's camera RGB, red
 /// and blue times their level over green's, so the as-shot white balance and
-/// the colour matrices apply as to the body's mosaic RAWs.
+/// the color matrices apply as to the body's mosaic RAWs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SmallRaw {
     pub older: bool,
@@ -611,6 +646,17 @@ pub(crate) fn custom_function(b: &[u8], little: bool, record: u32) -> Option<u32
     None
 }
 
+/// FileInfo's focus distance bounds (0.01 m; 65535 is infinity) as one distance in metres:
+/// their middle, infinity when the upper one is, 0 when unknown.
+fn focus_metres(hi: u32, lo: u32) -> f32 {
+    match (hi, lo) {
+        (0, _) => 0.,
+        (65535.., _) => f32::INFINITY,
+        (hi, 0) => hi as f32 / 100.,
+        (hi, lo) => (hi as f32 + lo as f32) / 200.,
+    }
+}
+
 /// The crop factor over the sensor's of AspectInfo's ratio `code`: 12 is 3:2 in APS-H
 /// crop, 13 is 3:2 in APS-C crop (as ExifTool names the codes); `None` for the
 /// whole sensor.
@@ -627,6 +673,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn picture_style_names_are_pinned_and_listed() {
+        let names: Vec<&str> = PICTURE_STYLES.iter().map(|&(_, name)| name).collect();
+        assert_eq!(names.as_slice(), KNOWN_LOOKS);
+        assert_eq!(
+            KNOWN_LOOKS,
+            &[
+                "Auto",
+                "Standard",
+                "Portrait",
+                "Landscape",
+                "Fine Detail",
+                "Neutral",
+                "Faithful",
+                "Monochrome",
+                "User Defined 1",
+                "User Defined 2",
+                "User Defined 3",
+                "Picture Style File 1",
+                "Picture Style File 2",
+                "Picture Style File 3",
+            ]
+        );
+    }
+
+    #[test]
     fn lens_names_get_a_space_after_the_mount() {
         assert_eq!(
             spaced_lens("EF-S18-55mm f/3.5-5.6 IS"),
@@ -635,6 +706,13 @@ mod tests {
         assert_eq!(spaced_lens("EF50mm f/1.8 II"), "EF 50mm f/1.8 II");
         assert_eq!(spaced_lens("EF 50mm f/1.8"), "EF 50mm f/1.8");
         assert_eq!(spaced_lens("TS-E24mm"), "TS-E24mm");
+    }
+
+    #[test]
+    fn focus_distance_is_the_middle_of_the_bounds() {
+        assert_eq!(focus_metres(55, 53), 0.54);
+        assert_eq!(focus_metres(65535, 1629), f32::INFINITY);
+        assert_eq!((focus_metres(0, 0), focus_metres(120, 0)), (0., 1.2));
     }
 
     /// AspectInfo's crop modes, as ExifTool names them: APS-C (13) and APS-H (12)

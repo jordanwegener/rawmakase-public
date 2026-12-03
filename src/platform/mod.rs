@@ -1,9 +1,14 @@
 //! Platform integration, independent of catalog and rendering policy.
+pub(crate) mod clock;
+pub(crate) mod credentials;
 pub(crate) mod display;
 pub(crate) mod locale;
-#[cfg(any(target_os = "macos", test))]
+pub(crate) mod memory;
+/// The macOS menu; its items' fixed keys are reserved on every platform.
 pub(crate) mod menu;
 pub(crate) mod network;
+pub(crate) mod open_with;
+pub(crate) mod preview_reads;
 pub(crate) mod quit;
 pub(crate) mod reveal;
 pub(crate) mod titlebar;

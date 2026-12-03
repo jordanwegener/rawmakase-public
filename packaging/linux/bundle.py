@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Stage the portable payload: the executable, its notices and any private
-library it needs, without replacing system libraries."""
+"""Stage the portable payload: the executable, the bundled extensions'
+programs, their notices and any private library the executable needs,
+without replacing system libraries."""
 import argparse
 import json
 import platform
@@ -36,6 +37,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path)
+    # A bundled extension's program (rawmakase-mcp, rawmakase-midi,
+    # rawmakase-ai-masks), installed beside the executable, where the app looks
+    # for it. It may link only the system's libraries.
+    parser.add_argument("--program", type=Path, action="append", default=[])
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     stage = args.output.resolve()
@@ -45,11 +50,16 @@ def main():
     executable = private / "rawmakase"
     shutil.copy2(args.binary, executable)
     executable.chmod(0o755)
+    for program in args.program:
+        destination = private / program.name
+        shutil.copy2(program, destination)
+        destination.chmod(0o755)
     licenses = stage / "usr/share/licenses/rawmakase"
     licenses.mkdir(parents=True)
     for source, target in [(root / "LICENSE", licenses / "LICENSE"),
                            (root / "THIRD_PARTY_NOTICES.txt", licenses / "THIRD_PARTY_NOTICES.txt"),
                            (root / "licenses/Adobe-DNG-SDK.txt", licenses / "Adobe-DNG-SDK.txt"),
+                           (root / "licenses/Compact-ICC-Profiles-CC0.txt", licenses / "Compact-ICC-Profiles-CC0.txt"),
                            (root / "licenses/Hack-MIT-BitstreamVera.txt", licenses / "Hack-MIT-BitstreamVera.txt"),
                            (root / "licenses/Inter-OFL.txt", licenses / "Inter-OFL.txt"),
                            (root / "licenses/Lensfun-database-CC-BY-SA-3.0.txt", licenses / "Lensfun-database-CC-BY-SA-3.0.txt"),
@@ -58,7 +68,8 @@ def main():
                            (root / "licenses/Ubuntu-UFL.txt", licenses / "Ubuntu-UFL.txt"),
                            (root / "licenses/emoji-icon-font-MIT.txt", licenses / "emoji-icon-font-MIT.txt"),
                            (root / "packaging/applications/rawmakase.desktop", stage / "usr/share/applications/rawmakase.desktop"),
-                           (root / "packaging/icons/rawmakase.svg", stage / "usr/share/icons/hicolor/scalable/apps/rawmakase.svg")]:
+                           (root / "packaging/icons/rawmakase.svg", stage / "usr/share/icons/hicolor/scalable/apps/rawmakase.svg"),
+                           (root / "packaging/linux/rawmakase.thumbnailer", stage / "usr/share/thumbnailers/rawmakase.thumbnailer")]:
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, target)
     # These are supplied by the supported distribution, including its GPU stack.
@@ -108,6 +119,13 @@ def main():
     env = dict(os.environ)
     env.pop("LD_LIBRARY_PATH", None)
     subprocess.run([str(launcher), "--version"], env=env, check=True)
+    # The programs: the right architecture, system libraries only, MCP's
+    # found by `rawmakase mcp` through the launcher.
+    if args.program:
+        subprocess.run([sys.executable, str(root / "packaging/check_programs.py"), str(launcher),
+                        *[str(private / program.name) for program in args.program],
+                        "--arch", platform.machine()],
+                       env=env, check=True)
     print(stage)
 
 

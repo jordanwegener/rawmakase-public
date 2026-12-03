@@ -8,8 +8,26 @@ impl Catalog {
     /// Lightroom's Create Virtual Copy: a new photo of the same file with the
     /// edit, rating, flag, label, keywords and descriptive metadata of `id`, named "Copy N" after
     /// its master's other copies, stacked right after `id` (see `stacks`).
-    /// Returns the copy's id.
+    /// As in Lightroom Classic made from a folder, the copy joins the Quick
+    /// Collection when `id` is in it, and none of `id`'s other collections
+    /// (see [`super::collections::copy_memberships`]). Returns the copy's id.
     pub fn create_virtual_copy(&mut self, id: PhotoId) -> Result<PhotoId> {
+        self.make_virtual_copy(id, None)
+    }
+    /// [`Catalog::create_virtual_copy`] while collection `viewing` is shown:
+    /// the copy also joins it when `id` is in it, as Lightroom's does.
+    pub fn create_virtual_copy_viewing(
+        &mut self,
+        id: PhotoId,
+        viewing: super::CollectionId,
+    ) -> Result<PhotoId> {
+        self.make_virtual_copy(id, Some(viewing))
+    }
+    fn make_virtual_copy(
+        &mut self,
+        id: PhotoId,
+        viewing: Option<super::CollectionId>,
+    ) -> Result<PhotoId> {
         let master: PhotoId = self
             .db
             .read_optional(
@@ -19,17 +37,19 @@ impl Catalog {
             .context("Unknown photo")?;
         let name = self.unused_copy_name(master)?;
         self.db.write(|w| {
-            let copy: PhotoId = w.insert_returning_id(
+            let copy = super::photo_ids::allocate(w)?;
+            w.execute(
                 sql!(
-                    "INSERT INTO photos(folder,filename,original_path,captured,rating,flag,label,format,
+                    "INSERT INTO photos(id,folder,filename,original_path,captured,rating,flag,label,format,
                         copy_name,master_id,orientation,lightroom_develop)
-                     SELECT folder,filename,original_path,captured,rating,flag,label,format,
+                     SELECT ?,folder,filename,original_path,captured,rating,flag,label,format,
                         ?,?,orientation,lightroom_develop
-                     FROM photos WHERE id=?
-                     RETURNING id"
+                     FROM photos WHERE id=?"
                 ),
-                &[&name, &master, &id],
+                &[&copy, &name, &master, &id],
             )?;
+            // Its own, never its master's.
+            super::photo_uuids::give(w, copy)?;
             super::edit_rows::copy_edit(w, id, copy)?;
             w.execute(
                 sql!(
@@ -40,6 +60,7 @@ impl Catalog {
             )?;
             super::descriptive::copy_rows(w, id, copy)?;
             super::stacks::stack_copy(w, id, copy)?;
+            super::collections::copy_memberships(w, id, copy, viewing)?;
             Ok(copy)
         })
     }
@@ -64,7 +85,9 @@ impl Catalog {
             .context("Unknown photo")
     }
     /// Lightroom's Set Copy as Master: the copy becomes the master, and the
-    /// former master and the other copies become its copies.
+    /// former master and the other copies become its copies. What belongs to
+    /// the file moves to the new master; each photo's UUID stays with its
+    /// row, as its edit does.
     pub fn set_copy_as_master(&mut self, id: PhotoId) -> Result<()> {
         let master = self
             .master_of(id)?
@@ -107,6 +130,24 @@ impl Catalog {
                 sql!("UPDATE photo_checksums SET photo=? WHERE photo=?"),
                 &[&id, &master],
             )?;
+            // And its editable preview, which its virtual copies share.
+            w.execute(
+                sql!("DELETE FROM editable_previews WHERE photo=?"),
+                &[&id],
+            )?;
+            w.execute(
+                sql!("UPDATE editable_previews SET photo=? WHERE photo=?"),
+                &[&id, &master],
+            )?;
+            // And what it was when it entered the catalog.
+            w.execute(
+                sql!("DELETE FROM photo_import_facts WHERE photo=?"),
+                &[&id],
+            )?;
+            w.execute(
+                sql!("UPDATE photo_import_facts SET photo=? WHERE photo=?"),
+                &[&id, &master],
+            )?;
             // And what its camera numbered it.
             w.execute(
                 sql!("DELETE FROM photo_sequences WHERE photo=?"),
@@ -120,6 +161,13 @@ impl Catalog {
                 sql!("UPDATE photos SET master_id=NULL, copy_name='' WHERE id=?"),
                 &[&id],
             )?;
+            // The former master is now a virtual copy and must not retain a
+            // pending sidecar write; the promoted copy becomes the new master.
+            w.execute(
+                sql!("DELETE FROM sidecar_pending WHERE photo=?"),
+                &[&master],
+            )?;
+            super::sidecar::enqueue_if_auto(w, &[id], crate::xmp::sidecar::SidecarFields::ALL)?;
             Ok(())
         })
     }
@@ -147,8 +195,10 @@ impl Catalog {
     }
 }
 /// Deletes photo `id` from the catalog with its edit, history, snapshots and
-/// metadata, and its place in collections. Its file is untouched.
+/// metadata, and its place in collections. Its file is untouched. Its id is
+/// never given to another photo.
 pub(super) fn delete_photo(w: &mut Write<'_>, id: PhotoId) -> Result<()> {
+    super::photo_ids::reserve(w)?;
     super::edit_rows::delete_edits(w, id)?;
     for delete in [
         sql!("DELETE FROM lightroom_history WHERE photo=?"),
@@ -157,8 +207,11 @@ pub(super) fn delete_photo(w: &mut Write<'_>, id: PhotoId) -> Result<()> {
         sql!("DELETE FROM photo_info WHERE photo=?"),
         sql!("DELETE FROM photo_checksums WHERE photo=?"),
         sql!("DELETE FROM photo_sequences WHERE photo=?"),
+        sql!("DELETE FROM photo_import_facts WHERE photo=?"),
         sql!("DELETE FROM photo_imports WHERE photo=?"),
         sql!("DELETE FROM stack_photos WHERE photo=?"),
+        sql!("DELETE FROM photo_notes WHERE photo=?"),
+        sql!("DELETE FROM sidecar_pending WHERE photo=?"),
     ]
     .into_iter()
     .chain(super::descriptive::DELETE_ROWS)

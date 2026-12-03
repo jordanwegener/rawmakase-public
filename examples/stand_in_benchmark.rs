@@ -9,10 +9,13 @@ use anyhow::{Context, Result};
 use rawmakase::catalog::preview_cache::{PreviewCache, PreviewKind, Stamp};
 use rawmakase::model::recipe::Recipe;
 use rawmakase::{camera_data, develop};
+use rawmakase_cancel::Cancel;
 use std::{path::Path, sync::atomic::AtomicBool, time::Instant};
 
 /// The Fit of a 1600-pixel viewport, as in `preview_benchmark`.
 const FIT: u32 = 1600;
+/// The long edge of Develop's placeholder, as the loader's `PLACEHOLDER_EDGE`.
+const PLACEHOLDER: u32 = 2560;
 /// The default Standard Preview Size.
 const STANDARD: u32 = 2048;
 
@@ -25,12 +28,28 @@ fn main() -> Result<()> {
     let path = Path::new(&path);
     let cancel = AtomicBool::new(false);
 
-    // What the loader shows first today: the camera's JPEG, at most 2560 px.
+    // What the loader shows first without a stored preview, once the file is
+    // open: a smaller camera JPEG where there is one, then the largest within
+    // Develop's placeholder edge.
     let t = Instant::now();
-    let mut raw = rawmakase::photo::open(path)?;
-    let embedded = rawmakase::raw::thumbnail(&mut raw)?;
+    let mut raw = rawmakase::photo::open(path, &rawmakase::photo::LensProfiles::none())?;
+    println!("RAW opened: {:.1} ms", ms(t));
+    let t = Instant::now();
+    if let Some(smaller) =
+        rawmakase::raw::smaller_thumbnail_within(&mut raw, PLACEHOLDER / 2, PLACEHOLDER)
+    {
+        let smaller = smaller?;
+        println!(
+            "Smaller embedded JPEG shown first, {}x{}: {:.1} ms",
+            smaller.width(),
+            smaller.height(),
+            ms(t)
+        );
+    }
+    let t = Instant::now();
+    let embedded = rawmakase::raw::thumbnail_within(&mut raw, PLACEHOLDER)?;
     println!(
-        "Embedded JPEG {}x{}: {:.1} ms",
+        "Embedded JPEG within {PLACEHOLDER} px, {}x{}: {:.1} ms",
         embedded.width(),
         embedded.height(),
         ms(t)
@@ -38,7 +57,7 @@ fn main() -> Result<()> {
 
     // Building the Standard preview, as Build Standard-Sized Previews does for a
     // photo with the default edit: the half-size decode when it is large enough.
-    let (profiles, _) = rawmakase::camera_profiles::installed(&raw.metadata);
+    let (profiles, _) = rawmakase::camera_profiles::ProfileLibrary::none().installed(&raw.metadata);
     let recipe = Recipe::with_profiles(&raw.metadata, &profiles);
     let g = develop::Geometry::for_metadata(&raw.metadata, &recipe);
     // FULL=1 builds from the full decode, to tell its share of the handoff difference.
@@ -46,11 +65,14 @@ fn main() -> Result<()> {
         && std::env::var_os("FULL").is_none_or(|v| v.is_empty());
     let t = Instant::now();
     let decoded = if half {
-        raw.develop(camera_data::Decode::Half, &cancel)?
+        raw.develop(camera_data::Decode::Half, Cancel::new(&cancel))?
     } else {
-        raw.develop(camera_data::Decode::full(Default::default()), &cancel)?
+        raw.develop(
+            camera_data::Decode::full(Default::default()),
+            Cancel::new(&cancel),
+        )?
     };
-    let out = develop::render_cancellable(&decoded, &recipe.checked()?, STANDARD, &cancel)?;
+    let out = develop::render(&decoded, &recipe.checked()?, STANDARD, Cancel::new(&cancel))?;
     let standard =
         image::RgbImage::from_raw(out.width, out.height, out.rgb8()).context("Preview size")?;
     let dir = tempfile::tempdir()?;
@@ -88,14 +110,19 @@ fn main() -> Result<()> {
 
     // The first live Fit: from the decode cache, and from a decode.
     let t = Instant::now();
-    let full = rawmakase::photo::open(path)?
-        .develop(camera_data::Decode::full(Default::default()), &cancel)?;
+    let full = rawmakase::photo::open(path, &rawmakase::photo::LensProfiles::none())?.develop(
+        camera_data::Decode::full(Default::default()),
+        Cancel::new(&cancel),
+    )?;
     let decode = ms(t);
-    let recovered = develop::quality::recover_highlights(&full);
+    let recovered = develop::quality::recover_highlights(&full, Cancel::NEVER)?;
     let _ = full.recovered.set(std::sync::Arc::new(recovered));
     let cached = {
-        let decode_cache =
-            rawmakase::decode_cache::DecodeCache::new(dir.path().join("decoded"), u64::MAX);
+        let decode_cache = rawmakase::decode_cache::DecodeCache::new(
+            dir.path().join("decoded"),
+            u64::MAX,
+            "bench",
+        );
         decode_cache.store("benchmark", &full)?;
         let t = Instant::now();
         let loaded = decode_cache
@@ -104,7 +131,7 @@ fn main() -> Result<()> {
         (loaded, ms(t))
     };
     let image = std::sync::Arc::new(cached.0);
-    let mut gpu = develop::PreviewRenderer::with_gpu();
+    let mut gpu = develop::PreviewRenderer::with_gpu(rawmakase::environment::gpu_options());
     // BUSY=1 keeps a build running meanwhile, as a background build would.
     let stop = std::sync::Arc::new(AtomicBool::new(false));
     let busy = std::env::var_os("BUSY").filter(|v| !v.is_empty()).map(|_| {
@@ -113,9 +140,13 @@ fn main() -> Result<()> {
             let pool = rawmakase::raw::background_pool(2, "preview-build").unwrap();
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
                 pool.install(|| {
-                    let raw = rawmakase::photo::open(&path).unwrap();
-                    let im = raw.develop(camera_data::Decode::Half, &stop).ok()?;
-                    develop::render_cancellable(&im, &recipe.checked().ok()?, STANDARD, &stop).ok()
+                    let raw =
+                        rawmakase::photo::open(&path, &rawmakase::photo::LensProfiles::none())
+                            .unwrap();
+                    let im = raw
+                        .develop(camera_data::Decode::Half, Cancel::new(&stop))
+                        .ok()?;
+                    develop::render(&im, &recipe.checked().ok()?, STANDARD, Cancel::new(&stop)).ok()
                 });
             }
         })
@@ -124,7 +155,7 @@ fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(300));
     }
     let t = Instant::now();
-    let fit = gpu.render(&image, &recipe, FIT, None, &cancel)?;
+    let fit = gpu.render(&image, &recipe, FIT, None, Cancel::new(&cancel))?;
     let first_fit = ms(t);
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(busy) = busy {

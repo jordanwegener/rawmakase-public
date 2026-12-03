@@ -4,7 +4,8 @@
 //! A batch is taken when Export is pressed: every photo's edit and metadata as the
 //! catalog has them then ([`BatchPhoto`]), and no image. [`plan`] decides where
 //! each file goes before anything renders; [`run`] then works out, renders and
-//! writes one photo at a time, so a batch of any size holds one photo's images.
+//! writes the photos, a few at once on a computer with the CPUs for it
+//! ([`Lanes`]), so a batch of any size holds only those photos' images.
 use super::{Replace, assemble::Values, job};
 use crate::export_settings::{Existing, ExportSettings, NameFields};
 use crate::{
@@ -13,14 +14,15 @@ use crate::{
     photo::Opened,
     raw_defaults::DevelopDefaults,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, bail};
+use rawmakase_cancel::Cancel;
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
@@ -40,6 +42,18 @@ pub struct BatchPhoto {
     /// sequence numbers: a photo left out keeps its number. `None` numbers it by
     /// its place in the batch.
     pub place: Option<(usize, usize)>,
+    /// What the catalog knows of it beyond `values`; `None` for a photo
+    /// outside the catalog, whose `values` are empty.
+    pub catalog: Option<CatalogFacts>,
+}
+
+/// What the catalog knows of a batch photo beyond its [`Values`] (its
+/// title, caption, keywords, rating and label).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogFacts {
+    /// Its UUID: `None` until the catalog's next open for a photo an older
+    /// release added while this one had it open.
+    pub uuid: Option<rawmakase_model::ids::PhotoUuid>,
 }
 
 /// The edit a photo is exported with.
@@ -59,9 +73,11 @@ pub enum Edit {
 }
 
 impl BatchPhoto {
-    /// A photo of the batch from its catalog record, named from `naming`.
+    /// A photo of the batch from its catalog record and UUID, named from
+    /// `naming`.
     pub fn from_record(
         record: PhotoRecord,
+        uuid: Option<rawmakase_model::ids::PhotoUuid>,
         source: PathBuf,
         name: String,
         naming: NameFields,
@@ -71,6 +87,7 @@ impl BatchPhoto {
             name,
             naming,
             place: None,
+            catalog: Some(CatalogFacts { uuid }),
             edit: Edit::Catalog(record.edit),
             values: Values {
                 descriptive: record.descriptive,
@@ -107,6 +124,9 @@ pub struct Planned {
     pub write: Write,
     /// What its name has to say, such as a missing capture date.
     pub notes: Vec<String>,
+    /// The name its settings give, before any "-2": what a name found taken while
+    /// the batch runs is numbered from, so it becomes "a-3", not "a-2-2".
+    base: PathBuf,
 }
 
 /// Where every photo of a batch goes, decided before anything renders.
@@ -127,12 +147,16 @@ pub enum Unplanned {
     NoFolder,
     /// Ask what to do: these files exist. Plan again with the answer.
     Conflicts(Vec<PathBuf>),
+    /// The settings can't be exported as they are (the reason): a color space the
+    /// format can't hold, or one only a later release knows.
+    Settings(String),
 }
 impl std::fmt::Display for Unplanned {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Unplanned::NoFolder => f.write_str("Choose a folder to export to"),
             Unplanned::Conflicts(files) => write!(f, "{} files already exist", files.len()),
+            Unplanned::Settings(reason) => f.write_str(reason),
         }
     }
 }
@@ -233,8 +257,13 @@ impl Reservations {
 pub fn plan(
     photos: &[BatchPhoto],
     settings: &ExportSettings,
+    places: &crate::export_settings::UserFolders,
     answer: Option<Existing>,
 ) -> Result<Plan, Unplanned> {
+    // Nothing is planned, asked or rendered for settings no photo could export with.
+    settings
+        .check_output()
+        .map_err(|e| Unplanned::Settings(format!("{e:#}")))?;
     // Numbered in the order the photos were chosen, so a photo that fails or is
     // skipped keeps its number and the others theirs.
     let total = photos.len();
@@ -250,6 +279,7 @@ pub fn plan(
                     total,
                     fields: &p.naming,
                 },
+                places,
             )
         })
         .collect::<Option<Vec<_>>>()
@@ -277,12 +307,14 @@ pub fn plan(
         .into_iter()
         .zip(notes)
         .map(|(target, notes)| {
+            let base = target.clone();
             if reserved.in_batch(&target) {
                 let target = reserved.unique(&target);
                 return Planned {
                     target,
                     write: Write::Create,
                     notes,
+                    base,
                 };
             }
             if !reserved.on_disk(&target) {
@@ -291,6 +323,7 @@ pub fn plan(
                     target,
                     write: Write::Create,
                     notes,
+                    base,
                 };
             }
             match choice {
@@ -303,17 +336,20 @@ pub fn plan(
                         target,
                         write: Write::Overwrite,
                         notes,
+                        base,
                     }
                 }
                 Existing::Unique => Planned {
                     target: reserved.unique(&target),
                     write: Write::Create,
                     notes,
+                    base,
                 },
                 Existing::Skip | Existing::Ask => Planned {
                     target,
                     write: Write::Skip,
                     notes,
+                    base,
                 },
             }
         })
@@ -328,10 +364,12 @@ pub fn plan(
 /// What happened to one photo.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Outcome {
-    /// Written to `path`, with what the export has to say besides.
+    /// Written to `path`, with what the export has to say besides, and the
+    /// file's width and height in pixels.
     Exported {
         path: PathBuf,
         notes: Vec<String>,
+        size: (u32, u32),
     },
     Skipped(String),
     Failed(String),
@@ -351,10 +389,24 @@ pub struct Batch {
     pub defaults: Arc<DevelopDefaults>,
     /// The watermark chosen in the Export dialog.
     pub watermark: Option<crate::watermark::Watermark>,
+    /// The saved watermarks a graphic one's image is read from.
+    pub watermarks: crate::watermark::Watermarks,
     /// The demosaic each photo is decoded with.
     pub demosaic: crate::camera_data::Demosaic,
     /// Where each full-size decode is looked up first.
     pub cache: crate::decode_cache::DecodeCache,
+    /// The imported lens profiles each photo is opened with.
+    pub lenses: crate::photo::LensProfiles,
+    /// The camera profiles a photo's stored edit resolves among.
+    pub profiles: crate::camera_profiles::ProfileLibrary,
+    /// Camera Look's fit cache, which a photo without color data is fitted
+    /// through.
+    pub fits: rawmakase_decode::camera_look::cache::FitCache,
+    /// Where AI Denoise sources come from.
+    pub ai: crate::ai_denoise::AiService,
+    /// Where the program records the temporary files the batch writes, to
+    /// delete those left as it ends.
+    pub in_flight: super::InFlight,
 }
 
 /// How far a batch is: `done` photos of `total`, and how far the current one is.
@@ -365,64 +417,296 @@ pub struct Progress {
     pub fraction: f32,
 }
 
-/// Exports `batch` one photo at a time, reporting progress, and returns each
-/// photo's outcome. Cancel stops between stages: a cancel observed before a file
-/// is committed discards it; a commit already under way may finish, and that photo
-/// counts as exported.
-pub fn run(batch: &Batch, cancel: &AtomicBool, progress: impl Fn(Progress)) -> Vec<Outcome> {
+/// Exports `batch` on `lanes`, reporting progress, and returns each photo's
+/// outcome, in the photos' order. Each lane exports one photo at a time, taking
+/// the next photo not started, on its own pool of threads at background
+/// priority; a batch of fewer photos than lanes shares out the idle lanes'
+/// threads. A [`Gate`] admits each photo's memory before its decode; a JPEG,
+/// PNG or TIFF is read whole before that, so up to one such image per lane is
+/// not counted. Cancel stops between
+/// stages: a cancel observed before a file is committed discards it; a commit
+/// already under way may finish, and that photo counts as exported.
+///
+/// Call it from a thread outside Rayon's pools. A Rayon thread waiting for its
+/// lane's photo would take other jobs meanwhile.
+pub fn run(
+    batch: &Batch,
+    lanes: Lanes,
+    cancel: Cancel<'_>,
+    progress: impl Fn(Progress) + Sync,
+) -> Vec<Outcome> {
+    run_each(batch, lanes, cancel, progress, |_, _| {})
+}
+
+/// [`run`], rendering SDR outputs through `backend` (shared across all lanes of the
+/// batch so one compute device and pipeline cache serve every photo).
+pub fn run_with_backend(
+    batch: &Batch,
+    lanes: Lanes,
+    backend: &crate::develop::ExportBackend,
+    cancel: Cancel<'_>,
+    progress: impl Fn(Progress) + Sync,
+) -> Vec<Outcome> {
+    run_each_with_backend(batch, lanes, backend, cancel, progress, |_, _| {})
+}
+
+/// [`run`], also telling `each` every photo's outcome as soon as it has one,
+/// with the photo's index: an exported file is in place by then. Photos run
+/// side by side, so they come in the order they finish, from the lanes'
+/// threads, and every one comes before `run_each` returns.
+pub fn run_each(
+    batch: &Batch,
+    lanes: Lanes,
+    cancel: Cancel<'_>,
+    progress: impl Fn(Progress) + Sync,
+    each: impl Fn(usize, &Outcome) + Sync,
+) -> Vec<Outcome> {
+    run_each_with_backend(
+        batch,
+        lanes,
+        &crate::develop::ExportBackend::cpu_only(),
+        cancel,
+        progress,
+        each,
+    )
+}
+
+/// [`run_each`], rendering SDR outputs through `backend`.
+pub fn run_each_with_backend(
+    batch: &Batch,
+    lanes: Lanes,
+    backend: &crate::develop::ExportBackend,
+    cancel: Cancel<'_>,
+    progress: impl Fn(Progress) + Sync,
+    each: impl Fn(usize, &Outcome) + Sync,
+) -> Vec<Outcome> {
     let total = batch.photos.len();
     // A preset's image or font, read once: every photo gets the same watermark,
     // however long the batch runs. The Simple Copyright Watermark takes each
     // photo's own copyright, so it is made photo by photo.
     let preset = match &batch.watermark {
         Some(w) if w.name != crate::watermark::SIMPLE_COPYRIGHT => {
-            Some(w.ready().map_err(|e| format!("{e:#}")))
+            Some(w.ready(&batch.watermarks).map_err(|e| format!("{e:#}")))
         }
         _ => None,
     };
-    let mut reserved = batch.plan.reserved.clone();
-    let mut outcomes = Vec::with_capacity(total);
-    for (done, (photo, planned)) in batch.photos.iter().zip(&batch.plan.entries).enumerate() {
-        if cancel.load(Ordering::Relaxed) {
-            outcomes.push(Outcome::NotStarted);
-            continue;
-        }
-        let report = |fraction| {
-            progress(Progress {
-                done,
-                total,
-                fraction,
-            })
-        };
-        report(0.);
-        let outcome = match planned.write {
-            Write::Skip => Outcome::Skipped("a file with its name already exists".into()),
-            // A panic fails its own photo; the others keep their outcomes.
-            _ => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &preset {
-                Some(Err(reason)) => Outcome::Failed(reason.clone()),
-                preset => {
-                    let preset = preset.as_ref().and_then(|p| p.as_ref().ok());
-                    export(
-                        batch,
-                        photo,
-                        planned,
-                        preset,
-                        &mut reserved,
-                        cancel,
-                        &report,
-                    )
+    let shared = Shared {
+        batch,
+        backend,
+        preset: preset.as_ref(),
+        profiles: ProfileCache::default(),
+        reserved: Mutex::new(batch.plan.reserved.clone()),
+        sources: Originals::new(&batch.photos),
+        gate: Gate::new(lanes.memory),
+        cancel,
+    };
+    let tracker = Tracker::new(total, &progress);
+    let next = AtomicUsize::new(0);
+    let outcomes = Mutex::new(vec![None; total]);
+    let under_way = lanes.photos.min(total);
+    let threads = lanes.threads_for(under_way);
+    let lane = || {
+        // If the pool can't be built, the lane's photos run on the shared pool,
+        // as exports did before they had pools of their own.
+        let pool = crate::raw::background_pool(threads, "export").ok();
+        loop {
+            let index = next.fetch_add(1, Ordering::Relaxed);
+            if index >= total {
+                break;
+            }
+            let outcome = if cancel.is_cancelled() {
+                Outcome::NotStarted
+            } else {
+                let photo = || one(&shared, index, &tracker);
+                match &pool {
+                    Some(pool) => pool.install(photo),
+                    None => photo(),
                 }
-            }))
-            .unwrap_or_else(|_| Outcome::Failed("the export failed unexpectedly".into())),
-        };
-        outcomes.push(outcome);
-    }
+            };
+            each(index, &outcome);
+            outcomes.lock().unwrap_or_else(PoisonError::into_inner)[index] = Some(outcome);
+        }
+    };
+    std::thread::scope(|scope| {
+        let lane = &lane;
+        // A lane that can't be started leaves the others the photos.
+        for _ in 1..under_way {
+            let _ = std::thread::Builder::new()
+                .name("export-lane".into())
+                .spawn_scoped(scope, lane);
+        }
+        lane();
+    });
     progress(Progress {
         done: total,
         total,
         fraction: 0.,
     });
     outcomes
+        .into_inner()
+        .unwrap_or_else(PoisonError::into_inner)
+        .into_iter()
+        .map(|o| o.unwrap_or(Outcome::NotStarted))
+        .collect()
+}
+
+/// What every photo of a running batch shares.
+struct Shared<'a> {
+    batch: &'a Batch,
+    backend: &'a crate::develop::ExportBackend,
+    preset: Option<&'a Result<crate::watermark::Ready, String>>,
+    /// Installed camera profiles snapshotted per camera identity for the duration of
+    /// this batch so lanes do not re-walk the profile library directories for every
+    /// photo from the same camera.
+    profiles: ProfileCache,
+    /// The names taken, for a name chosen while the batch runs.
+    reserved: Mutex<Reservations>,
+    /// The batch's originals, resolved when the first file is replaced: no
+    /// export replaces one.
+    sources: Originals<'a>,
+    gate: Gate,
+    cancel: Cancel<'a>,
+}
+
+/// Every [`crate::camera_data::Metadata`] field inspected by
+/// `ProfileLibrary::installed` for a RAW without an embedded DCP.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ProfileCacheKey {
+    make: String,
+    model: String,
+    adobe_names: Vec<String>,
+    lens_model: String,
+    focal_35mm_bits: u32,
+    cam_xyz_bits: [[u32; 3]; 3],
+    dng_matrix_profile_signature: Option<String>,
+}
+
+impl ProfileCacheKey {
+    fn of(m: &crate::camera_data::Metadata) -> Option<Self> {
+        if m.is_rendered() || m.embedded_dcp.is_some() {
+            return None;
+        }
+        let canon = |v: f32| {
+            if v.is_nan() {
+                f32::NAN.to_bits()
+            } else if v == 0. {
+                0.0f32.to_bits()
+            } else {
+                v.to_bits()
+            }
+        };
+        Some(Self {
+            make: m.make.clone(),
+            model: m.model.clone(),
+            adobe_names: m.adobe_names.clone(),
+            lens_model: m.lens_model.clone(),
+            focal_35mm_bits: canon(m.focal_35mm),
+            cam_xyz_bits: m.cam_xyz.map(|row| row.map(canon)),
+            dng_matrix_profile_signature: m.dng_matrix_profile_signature.clone(),
+        })
+    }
+}
+
+type ProfileList = Vec<Arc<crate::camera_profiles::CameraProfile>>;
+type ProfileSlot = Arc<OnceLock<ProfileList>>;
+
+/// Batch-scoped snapshot of installed camera profiles, keyed by [`ProfileCacheKey`].
+/// Each distinct camera walks the profile directories at most once per batch even when
+/// multiple export lanes start on photos from the same camera simultaneously.
+#[derive(Default)]
+struct ProfileCache {
+    by_camera: Mutex<HashMap<ProfileCacheKey, ProfileSlot>>,
+}
+
+impl ProfileCache {
+    /// The profiles of `library` installed for the camera of `m`.
+    fn installed(
+        &self,
+        library: &crate::camera_profiles::ProfileLibrary,
+        m: &crate::camera_data::Metadata,
+    ) -> ProfileList {
+        let Some(key) = ProfileCacheKey::of(m) else {
+            return library.installed(m).0;
+        };
+        let slot = {
+            let mut map = self
+                .by_camera
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            map.entry(key)
+                .or_insert_with(|| Arc::new(OnceLock::new()))
+                .clone()
+        };
+        slot.get_or_init(|| library.installed(m).0).clone()
+    }
+}
+
+/// Exports the batch's photo at `index`.
+fn one(shared: &Shared<'_>, index: usize, tracker: &Tracker<'_, impl Fn(Progress)>) -> Outcome {
+    let batch = shared.batch;
+    let (photo, planned) = (&batch.photos[index], &batch.plan.entries[index]);
+    tracker.start(index);
+    let outcome = match planned.write {
+        Write::Skip => Outcome::Skipped("a file with its name already exists".into()),
+        // A panic fails its own photo; the others keep their outcomes.
+        _ => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match shared.preset {
+            Some(Err(reason)) => Outcome::Failed(reason.clone()),
+            preset => {
+                let preset = preset.and_then(|p| p.as_ref().ok());
+                export(shared, photo, planned, preset, &|f| tracker.set(index, f))
+            }
+        }))
+        .unwrap_or_else(|_| Outcome::Failed("the export failed unexpectedly".into())),
+    };
+    tracker.end(index);
+    outcome
+}
+
+/// A batch's [`Progress`] from its photos under way: `done` counts the photos
+/// finished, whatever their outcome, and `fraction` adds up how far each photo
+/// under way is.
+struct Tracker<'a, F> {
+    total: usize,
+    progress: &'a F,
+    /// The photos finished, and how far each one under way is, by index.
+    state: Mutex<(usize, Vec<(usize, f32)>)>,
+}
+impl<'a, F: Fn(Progress)> Tracker<'a, F> {
+    fn new(total: usize, progress: &'a F) -> Self {
+        Self {
+            total,
+            progress,
+            state: Mutex::new((0, Vec::new())),
+        }
+    }
+    fn start(&self, index: usize) {
+        self.update(|(_, under_way)| under_way.push((index, 0.)));
+    }
+    fn set(&self, index: usize, fraction: f32) {
+        self.update(|(_, under_way)| {
+            if let Some(photo) = under_way.iter_mut().find(|(i, _)| *i == index) {
+                photo.1 = fraction;
+            }
+        });
+    }
+    /// Counts the photo at `index` as done.
+    fn end(&self, index: usize) {
+        self.update(|(done, under_way)| {
+            under_way.retain(|(i, _)| *i != index);
+            *done += 1;
+        });
+    }
+    /// Changes the state and reports it under the same lock, so a report never
+    /// follows a newer one.
+    fn update(&self, change: impl FnOnce(&mut (usize, Vec<(usize, f32)>))) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        change(&mut state);
+        (self.progress)(Progress {
+            done: state.0,
+            total: self.total,
+            fraction: state.1.iter().map(|(_, f)| f).sum(),
+        });
+    }
 }
 
 /// Why a photo stopped, kept apart from failures until the end.
@@ -437,66 +721,83 @@ impl From<anyhow::Error> for Stop {
     }
 }
 
+/// A photo's file once written: where, its notes and its width and height.
+type Written = (PathBuf, Vec<String>, (u32, u32));
+
 fn export(
-    batch: &Batch,
+    shared: &Shared<'_>,
     photo: &BatchPhoto,
     planned: &Planned,
     preset: Option<&crate::watermark::Ready>,
-    reserved: &mut Reservations,
-    cancel: &AtomicBool,
     progress: &impl Fn(f32),
 ) -> Outcome {
-    let result = (|| -> Result<(PathBuf, Vec<String>), Stop> {
-        let (prepared, mut notes) = render(batch, photo, preset, cancel, progress)?;
+    let (batch, cancel) = (shared.batch, shared.cancel);
+    let result = (|| -> Result<Written, Stop> {
+        // The photo's memory stays counted until its file is in place.
+        let target_format = crate::export_settings::Format::from_path(&planned.target)
+            .unwrap_or(batch.settings.format);
+        let (prepared, mut notes, _admitted) =
+            render(shared, photo, target_format, preset, progress)?;
+        let size = (prepared.rendered.width(), prepared.rendered.height());
         notes.extend(planned.notes.iter().cloned());
         if let Some(parent) = planned.target.parent() {
             std::fs::create_dir_all(parent).map_err(anyhow::Error::from)?;
         }
-        let staged = super::stage(
+        let staged = super::stage_pixels(
             &planned.target,
             &prepared.rendered,
             &prepared.metadata,
             &prepared.options,
             &prepared.embed,
+            Some(&batch.in_flight),
         )?;
         progress(0.95);
+        notes.extend(staged.note.map(|n| n.to_string()));
         let (path, note) = commit(
             staged.file,
-            photo,
+            &shared.sources,
             planned,
             batch.plan.late,
-            reserved,
+            &shared.reserved,
             cancel,
         )?;
         notes.extend(note);
         progress(1.);
-        Ok((path, notes))
+        Ok((path, notes, size))
     })();
     match result {
-        Ok((path, notes)) => Outcome::Exported { path, notes },
+        Ok((path, notes, size)) => Outcome::Exported { path, notes, size },
         Err(Stop::Skipped(reason)) => Outcome::Skipped(reason),
         // Whatever stopped it, a cancel seen is a cancel, not a failure.
-        Err(_) if cancel.load(Ordering::Relaxed) => Outcome::Cancelled,
+        Err(_) if cancel.is_cancelled() => Outcome::Cancelled,
         Err(Stop::Cancelled) => Outcome::Cancelled,
         Err(Stop::Failed(e)) => Outcome::Failed(format!("{e:#}")),
     }
 }
 
-/// `photo` rendered with its edit, and what the export has to say about it.
-fn render(
-    batch: &Batch,
+/// `photo` rendered with its edit, what the export has to say about it, and its
+/// place in the memory budget, taken before it is decoded.
+fn render<'a>(
+    shared: &'a Shared<'_>,
     photo: &BatchPhoto,
+    target_format: crate::export_settings::Format,
     preset: Option<&crate::watermark::Ready>,
-    cancel: &AtomicBool,
     progress: &impl Fn(f32),
-) -> Result<(job::Prepared, Vec<String>)> {
-    let opened = crate::photo::open_source(&photo.source, cancel)
+) -> Result<(job::Prepared, Vec<String>, Admitted<'a>)> {
+    let (batch, cancel) = (shared.batch, shared.cancel);
+    // The file as it is before it is decoded: AI Denoise's result must be of the same.
+    let file = crate::storage::Identity::read(&photo.source).ok();
+    let opened = crate::photo::open_source(&photo.source, &batch.lenses, cancel)
         .with_context(|| format!("{} can't be read", photo.source.display()))?;
     let (mut recipe, mut notes) = match &photo.edit {
         Edit::Catalog(record) => {
-            let (profiles, _) = crate::camera_profiles::installed(opened.metadata());
+            let profiles = shared
+                .profiles
+                .installed(&batch.profiles, opened.metadata());
             let profiles = rawmakase_decode::camera_look::with_default(
                 &photo.source,
+                &batch.lenses,
+                &batch.fits,
                 opened.metadata(),
                 profiles,
                 cancel,
@@ -523,11 +824,13 @@ fn render(
             unsaved,
             file,
         } => {
-            if let Some(file) = file {
-                ensure!(
-                    crate::storage::Identity::read(&photo.source)? == *file,
-                    "the photo's file changed since it was shown; open it again to export it"
-                );
+            if let Some(file) = file
+                && !crate::storage::Identity::read(&photo.source)?.same_photo(file)
+            {
+                return Err(rawmakase_model::error::Changed::new(
+                    "the photo's file changed since it was shown; open it again to export it",
+                )
+                .into());
             }
             (
                 (**recipe).clone(),
@@ -538,7 +841,10 @@ fn render(
             )
         }
     };
-    ensure!(!cancel.load(Ordering::Relaxed), "Cancelled");
+    cancel.check("Cancelled")?;
+    let Some(admitted) = shared.gate.admit(memory(&opened), cancel) else {
+        return Err(rawmakase_cancel::Cancelled::new("Cancelled").into());
+    };
     let image = Arc::new(match opened {
         Opened::Raw(raw) => {
             job::decode_full(raw, &photo.source, batch.demosaic, &batch.cache, cancel)?
@@ -552,41 +858,56 @@ fn render(
     {
         notes.push(issue.message().into());
     }
-    let mut prepared = job::prepare(
+    let prepared = job::prepare_with_backend(
         &job::Photo {
             image,
             source: photo.source.clone(),
             recipe,
             values: photo.values.clone(),
             watermark: batch.watermark.clone().filter(|_| preset.is_none()),
+            watermarks: batch.watermarks.clone(),
             demosaic: batch.demosaic,
-            cache: batch.cache.clone(),
+            cache: Some(batch.cache.clone()),
+            lenses: batch.lenses.clone(),
+            ai: batch.ai.clone(),
+            file,
         },
+        preset,
         &batch.settings,
+        shared.backend,
+        Some(target_format),
         cancel,
         &|p| progress(p * 0.9),
     )?;
-    if let Some(preset) = preset
-        && !preset.apply(&mut prepared.rendered)
-    {
-        notes.push("the watermark's text has no characters its font can draw".into());
-    }
     notes.extend(prepared.notice.clone());
-    Ok((prepared, notes))
+    Ok((prepared, notes, admitted))
+}
+
+/// The memory an export of `opened` is counted as taking.
+fn memory(opened: &Opened) -> u64 {
+    let (width, height) = match opened {
+        Opened::Raw(raw) => {
+            let m = &raw.metadata;
+            (m.width.max(m.raw_width), m.height.max(m.raw_height))
+        }
+        Opened::Rendered(image) => (image.width, image.height),
+    };
+    u64::from(width) * u64::from(height) * lanes::BYTES_PER_PIXEL
 }
 
 /// Puts a staged export in place, as `planned` says, unless Cancel came first.
-/// A file that appeared at a name planned as new gets the batch's answer.
+/// A file that appeared at a name planned as new gets the batch's answer. None of
+/// `sources` is ever replaced.
 fn commit(
     mut staged: tempfile::NamedTempFile,
-    photo: &BatchPhoto,
+    sources: &Originals<'_>,
     planned: &Planned,
     late: Existing,
-    reserved: &mut Reservations,
-    cancel: &AtomicBool,
+    reserved: &Mutex<Reservations>,
+    cancel: Cancel<'_>,
 ) -> Result<(PathBuf, Option<String>), Stop> {
     // The last moment to stop: dropping the staged file leaves nothing behind.
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return Err(Stop::Cancelled);
     }
     let mut target = planned.target.clone();
@@ -598,13 +919,12 @@ fn commit(
         } else {
             spelled_otherwise(&target).unwrap_or(target)
         };
-        overwrite(staged, &target, &photo.source)?;
+        overwrite(staged, &target, sources)?;
         return Ok((target, None));
     }
     loop {
         // A file under the name in other case is the same name here; an exact-name
         // check alone misses it on a case-sensitive volume.
-        // The exact name first, then the name in other case.
         let found = if exactly(&target) {
             Some(target.clone())
         } else {
@@ -624,17 +944,22 @@ fn commit(
                 Err(e) => return Err(Stop::Failed(e.error.into())),
             },
         };
-        reserved.found(&appeared);
-        match late {
-            Existing::Unique => target = reserved.unique(&target),
-            Existing::Overwrite => {
-                overwrite(staged, &appeared, &photo.source)?;
+        // Only the reservations are locked, not the file operations.
+        let renamed = {
+            let mut reserved = reserved.lock().unwrap_or_else(PoisonError::into_inner);
+            reserved.found(&appeared);
+            (late == Existing::Unique).then(|| reserved.unique(&planned.base))
+        };
+        match (late, renamed) {
+            (_, Some(renamed)) => target = renamed,
+            (Existing::Overwrite, _) => {
+                overwrite(staged, &appeared, sources)?;
                 return Ok((
                     appeared,
                     Some("replaced a file that appeared during the export".into()),
                 ));
             }
-            Existing::Skip | Existing::Ask => {
+            _ => {
                 return Err(Stop::Skipped(
                     "a file with its name appeared during the export".into(),
                 ));
@@ -668,13 +993,49 @@ fn spelled_otherwise(path: &Path) -> Option<PathBuf> {
         .map(|other| dir.join(other))
 }
 
-/// Replaces the file at `target` with `staged`, never the photo's own file.
-fn overwrite(staged: tempfile::NamedTempFile, target: &Path, source: &Path) -> Result<()> {
-    if target.exists() && std::fs::canonicalize(target)? == std::fs::canonicalize(source)? {
-        bail!("Cannot overwrite source");
+/// The files a batch exports from, which it never replaces: a photo's own, and
+/// another's, whose name a template can give a photo (a JPEG exported earlier
+/// with the same template, say). Resolved once, as the first file is replaced.
+struct Originals<'a> {
+    photos: &'a [BatchPhoto],
+    resolved: OnceLock<HashSet<PathBuf>>,
+}
+impl<'a> Originals<'a> {
+    fn new(photos: &'a [BatchPhoto]) -> Self {
+        Self {
+            photos,
+            resolved: OnceLock::new(),
+        }
+    }
+    /// Whether `file`, which exists, is one of them.
+    fn contains(&self, file: &Path) -> Result<bool> {
+        let file = std::fs::canonicalize(file)?;
+        let resolved = self.resolved.get_or_init(|| {
+            // A source that can't be found isn't a file that could be replaced.
+            self.photos
+                .iter()
+                .filter_map(|p| std::fs::canonicalize(&p.source).ok())
+                .collect()
+        });
+        Ok(resolved.contains(&file))
+    }
+}
+
+/// Replaces the file at `target` with `staged`, never one of `sources`.
+fn overwrite(
+    staged: tempfile::NamedTempFile,
+    target: &Path,
+    sources: &Originals<'_>,
+) -> Result<()> {
+    if target.exists() && sources.contains(target)? {
+        bail!("Cannot overwrite source {}", target.display());
     }
     crate::storage::persist(staged, target, Replace::Overwrite)
 }
+
+mod lanes;
+pub use lanes::Lanes;
+use lanes::{Admitted, Gate};
 
 #[cfg(test)]
 mod tests;

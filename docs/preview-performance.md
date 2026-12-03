@@ -21,8 +21,9 @@ limits. Unsupported adapters, oversized images and GPU failures fall back to CPU
 support, not evidence of testing on every driver. **Hardware tested here: Apple
 M1 Pro only. Linux/NVIDIA/AMD runtime validation remains outstanding.**
 
-See [architecture](architecture.md#preview-compute-backend) for resource limits,
-fallback behavior, cancellation and the division between CPU and GPU work.
+See [architecture](architecture.md#previews) for scheduling, fallback and
+cancellation, and [`develop::gpu`](../crates/rawmakase-engine/src/develop/gpu/mod.rs)'s
+module docs for backends, resource limits and the division between CPU and GPU work.
 
 ## Resolution pyramid
 
@@ -36,12 +37,31 @@ reduced to twice the output size (four times the pixels) and resized it afterwar
 
 Radius-based effects are scaled to the output: sharpening uses the full-resolution
 radius times the output scale (a three-tap kernel of the same variance below half a
-pixel), Clarity and Texture radii follow the level size, and grain keeps its
-full-resolution pattern with the amplitude a resized export would have. Fit is
+pixel), Texture radii follow the level size, Clarity's are fractions of the
+Shadows/Highlights map whatever the level, and grain keeps its full-resolution
+pattern with the amplitude a resized export would have. Fit is
 therefore an approximation of the export resized, not identical to it; a unit test
 bounds the mean difference on a textured image with sharpening, local and spatial
-effects, and the benchmark checks each photo. 100% regions and exports are
-unchanged.
+effects, and the benchmark checks each photo. The pyramid leaves 100% regions and
+exports as they were.
+
+"Full-resolution" is the photo's. A reduced decode (the half-size draft, which keeps
+the photo's metadata; `CameraImage::photo_scale`) sharpens and grains as its photo
+resized, in Fit, whole renders and 100% regions alike. Before 2026-11-07 it was
+sharpened as if it were the photo, at about twice the radius, with grain about 2.4
+times too strong. Exports never render one: they decode the photo in full.
+
+Its noise reduction works at the photo's scales too. Each pyramid level of a reduced
+decode shows the photo's level `−log₂(photo_scale)` further on (about one for a
+half-size draft, 1.2 for 2560 pixels of a 6000-pixel photo): it takes the photo's
+settings there, interpolated between two levels, and a level that straddles the
+start of the photo's unfiltered residual is filtered in proportion to its part
+before it. The thresholds still follow the noise measured in the decode itself.
+Before 2026-11-07 a half-size draft was filtered as if its pixels were the photo's:
+color noise reduction gave the photo's second level the thresholds of its finest,
+and both filtered one level coarser than the photo's last. A unit test compares the
+share of noise kept at each scale with the photo's denoised and resized ([rendering
+quality](rendering-quality.md#noise-reduction-on-a-reduced-decode)).
 
 `examples/preview_benchmark`, release build, Apple M1 Pro, 1600-pixel Fit, median of
 three exposure changes after a warm-up. "Local" adds Shadows +40, Highlights −30
@@ -77,9 +97,10 @@ pipeline (`crates/rawmakase-engine/src/develop/stage_cache.rs`), each keyed by t
   matrix, white balance, Temperature and Tint, the profile and its amount, the
   camera's exposure and Camera Calibration (the measures are taken at Exposure 0);
   with them, what renders measure on the same scene values with one more setting:
-  the Contrast pivot by Dehaze, the copy's camera colour, and the
-  Shadows/Highlights map's base (guided filter, keys, regional level, Clarity's
-  detail) by Exposure, so the Basic sliders only rebuild the map's curves;
+  the Contrast pivot by Dehaze, the copy's camera color, and the
+  Shadows/Highlights map's base (local Laplacian base and lazily computed
+  negative-Clarity detail) by Exposure, so the Basic sliders only rebuild the
+  map's curves;
 - the textured image, when Texture is on;
 - samples: each output pixel's camera value after geometry and lens correction,
   and its source position.
@@ -94,6 +115,14 @@ only the per-pixel stage; Clarity and Texture edits reuse the blurs. Two entries
 kept per stage (Fit and a 100% view) within 512 MB per stage; larger results are
 computed and not kept. Export uses no cache. A unit test checks that cached renders
 equal uncached ones after each kind of edit.
+
+An entry is keyed by the image it was made from, so once that image is gone (the
+photo was left, or an edit replaced it) nothing can ask for the entry again. Such
+entries are dropped after the next render, with what the device keeps of the image.
+Before 2026-11-18 they stayed until newer entries of their own stage pushed them
+out: a 61-megapixel photo's Texture detail (526 MB) outlived it for as long as the
+photos opened next had no Texture, and each pane's last frame held the photo it
+showed (1.4 GB of that photo, its decode and recovered copy).
 
 Measured as above, but as the best of three interleaved runs of the before and after
 builds, because other work was loading the machine (load average about 30 on 10
@@ -191,13 +220,13 @@ slider dominated:
 | Per render | Before | After |
 | --- | ---: | ---: |
 | Contrast pivot, measured on the CPU | 88 ms | kept with the measures, by Dehaze |
-| Shadows/Highlights map base on the CPU | 65 ms | kept by Exposure; the copy's camera colour kept |
+| Shadows/Highlights map base on the CPU | 65 ms | kept by Exposure; the copy's camera color kept |
 | Develop inputs created and uploaded (mostly the map's grids) | 25 ms | grids kept on the device |
 | Histogram with global atomics | about 20 ms | counted per workgroup, 64 × 64 tiles |
 
-The develop pass is also compiled for the features a render uses (masks, colour
+The develop pass is also compiled for the features a render uses (masks, color
 stages, the map, Dehaze: about 7,500 instructions became 2,600 without masks and
-colour), and keeps each sample set's camera colour (white balance, the profile's
+color), and keeps each sample set's camera color (white balance, the profile's
 matrix and HueSatMap, calibration), which no Basic slider nor Exposure changes, from
 the second render with the same settings. A hardware test checks that a warm
 renderer presents the frames of a fresh one across these edits.
@@ -272,7 +301,7 @@ by the full-resolution local-tone blurs on the CPU (see the next section).
 
 The render worker used to read every GPU result back with a blocking wait, sharpen
 and apply grain and vignettes on the CPU, convert to 8 bits, apply the monitor
-profile with a new colour transform, draw the clipping overlay and compute the
+profile with a new color transform, draw the clipping overlay and compute the
 histogram; the UI thread then built an egui image, reduced it for the Navigator and
 uploaded it again. The GPU stage now runs on eframe's own wgpu device, and
 `gpu/present.wgsl` finishes the developed pixels on the device into a texture the
@@ -418,9 +447,14 @@ cache (`crates/rawmakase-decode/src/decode_cache.rs`), together with the pixels 
 restored without recomputing it. The loader recovers highlights itself before
 announcing the full image, which the first render would otherwise do. A later open
 of the same photo reads the cache and skips both the half-size and the full decode.
-After a photo opens, the loader develops the next and previous photos of the folder
+After a photo opens, the loader develops its neighbour in the direction of travel
 into the cache on a two-thread pool, leaving the other cores to rendering; opening
-another photo cancels the prefetch. A JPEG, PNG or TIFF neighbour is never cached:
+another photo cancels the prefetch. The prefetch starts once the photo's first
+full-size render is done (the app holds it until then, `worker::NeighbourPrefetch`):
+started as the full-size image arrived, as it was before 2026-11-18, the
+neighbour's decode ran beside that render's noise reduction, the two largest
+bursts of memory of an open at once
+([measurements](records/preview-performance-measurements.md#memory-while-a-photo-opens--2026-11-18)). A JPEG, PNG or TIFF neighbour is never cached:
 the prefetch opens it into memory instead, and the next load takes it if it is that
 file, unchanged in size and modification time, and drops it otherwise.
 
@@ -456,13 +490,113 @@ Through the real loader, in a folder of three X100F photos: the first open showe
 the half-size image at 166 ms and the full image at 884 ms; reopening it showed the
 full image at 140 ms, and the two prefetched neighbours opened in 190 and 300 ms.
 
-## Decoder speed — 2026-10-18
+## One buffer for a decode and its recovered image
 
-RAWmakase's own decoders against LibRaw, measured at the switch to them on 45
-dataset files (three per format), the median of RAWmakase's time over LibRaw's:
-0.79 to open and decode, 0.80 to open and develop at full and half size. No
-format is slower beyond noise; the largest gains are compressed RAF (0.25),
-IIQ and 3FR (0.45) and PEF (0.53).
+A decoded photo used to hold its pixels twice: as decoded, and with highlights
+recovered (`CameraImage::recovered`), 12 bytes a pixel each. That is 277 MB twice for
+a 24-megapixel photo and 698 MB twice for a 61-megapixel one, for the photo open in
+Develop, the neighbour being prefetched, each export and each Library preview
+rendered from a full-size decode. Recovery changes few pixels: 0% to 25% over nine
+cached decodes, 3% in the median, and none of a rendered file (JPEG, TIFF…), whose
+recovered image is the file as it is.
+
+Since 2026-11-18 the two images hold one buffer between them
+(`camera_data::Pixels`, #1173). The buffer is the recovered image's. The decode
+keeps its own value only for each pixel recovery changed (12 bytes), with one bit a
+pixel that says which those are and a count per 64 pixels that finds a value without
+a search (0.25 bytes a pixel together). A rendered file and its recovered image, and
+a RAW recovery changed nowhere, are the same buffer outright.
+
+The buffer is the recovered image's because that is the one read whole and fast:
+the pyramid's first level, the input of noise reduction and retouching, the image
+the device keeps and every sample of a render come from it, as one slice. The
+decode's own values are read less often, but they are read, long after recovery:
+Auto white balance, the Tone Curve's histogram, mask and HDR previews (each reduces
+the decode, then recovers the reduced copy), Upright's analysis, Auto black & white,
+AI Denoise's assembly, Auto CA's measurement, the decode cache's store and the
+camera-input stage. So the decode can't be dropped, and three simpler designs
+were set aside:
+
+- **Share the buffer only when recovery changed nothing.** It covers rendered files
+  and one RAW in nine of those measured.
+- **Keep the decode whole and the recovered image as its changes.** Every render
+  would then read each pixel through the list of changes.
+- **Keep the recovered image and let its pixels stand for the decode's.** Each
+  reader above would silently measure other pixels; nothing in a type says which
+  image a reader means.
+
+The decode still reads as any image does, so no reader can get the wrong pixels.
+One pixel (`pixels[i]`) or a range (`Pixels::range`, a row at a time) is read where
+it is kept and costs no copy; every reader listed above does one or the other. Auto
+CA's measurement takes the whole decode as a range, which is a copy for the
+measurement alone. Reading a decode as one slice (`&pixels[..]`, `iter()`) is still
+right: it copies the whole image out the first time and keeps the copy, which spends
+the memory again. New code that reads a whole decode should use `range` or an index.
+
+The pair is made where a decode is owned, before it is shared:
+
+- `develop::quality::with_recovered` recovers in the decode's own buffer. Recovery is
+  each pixel's own, so the pixels are those a second buffer would hold, bit for bit
+  (tested). The loader's full-size decode, the prefetch, Reference View, exports
+  and the Library previews built from a full-size decode (`export::job::decode_full`)
+  go through it, so decoding no longer allocates the second buffer at all.
+- The decode cache loads an entry as a pair. Its format is unchanged: the pixels as
+  decoded, then the changed pixels' recovered values.
+- A rendered file opens with pixels its recovered image shares (`Pixels::share`).
+
+A decode that is only borrowed when it is first rendered is recovered into a second
+buffer as before: the half-size image shown while the full size decodes, a Library
+preview's half-size decode, the full-size decode of a Library preview with AI
+Denoise, the full-size decode batch Sync measures on, and the `render` command's.
+They are small or short-lived; each could use `with_recovered` too.
+
+`CameraImage::recovered` is the same `Arc` for a decode as before, so what is keyed
+by it (the pyramid's source, the retouch cache, the stage cache and the device's
+image) is unchanged.
+
+Measured on an M1 Pro (32 GB, macOS 27.2), release builds: one photo open at Fit in
+Develop with default settings, the app launched for that photo alone, live heap from
+`heap` once work had gone quiet. Each photo went from three full-size buffers (the
+decode, its recovered image, its noise-reduced image) to two and its changed pixels.
+
+| Photo | Pixels recovery changed | Decoded, before | after | From the cache, before | after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 61 MP ARW | 28.3% | 2,367 MB | 1,916 MB | 2,437 MB | 1,991 MB |
+| 44 MP CR3 | 0.15% | 1,723 MB | 1,222 MB | 1,723 MB | 1,222 MB |
+| 33 MP ARW | 4.3% | 1,316 MB | 965 MB | 1,316 MB | 964 MB |
+| 29 MP DNG | 4.2% | 1,150 MB | 835 MB | 1,179 MB | 863 MB |
+| 24 MP CR2 | 10.5% | 1,232 MB | 992 MB | 1,244 MB | 1,004 MB |
+| 24 MP CR3 | 0.07% | 930 MB | 660 MB | 952 MB | 684 MB |
+| 24 MP JPEG | none | 664 MB | 386 MB | 661 MB | 386 MB |
+
+The 61-megapixel photo's 17 million changed pixels take 197 MB; the block that held
+them was 233 MB in these runs.
+
+Exports of the seven photos (16-bit ProPhoto TIFF, full size, with Highlights −100,
+Shadows +60 and Exposure +0.7) hold the same samples from both builds, decoded and
+from the decode cache.
+
+Times, on the same machine while other work loaded it (load average about 150, so
+steps this change does not touch moved by a third either way between builds):
+opening from the decode cache took 104 ms before and 63 ms after for the
+61-megapixel photo, 45 and 41 ms for the 24-megapixel CR2 (the best of 15 interleaved
+runs of `preview_benchmark`); the first Fit after opening showed no difference
+beyond that noise. Recovering in the decode's own buffer against into a second one,
+the best of 12 runs in one process: 416 against 354 ms for the 61-megapixel photo,
+88 against 102 ms for the 24-megapixel CR2 and 80 against 52 ms for the 33-megapixel
+one, with medians within 25 ms of each other for all three. Where recovery changes
+much of a photo it now keeps what the changed pixels were, which the second buffer
+did not need.
+
+## Library edited previews
+
+The Library's 640-pixel edited previews render with `develop::render_fitted`,
+Develop's Fit path from the resolution pyramid, on the CPU; the GPU added too little
+to share Develop's device for. Previews cached by an earlier renderer are keyed by
+`EditSource::preview_tag` and made again. Full pace renders one photo per 4 GB of
+memory side by side (`platform::memory`): two on an 8 GB computer, four from 16 GB.
+The measurements behind these choices are in the
+[record](records/preview-performance-measurements.md#library-edited-previews--2026-10-29).
 
 ## Stored Standard previews — 2026-10-08
 
@@ -488,6 +622,9 @@ the stored preview scaled to the Fit and the live Fit, in 8-bit sRGB on a 0–1 
 | Handoff difference, half-size build | 0.0038 | 0.0173 |
 | Handoff difference, full-decode build | 0.0036 | 0.0164 |
 
+These were measured before half-size builds sharpened, grained and reduced noise at
+their photo's scale (2026-11-07), and have not been measured again since.
+
 The stored preview is therefore on screen within about 20 ms on both cameras,
 against 0.3–2 s for the first render. On the A7CR it also arrives well before the
 embedded JPEG, which is full size and is resized before it shows. The handoff
@@ -504,65 +641,34 @@ measurably slow the first live Fit: from the decode cache, 330–343 ms against
 on the A7CR, within the run-to-run spread on this loaded machine. Builds are
 therefore not paused while Develop loads or renders.
 
-## 1:1 previews — 2026-10-08
+## The camera's smaller preview first — 2026-11-30
 
-Issue #213 left open what 1:1 previews should be used for: zooming an offline photo
-to 100% in the Loupe, or standing in at 100% while the full-resolution image or
-region is not ready yet. Measured with `examples/preview_benchmark` on the X100F
-file above (same machine and load), once the full-resolution image is in memory a
-100% region is presented in 24 ms (73 ms with Shadows, Highlights and Clarity), and
-the reduced region shown while a slider moves in 5–55 ms. What a 100% view waits
-for is therefore the full-size image itself: 45–80 ms from the decode cache, or
-0.36 s (X100F) and 1.4 s (A7CR) for a decode, the same wait as the first Fit, which
-the Standard preview already covers. A 1:1 stand-in would save at most that decode,
-only when zooming in within the first second of opening a photo, for tens of
-megabytes per photo; the benchmark's A7CR run stopped at an unrelated Fit-against-
-export check, so its region times are not recorded here.
+Without a stored preview, Develop's placeholder is the camera's largest
+preview within 2560 pixels. Where that is a full-size JPEG, getting it on screen
+costs its decode and, more, its shrinking: on an EOS R5's 8192 × 5464 JPEG, 46 ms
+to decode and 174–197 ms to shrink with `image`'s Triangle filter (fastest of
+7–11 runs in each of four sessions; Apple M4 Pro, load average 40–100 on 14
+cores). `zune-jpeg`, the JPEG decoder `image` uses, has no reduced-scale
+(DCT-scaled) decode to skip most of both, so the loader first shows the smallest
+preview that reaches 1280 pixels when it isn't the largest
+(`raw::smaller_thumbnail_within`), then the largest as before.
 
-So 1:1 previews ship for the offline Loupe only, stored as rows of the preview cache
-like Standard previews (one store, one staleness check, one budget, nothing left on
-disk when a row goes), with Lightroom's automatic discard; see [catalogs](catalogs.md).
+The calls `stand_in_benchmark`'s first lines time, fastest of 24 runs of each
+on the same machine:
 
-## GPU finishing measurements — 2026-09-26
+| | Smaller preview first | Largest within 2560 px |
+| --- | ---: | ---: |
+| Canon EOS R5, landscape | 2.3 ms, 1620 × 1080 | 226 ms |
+| Canon EOS R5, portrait | 4.6 ms, 1080 × 1620 | 259 ms |
+| Sony A7 IV, portrait | 4.4 ms, 1080 × 1616 | 158 ms |
+| Nikon D800 | 7.2 ms, 1632 × 1080 | 158 ms |
+| Leica Q2 DNG | 2.9 ms, 1620 × 1080 | 203 ms |
+| Fujifilm X-T30 | none (no preview between 1280 px and the largest) | 112 ms |
 
-Release build on Apple M1 Pro, private Fujifilm X100F RAW (6032×4032), installed
-Adobe Standard DCP, 1600-pixel final fit. Each number is the median of three
-exposure changes after one warm-up. Decoding, first highlight recovery, GPU device
-initialization, the worker's 150 ms refinement debounce and UI presentation are
-outside these timings. GPU timings include uploads, processing and readback.
-These are renderer measurements, not end-to-end slider latency or a broad camera
-benchmark. No source RAW, edit or export file was changed by the benchmark.
-
-| Render | Before | After | Change |
-| --- | ---: | ---: | ---: |
-| Interactive draft | 134.4 ms | 49.2 ms | 63% less time |
-| Full-quality fit, neutral local controls | 2713.7 ms | 1800.8 ms | 34% less time |
-| Full-quality fit, local tone adjustments | 3518.3 ms | 2455.6 ms | 30% less time |
-
-The draft comparison intentionally includes the reduction from 1600 to 1024
-pixels; it is a responsiveness/temporary-detail tradeoff. Final-quality sizes and
-processing remain the same. Local adjustments in this benchmark are shadows
-+0.4, highlights −0.3 and clarity +0.2.
-
-For the current code alone, CPU versus GPU quality-fit medians were 2473.0 versus
-1800.8 ms with neutral local controls and 2906.2 versus 2455.6 ms with local tones.
-The rest of the improvement comes from CPU work: parallel column processing in
-local-tone blurs and skipping hue calculations for inactive color controls.
-Exposure gain is prepared once per recipe rather than calculated per pixel.
-
-Maximum CPU/GPU channel differences on the final benchmark images were
-0.00000036 (neutral local controls) and 0.00000030 (local tones), in normalized
-float RGB. GPU tests enforce a 0.00002 tolerance and cover different sharpening
-radii, image edges, one-pixel dimensions, resizing, repeated buffer reuse, rotated
-crops, regions, spatial effects, cancellation and fallback. The neutral-color CPU
-fast path is also checked against its general processing path.
-
-Full-quality rendering still takes seconds on this photograph. The GPU work does
-not accelerate RAW decoding or the complete color pipeline. High-resolution
-color processing, local effects and memory transfers remain targets for future
-profiling. Cancellation now interrupts recovery, local-tone and sharpening CPU
-work; an already-submitted GPU command must finish, after which a stale result is
-discarded. The interactive draft remains an approximation of the final render.
+Scaled to the placeholder's size, the smaller preview differs from it by 0.003–0.007
+on average (8-bit sRGB, 0–1 scale; 0.014 on a Q2 photo of fine, bright detail),
+with the same frame and orientation. Opening a photo takes the smaller preview's
+few milliseconds longer before its decode starts.
 
 ## Reproduce
 

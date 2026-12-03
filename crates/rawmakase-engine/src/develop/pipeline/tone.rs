@@ -4,13 +4,25 @@ use super::*;
 pub(super) struct CurveSet {
     /// Where the stage stops.
     pub(super) output: PixelOutput,
+    /// The color space the finished pixels are encoded in: sRGB but for an export
+    /// in another space.
+    pub(super) space: crate::color::OutputSpace,
     pub(super) exposure_gain: f32,
     /// Contrast as a measured Camera Raw curve.
-    pub(super) basic: Option<crate::develop::basic_tone::BasicTone>,
+    pub(super) basic: Option<crate::develop::tone_lut::ToneLut>,
     /// The Shadows/Highlights base level, built per image by `for_image`.
     pub(super) local: Option<crate::develop::local_tone::LocalToneMap>,
-    /// The measured color mixer, Saturation and Vibrance.
+    /// The measured color mixer (HSL on RAW SDR; HSL, Saturation and Vibrance on
+    /// rendered SDR and HDR masters).
     pub(super) mixer: Option<crate::develop::color_mixer::ColorMixer>,
+    /// RAW SDR Saturation amount applied in linear ProPhoto RGB before the profile's
+    /// look tables and tone curve (`color_mixer::apply_raw_saturation`); 0 for rendered
+    /// files and HDR masters.
+    pub(super) raw_saturation: f32,
+    /// RAW SDR Vibrance lookup applied in linear ProPhoto RGB after the profile's look
+    /// tables and before its tone curve (`color_mixer::RawVibrance`); `None` for
+    /// rendered files, HDR masters and Vibrance 0.
+    pub(super) raw_vibrance: Option<crate::develop::color_mixer::RawVibrance>,
     /// The black & white mix's grid (`black_white::gray_grid`), for black & white
     /// renders.
     pub(crate) gray_grid: Option<Vec<[f32; 3]>>,
@@ -25,13 +37,372 @@ pub(super) struct CurveSet {
     /// What Contrast follows of the photo, for the global slider and the masks'.
     pub(super) photo: crate::develop::basic_tone::PhotoTone,
     /// The measured parametric curve, when a region is set.
-    pub(super) parametric: Option<crate::develop::parametric::ParametricCurve>,
-    pub(super) master: CurveLut,
+    pub(super) parametric: Option<crate::develop::tone_lut::ToneLut>,
+    /// The master point curve, when it is not the identity.
+    pub(super) master: Option<CurveLut>,
+    /// Each channel's curve: the user's, then in SDR the look's ([`channel_curves`]).
     pub(super) channels: [CurveLut; 3],
     /// What the scene tone stage measured of the photo.
     pub(crate) measures: crate::develop::scene_tone::PhotoMeasures,
     /// The scene tone stage (S3) for these measures.
     pub(super) scene: crate::develop::scene_tone::SceneTone,
+    /// An HDR render's profile stage and limit; `None` renders SDR.
+    pub(super) hdr: Option<HdrFinish>,
+    /// The SDR rendition's sliders, on an HDR edit's SDR rendition.
+    pub(super) sdr_rendition: Option<crate::develop::sdr_rendition::SdrRenditionTone>,
+    /// Apply S4's profile tone curve with PV2012's hue-ratio-preserving operator
+    /// (`CameraProfile::finish_rendered`), enabled for SDR renders of rendered files
+    /// (`is_rendered() && hdr.is_none()`).
+    pub(super) rendered_tone: bool,
+    /// A converted negative's print rendition ([`crate::develop::negative::renders_as_print`]):
+    /// the profile stage leaves out the profile's tone curve (without a profile, the
+    /// default shoulder), and Auto tone's ramp its black. The scene tone stage's part
+    /// is in [`Self::scene`].
+    pub(super) print: bool,
+}
+/// How an HDR render finishes after the scene tone stage: the profile's tables and
+/// curve, and its look's, unclipped ([`crate::camera_profiles::CameraProfile::finish_hdr`]),
+/// then Contrast ([`crate::develop::basic_tone::HdrContrast`]), the tone curves
+/// ([`HdrCurves`]), the color mixer, Saturation and Vibrance ([`CurveSet::mixer`]),
+/// color grading (`ColorGrade::apply_hdr`) and the black & white mix
+/// ([`CurveSet::gray_grid`]) as SDR renders apply them, above white too
+/// (docs/hdr.md#the-color-stage). The color stage's other controls are not
+/// rendered: an HDR edit that uses them does not validate (`model::hdr::check_recipe`).
+pub(super) struct HdrFinish {
+    tone: crate::camera_profiles::hdr_tone::HdrTone,
+    look: Option<crate::camera_profiles::hdr_look::LookTone>,
+    /// Contrast at the photo's pivot, set once the pivot is measured.
+    contrast: Option<crate::develop::basic_tone::HdrContrast>,
+    /// `None` when every curve is the identity, so the master is the profile's.
+    curves: Option<HdrCurves>,
+}
+/// The user's tone curves as they render in HDR (`color::hdr_curve`): Levels, the
+/// parametric curve, the master point curve, then each channel's point curve, as in
+/// SDR, and after it the look's channel curve.
+struct HdrCurves {
+    /// Black point, white point and midtone, when they are not the default.
+    levels: Option<[f32; 3]>,
+    parametric: Option<crate::develop::tone_lut::ToneLut>,
+    master: Option<crate::color::hdr_curve::HdrPointCurve>,
+    /// Red, green and blue's own curves, each when it is not the identity; when none
+    /// is, `None`.
+    channels: Option<[Option<crate::color::hdr_curve::HdrPointCurve>; 3]>,
+    /// Refine Saturation (0 to 1) on the master curve.
+    refine: f32,
+    /// The look's Red, Green and Blue curves (its `channels`, on
+    /// [`crate::camera_profiles::CameraProfile::enhanced`]), after the user's, each
+    /// with its HDR rule when it isn't the identity.
+    look: Option<LookChannels>,
+}
+/// A look's channel curves in HDR: each curve's samples (sRGB-encoded, 0–1), and its
+/// [`crate::camera_profiles::hdr_look::LookTone`] when it isn't the identity.
+struct LookChannels {
+    curves: Box<[CurveLut; 3]>,
+    tones: [Option<crate::camera_profiles::hdr_look::LookTone>; 3],
+}
+impl LookChannels {
+    fn new(r: &Recipe) -> Option<Self> {
+        use crate::camera_profiles::hdr_look::LookTone;
+        let curves = r.profile.as_ref()?.enhanced.as_ref()?.channels()?;
+        Some(Self {
+            tones: curves
+                .each_ref()
+                .map(|c| (!c.is_identity()).then(|| LookTone::of(c))),
+            curves: Box::new(curves.clone()),
+        })
+    }
+    /// Linear ProPhoto RGB (1 = graphics white, not negative) through the curves.
+    fn apply(&self, p: [f32; 3]) -> [f32; 3] {
+        use crate::camera_profiles::hdr_look::{decode, encode};
+        std::array::from_fn(|c| match &self.tones[c] {
+            Some(tone) => decode(tone.evaluate(&self.curves[c], encode(p[c]))),
+            None => p[c],
+        })
+    }
+}
+impl HdrCurves {
+    fn new(r: &Recipe) -> Option<Self> {
+        use crate::color::hdr_curve::HdrPointCurve;
+        let parametric = parametric_curve(r);
+        let levels = [r.black_point, r.white_point, r.midtone];
+        let levels = (levels != [0., 1., 1.]).then_some(levels);
+        // A channel curve that renders as the identity (`hdr_curve::renders_identity`,
+        // also one on the diagonal that ends left of white) leaves its channel alone.
+        use crate::color::hdr_curve::renders_identity;
+        let channels = (!r.effects.channels.iter().all(renders_identity)).then(|| {
+            r.effects
+                .channels
+                .each_ref()
+                .map(|c| (!renders_identity(c)).then(|| HdrPointCurve::new(c)))
+        });
+        let master = (!renders_identity(&r.curve)).then(|| HdrPointCurve::new(&r.curve));
+        let look = LookChannels::new(r);
+        if levels.is_none()
+            && parametric.is_none()
+            && master.is_none()
+            && channels.is_none()
+            && look.is_none()
+        {
+            return None;
+        }
+        Some(Self {
+            levels,
+            parametric,
+            master,
+            channels,
+            refine: r.curve_saturation,
+            look,
+        })
+    }
+    /// Linear ProPhoto RGB (1 = graphics white, not negative) through the curves.
+    fn apply(&self, pro: [f32; 3]) -> [f32; 3] {
+        use crate::color::hdr_curve::{CEILING, channel, decode, encode, levels, parametric};
+        let p = pro.map(encode);
+        let p = match self.levels {
+            Some([black, white, midtone]) => p.map(|e| levels(e, black, white, midtone)),
+            None => p,
+        };
+        let p = match &self.parametric {
+            Some(curve) => rgb_tone(p, |e| parametric(e, |x| curve.eval(x))),
+            None => p,
+        };
+        let p = match &self.master {
+            Some(curve) => {
+                crate::color::hdr_curve::apply_master(p, |e| curve.evaluate(e), self.refine)
+            }
+            None => p,
+        };
+        // An identity channel curve leaves its channel as the master curve renders it.
+        let channels = self.channels.as_ref();
+        let p = std::array::from_fn(|c| match channels.and_then(|curves| curves[c].as_ref()) {
+            Some(curve) => channel(curve, p[c]),
+            None => decode(p[c]).min(CEILING),
+        });
+        match &self.look {
+            Some(look) => look.apply(p),
+            None => p,
+        }
+    }
+}
+/// A mask's Hue and Saturation `d` on an HDR master's linear display RGB (1 = graphics
+/// white): positive Saturation keeping the color's value (`local::saturate_hdr`),
+/// negative Saturation toward the color's HSL lightness (`local::desaturate_hdr`, on
+/// the light clipped at 0), then Hue on Oklab of the light clipped at 0. Without them
+/// nothing is clipped, so a color outside the display gamut keeps its value and hue.
+fn local_color_hdr(d: &LocalDelta, rgb: [f32; 3]) -> [f32; 3] {
+    let saturation = d[slot::SATURATION];
+    let rgb = if saturation > 0. {
+        mul(
+            crate::camera_profiles::PRO_TO_RGB,
+            local::saturate_hdr(d, mul(crate::camera_profiles::RGB_TO_PRO, rgb)),
+        )
+    } else if saturation < 0. {
+        let pro = mul(crate::camera_profiles::RGB_TO_PRO, rgb).map(|v| v.max(0.));
+        mul(
+            crate::camera_profiles::PRO_TO_RGB,
+            local::desaturate_hdr(d, pro),
+        )
+    } else {
+        rgb
+    };
+    let mut rest = *d;
+    rest[slot::SATURATION] = 0.;
+    if rest[slot::HUE] == 0. && rest[slot::SATURATION] == 0. {
+        return rgb;
+    }
+    lab_to_srgb(local::hue_saturation(
+        &rest,
+        srgb_to_lab(rgb.map(|v| v.max(0.))),
+    ))
+}
+/// Point Color on an HDR master's linear display RGB (1 = graphics white). Camera Raw
+/// 18.7 applies its swatches to each channel taken into color grading's HDR domain
+/// (`color_grade_curves::to_hdr_domain`, 16 times white at 1) and back, where they
+/// clip at 1 as SDR's clip at white (docs/hdr.md#point-color). A pixel brighter than 16
+/// is taken with its brightest channel at 16 and scaled back.
+fn point_colors_hdr(p: &crate::develop::point_color::PointColors, rgb: [f32; 3]) -> [f32; 3] {
+    use crate::develop::color_grade_curves::{HDR_TOP, from_hdr_domain, to_hdr_domain};
+    let pro = mul(crate::camera_profiles::RGB_TO_PRO, rgb);
+    let k = pro.into_iter().fold(HDR_TOP, f32::max) / HDR_TOP;
+    let u = pro.map(|v| if v > 0. { to_hdr_domain(v / k) } else { v / k });
+    let out = p.render_prophoto(u).color;
+    let pro = out.map(|u| {
+        if u > 0. {
+            from_hdr_domain(u.min(1.)) * k
+        } else {
+            u * k
+        }
+    });
+    mul(crate::camera_profiles::PRO_TO_RGB, pro)
+}
+/// What the HDR master of `r` renders a neutral of scene value `x` as (linear
+/// ProPhoto entering the scene tone stage, after Exposure), as its luminance: the scene
+/// tone stage's global curves, its toe and its Whites and Blacks, then the profile, its
+/// look, Contrast, the tone curves and the color stage, without local adjustments (the
+/// curves are the render's own, [`CurveSet::for_image`], so Shadows' black shift is
+/// in them). That is the HDR response Highlight Priority's vignette exposes through
+/// (docs/hdr.md#vignette-and-grain). `None` when `r` renders no master.
+pub(crate) fn hdr_neutral_response(im: Source, r: &Recipe) -> Option<impl Fn(f32) -> f32> {
+    let camera = camera_stage(&im.image.metadata, r);
+    let lut = CurveSet::for_image(im, r, camera, false);
+    lut.hdr.as_ref()?;
+    Some(move |x: f32| {
+        let scene = lut.scene.apply([x.max(0.); 3], [0.5, 0.5], 1., None);
+        let hdr = lut.hdr.as_ref().expect("checked above");
+        crate::develop::scene_tone::luminance(hdr.finish(scene, r, &lut, None))
+    })
+}
+/// DNG RGBTone with `curve`: it maps the largest and smallest channel, and the middle
+/// one keeps its relative position, as the SDR curves apply.
+fn rgb_tone(p: [f32; 3], curve: impl Fn(f32) -> f32) -> [f32; 3] {
+    let lo = p.into_iter().fold(f32::INFINITY, f32::min);
+    let hi = p.into_iter().fold(0f32, f32::max);
+    let (a, b) = (curve(lo), curve(hi));
+    if hi - lo > 1e-8 {
+        p.map(|v| a + (b - a) * (v - lo) / (hi - lo))
+    } else {
+        [b; 3]
+    }
+}
+/// What the GPU port's HDR master reads of [`HdrFinish`] past the profile: Contrast's
+/// table, output at its top and slope beyond; and, with tone curves, whether Levels
+/// apply and where the master curve's extension starts, its value there and slope
+/// beyond ([`crate::color::hdr_curve::HdrPointCurve::extension`]), and each channel
+/// curve's that is not the identity, when any is not.
+/// The GPU parameters for [`HdrCurves`]: whether Levels apply and, when the master point
+/// curve is not the identity, its extension and hold flag.
+pub(crate) struct HdrCurvesGpu {
+    pub(crate) levels: bool,
+    pub(crate) master: Option<([f32; 3], bool)>,
+}
+
+pub(crate) struct HdrFinishGpu<'a> {
+    pub(crate) contrast: Option<(&'a [f32], f32, f32)>,
+    pub(crate) curves: Option<HdrCurvesGpu>,
+    pub(crate) channels: Option<[Option<[f32; 3]>; 3]>,
+    /// The look's channel curves, after the user's: their samples and HDR rules.
+    pub(crate) look: Option<(
+        &'a [CurveLut; 3],
+        [Option<crate::camera_profiles::hdr_look::LookTone>; 3],
+    )>,
+}
+impl HdrFinish {
+    pub(super) fn gpu(&self) -> HdrFinishGpu<'_> {
+        HdrFinishGpu {
+            contrast: self.contrast.as_ref().map(|c| c.gpu()),
+            curves: self.curves.as_ref().map(|c| HdrCurvesGpu {
+                levels: c.levels.is_some(),
+                master: c.master.as_ref().map(|m| (m.extension(), m.holds())),
+            }),
+            channels: self
+                .curves
+                .as_ref()
+                .and_then(|c| c.channels.as_ref())
+                .map(|curves| curves.each_ref().map(|c| c.as_ref().map(|c| c.extension()))),
+            look: self
+                .curves
+                .as_ref()
+                .and_then(|c| c.look.as_ref())
+                .map(|l| (l.curves.as_ref(), l.tones)),
+        }
+    }
+}
+impl HdrFinish {
+    /// For a recipe with HDR on and a profile whose curve renders in HDR.
+    pub(super) fn new(r: &Recipe) -> Option<Self> {
+        if !r.hdr.is_active() {
+            return None;
+        }
+        let profile = r.profile.as_ref()?;
+        Some(Self {
+            tone: profile.hdr_tone().ok()?,
+            look: profile.hdr_look(),
+            contrast: None,
+            curves: HdrCurves::new(r),
+        })
+    }
+    /// Linear ProPhoto RGB from the scene tone stage to the HDR master before its
+    /// limit: linear ProPhoto RGB, 1 = graphics white, not negative.
+    /// A mask's Contrast, Hue and Saturation (`local`) apply where SDR's do.
+    pub(super) fn finish(
+        &self,
+        scene: [f32; 3],
+        r: &Recipe,
+        lut: &CurveSet,
+        local: Option<&LocalDelta>,
+    ) -> [f32; 3] {
+        let rgb = match &r.profile {
+            Some(profile) => profile.finish_hdr(scene, &self.tone, self.look.as_ref()),
+            None => mul(crate::camera_profiles::PRO_TO_RGB, scene),
+        };
+        let pro = mul(crate::camera_profiles::RGB_TO_PRO, rgb);
+        // Contrast follows the profile and its look, as in SDR's color stage, and the
+        // curves follow Contrast, as SDR's `curve_input` applies them.
+        let pro = match &self.contrast {
+            Some(contrast) => contrast.apply(pro.map(|v| v.max(0.))),
+            None => pro,
+        }
+        .map(|v| v.max(0.));
+        // A mask's Contrast follows the global one, before the curves, as SDR's
+        // `curve_input` applies it.
+        let pro = match local {
+            Some(d) if local::uses(d, &local::TONE_SLOTS) => local::tone_hdr(d, pro, &lut.photo),
+            _ => pro,
+        };
+        let pro = self.curves.as_ref().map_or(pro, |c| c.apply(pro));
+        let local_color = local.filter(|d| local::uses(d, &[slot::HUE, slot::SATURATION]));
+        // The color mixer and the black & white mix follow Contrast and the tone
+        // curves, as in SDR's color stage.
+        if lut.mixer.is_none()
+            && lut.point_colors.is_none()
+            && lut.rgb_table.is_none()
+            && lut.grade.is_none()
+            && lut.gray_grid.is_none()
+            && local_color.is_none()
+        {
+            // The limit applies once, after sharpening and resizing (`render_hdr`).
+            return pro;
+        }
+        let rgb = mul(crate::camera_profiles::PRO_TO_RGB, pro);
+        // Band Luminance fades by the scene's level, before the profile's curve.
+        let rgb = lut
+            .mixer
+            .as_ref()
+            .map_or(rgb, |m| m.apply_at(rgb, Some(scene)));
+        // Point Color follows the mixer, as in SDR.
+        let rgb = lut
+            .point_colors
+            .as_ref()
+            .map_or(rgb, |p| point_colors_hdr(p, rgb));
+        let toning = |rgb: [f32; 3]| {
+            // A look's RGB table follows the mixer, as in SDR, on overrange-encoded
+            // values.
+            let rgb = lut.rgb_table.as_ref().map_or(rgb, |t| t.apply_hdr(rgb));
+            // Color grading follows the color mixer and a look's RGB table, as in SDR.
+            lut.grade.as_ref().map_or(rgb, |g| g.apply_hdr(rgb))
+        };
+        // A mask's Hue and Saturation follow grading, as in SDR, on the unclipped light:
+        // positive Saturation keeping the color's value (`local::saturate_hdr`) and
+        // negative Saturation toward its HSL lightness (`local::desaturate_hdr`), as
+        // Camera Raw 18.7's HDR render of them does at every brightness, and Hue on
+        // Oklab (docs/records/hdr-stage1-results.md#masks).
+        let local_color = |rgb| local_color.map_or(rgb, |d| local_color_hdr(d, rgb));
+        let rgb = match &lut.gray_grid {
+            // Black & white: the gray first, then a look's table and grading tone it, as
+            // in SDR (#1187). The gray's luminance is unclipped: SDR renders clip it at
+            // white.
+            Some(g) => {
+                let lookup = crate::develop::color_mixer::Lookup::Hdr(None, None);
+                toning([crate::develop::black_white::gray_in(g, local_color(rgb), lookup); 3])
+            }
+            None => local_color(toning(rgb)),
+        };
+        mul(crate::camera_profiles::RGB_TO_PRO, rgb).map(|v| v.max(0.))
+    }
+    #[cfg(test)]
+    pub(super) fn has_contrast(&self) -> bool {
+        self.contrast.is_some()
+    }
 }
 impl CurveSet {
     /// Curves plus the Shadows/Highlights map of this image (which also carries the
@@ -39,19 +410,28 @@ impl CurveSet {
     /// Highlights).
     pub(super) fn for_image(im: Source, r: &Recipe, camera: Camera, local_tone: bool) -> Self {
         let (mut lut, measured) = Self::measured(im, r, camera);
-        let small = measured_copy(im);
         let sliders = crate::develop::local_tone::Sliders::of(r);
+        let mr = measure_recipe(im, r);
+        let mut copy: Option<MeasuredCopy<'_>> = None;
+        // A rendered file's map is fitted to its white pinned at 1; a converted scan's
+        // white follows its highlights as a RAW's does ([`photo_measures`]), so its map
+        // is a RAW's too.
+        let map_rendered = lut.measures.rendered && im.image.metadata.hdr_source.is_none();
         // The base reads what the measures read, and Exposure.
         let base =
             crate::develop::local_tone::LocalToneMap::needed(sliders, local_tone).then(|| {
                 let scene = |color| {
                     crate::develop::scene_tone::luminance(exposure_stage(color, &lut, None))
                 };
-                let size = [small.width, small.height];
                 match &measured {
-                    // The copy's camera colour reads only what the measures read: kept
+                    // The copy's camera color reads only what the measures read: kept
                     // with them, so an Exposure change only exposes it.
                     Some(m) => m.map_base(r.exposure, || {
+                        let copy = copy.get_or_insert_with(|| MeasuredCopy::for_recipe(im, &mr));
+                        let small = &copy.image;
+                        let map_crop =
+                            copy.combined_crop(crate::develop::local_tone::active_crop_rect(small));
+                        let size = [small.width, small.height];
                         let colors = m.colors(|| {
                             small
                                 .pixels
@@ -61,10 +441,24 @@ impl CurveSet {
                         });
                         let lum = colors.par_iter().map(|c| scene(*c)).collect();
                         crate::develop::local_tone::MapBase::new(lum, size)
+                            .with_crop(map_crop)
+                            .with_rendered(map_rendered)
+                            .with_exposure(r.exposure)
                     }),
-                    None => Arc::new(crate::develop::local_tone::MapBase::of(&small, |p| {
-                        scene(scene_color(p, r, &lut, camera, None))
-                    })),
+                    None => {
+                        let copy = copy.get_or_insert_with(|| MeasuredCopy::for_recipe(im, &mr));
+                        let small = &copy.image;
+                        let map_crop =
+                            copy.combined_crop(crate::develop::local_tone::active_crop_rect(small));
+                        Arc::new(
+                            crate::develop::local_tone::MapBase::of(small, |p| {
+                                scene(scene_color(p, r, &lut, camera, None))
+                            })
+                            .with_crop(map_crop)
+                            .with_rendered(map_rendered)
+                            .with_exposure(r.exposure),
+                        )
+                    }
                 }
             });
         lut.local = base.as_ref().map(|base| {
@@ -75,41 +469,148 @@ impl CurveSet {
                 local_tone,
             )
         });
-        if (r.shadows > 0. || local_tone)
+        // The dark key moves only the default black, which a print hasn't.
+        let shift_dark = (r.shadows != 0. || local_tone) && !lut.print;
+        // A print's shoulder keys on the frame's highlights as found, as a photo's white
+        // point keys on its sensor's white: Highlights then darkens or lifts them.
+        let shift_white =
+            r.highlights != 0. && !r.hdr.is_active() && !lut.measures.rendered && !lut.print;
+        if (shift_dark || shift_white)
             && let (Some(map), Some(base)) = (&lut.local, &base)
         {
-            // The black response follows the median positive-Shadows gain. Masks
-            // select this response locally; an unmasked pixel keeps the global key.
+            let copy = copy.get_or_insert_with(|| MeasuredCopy::for_recipe(im, &mr));
+            let small = &copy.image;
+            let map_crop = copy.combined_crop(crate::develop::local_tone::active_crop_rect(small));
             let levels = base.lum();
-            let shift = |shadows: f32| {
-                if shadows <= 0. {
-                    return 0.;
-                }
-                let mut gains: Vec<f32> = levels
+            let sw = small.width as usize;
+            let mut adjusted = lut.measures;
+            let mut mask_keys = None;
+            if shift_dark {
+                // Camera Raw keys its default black on the photo's 0.1th percentile as
+                // Shadows leaves it, not as it finds it, so the per-channel black response
+                // follows the post-Shadows dark level for both positive and negative
+                // Shadows. Masks select this response locally; an unmasked pixel keeps
+                // the global key.
+                let active: Vec<usize> = match (map_crop, copy.mask.as_deref()) {
+                    (Some([x0, y0, x1, y1]), Some(mask)) => (y0..y1)
+                        .flat_map(|y| (x0..x1).map(move |x| y * sw + x).filter(|&i| mask[i]))
+                        .collect(),
+                    (Some([x0, y0, x1, y1]), None) => (y0..y1)
+                        .flat_map(|y| (x0..x1).map(move |x| y * sw + x))
+                        .collect(),
+                    (None, Some(mask)) => (0..levels.len()).filter(|&i| mask[i]).collect(),
+                    (None, None) => (0..levels.len()).collect(),
+                };
+                let q001 = |mut vals: Vec<f32>| {
+                    if vals.is_empty() {
+                        return 0.;
+                    }
+                    let k = ((vals.len() - 1) as f32 * 0.001) as usize;
+                    vals.select_nth_unstable_by(k, f32::total_cmp);
+                    vals[k]
+                };
+                let pre: Vec<f32> = active
+                    .iter()
+                    .map(|&i| crate::develop::local_tone::level(levels[i]))
+                    .collect();
+                let q_pre = q001(pre.clone());
+                let shift = |shadows: f32, highlights: f32| {
+                    if shadows == 0. {
+                        return 0.;
+                    }
+                    let post: Vec<f32> = active
+                        .par_iter()
+                        .zip(&pre)
+                        .map(|(&i, &l_pre)| {
+                            let y = levels[i];
+                            let x = ((i % sw) as f32 + 0.5) / map.scale[0] - 0.5;
+                            let yy = ((i / sw) as f32 + 0.5) / map.scale[1] - 0.5;
+                            // Divide out the highlights-only gain so the shift vanishes
+                            // continuously as shadows -> 0 while capturing both Shadows and
+                            // any Shadows+Highlights pair interaction when shadows != 0.
+                            let g = (map.gain_with(x, yy, y, [shadows, highlights, 0.])
+                                / map.gain_with(x, yy, y, [0., highlights, 0.]))
+                            .log2();
+                            l_pre + g
+                        })
+                        .collect();
+                    q001(post) - q_pre
+                };
+                adjusted.dark += shift(r.shadows, r.highlights);
+                // One row for each tenth of a mask's total Shadows, −100 to +100.
+                mask_keys = local_tone.then(|| {
+                    std::array::from_fn(|i| {
+                        lut.measures.dark_key(r.exposure)
+                            + shift((i as f32 - 10.) / 10., r.highlights)
+                    })
+                });
+            }
+            if shift_white {
+                // Camera Raw keys `GlobalTone`'s white point W* (and white3 top) on the
+                // photo's 128 px maximum as global Highlights leaves it, not as it finds
+                // it. Masked Highlights leaves the global white point untouched.
+                let make_camera = || as_shot_camera(small, r);
+                let camera = match &measured {
+                    Some(m) => m.as_shot(make_camera),
+                    None => Arc::new(make_camera()),
+                };
+                let divide_base =
+                    r.shadows != 0. || map.clarity.is_some() || map.clarity_pos.is_some();
+                let post_camera: Vec<[f32; 3]> = camera
                     .par_iter()
                     .enumerate()
-                    .map(|(i, y)| {
-                        let x = (i % small.width as usize) as f32 / map.scale[0];
-                        let yy = (i / small.width as usize) as f32 / map.scale[1];
-                        (map.gain_with(x, yy, *y, *y, [shadows, 0., 0.])
-                            / map.gain_with(x, yy, *y, *y, [0., 0., 0.]))
-                        .log2()
+                    .map(|(i, c)| {
+                        let y = levels[i];
+                        let x = ((i % sw) as f32 + 0.5) / map.scale[0] - 0.5;
+                        let yy = ((i / sw) as f32 + 0.5) / map.scale[1] - 0.5;
+                        // Divide out the Shadows-only (and Clarity) gain so post-Highlights
+                        // max stays continuous as highlights -> 0 while capturing any pair
+                        // interaction when both sliders are set.
+                        let g = if divide_base {
+                            map.gain_with(x, yy, y, [r.shadows, r.highlights, 0.])
+                                / map.gain_with(x, yy, y, [r.shadows, 0., 0.])
+                        } else {
+                            map.gain_with(x, yy, y, [0., r.highlights, 0.])
+                        };
+                        [c[0] * g, c[1] * g, c[2] * g]
                     })
                     .collect();
-                let k = (gains.len() - 1) / 2;
-                gains.select_nth_unstable_by(k, f32::total_cmp);
-                gains[k]
-            };
-            let mut adjusted = lut.measures;
-            adjusted.dark += shift(r.shadows);
-            let mask_keys = local_tone.then(|| {
-                std::array::from_fn(|i| lut.measures.dark_key(r.exposure) + shift(i as f32 / 10.))
-            });
+                let post_max = copy
+                    .box_reduce_active(&post_camera, crate::develop::scene_tone::MAX_EDGE)
+                    .into_iter()
+                    .flatten()
+                    .fold(f32::MIN_POSITIVE, f32::max);
+                adjusted.max = post_max.log2().min(adjusted.sensor_white);
+            }
             let haze = lut.scene.haze.take();
             lut.scene = crate::develop::scene_tone::SceneTone::new(r, &adjusted, haze);
             if let Some(keys) = mask_keys {
                 lut.scene.global.set_shadow_black(r.shadows, &keys);
             }
+        }
+        if let Some(path) = crate::develop::rule_dump::path() {
+            // Diagnostics, beside the rule's own (`local_tone_rule`): the white curve
+            // the rule's gains go through, as raw f32 pairs of scene value and output
+            // at sixteenth-stops from 2^-6 to 2^5. `scene-tone-rule.py` undoes it in
+            // the second ensemble's targets, also above the photo's top.
+            let bytes: Vec<u8> = (-96..=80)
+                .flat_map(|k| {
+                    let x = (k as f32 / 16.).exp2();
+                    [x, lut.scene.global.white_curve(x)]
+                })
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let _ = std::fs::write(format!("{path}.white"), bytes);
+            let measures: Vec<u8> = [
+                lut.measures.sensor_white,
+                lut.measures.max,
+                lut.measures.dark,
+                lut.measures.p99,
+            ]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+            let _ = std::fs::write(format!("{path}.measures"), measures);
         }
         lut
     }
@@ -119,14 +620,15 @@ impl CurveSet {
     pub(super) fn with_photo_measures(im: Source, r: &Recipe, camera: Camera) -> Self {
         Self::measured(im, r, camera).0
     }
-    /// As [`Self::with_photo_measures`], with the stage cache's entry for the measures
-    /// when there is one.
+    /// Curves with the scene tone stage for this image's measures, and Contrast at
+    /// its pivot when the recipe measures it, with the stage cache's entry for the
+    /// measures when there is one.
     fn measured(
         im: Source,
         r: &Recipe,
         camera: Camera,
     ) -> (Self, Option<Arc<crate::develop::scene_tone::Measured>>) {
-        let mut lut = Self::new(r);
+        let mut lut = Self::new_for(r, im.metadata.is_rendered());
         let (measures, haze, measured) = cached_photo_measures(im, r, camera);
         let dehazing = haze.as_ref().map(|haze| {
             crate::develop::scene_tone::Dehazing::new(
@@ -137,13 +639,21 @@ impl CurveSet {
         });
         lut.measure(measures, dehazing, r);
         if measures_contrast_pivot(r) {
-            // It reads what the measures read, and Dehaze.
-            let measure = || contrast_pivot(im, r, camera, &lut.measures, haze);
-            lut.photo.contrast_pivot = match &measured {
-                Some(m) => m.pivot(r.effects.dehaze, measure),
-                None => measure(),
+            lut.photo.contrast_pivot = if im.metadata.is_rendered() {
+                // Rendered files keep their Lightroom-calibrated post-profile pivot,
+                // which reads what the measures read, and Dehaze.
+                let measure = || contrast_pivot(im, r, camera, &lut.measures, haze);
+                match &measured {
+                    Some(m) => m.pivot(r.effects.dehaze, measure),
+                    None => measure(),
+                }
+            } else {
+                lut.measures.contrast_pivot
             };
             lut.basic = basic_tone(r, &lut.photo);
+            if let Some(hdr) = &mut lut.hdr {
+                hdr.contrast = crate::develop::basic_tone::HdrContrast::new(r.contrast, &lut.photo);
+            }
         }
         (lut, measured)
     }
@@ -159,16 +669,27 @@ impl CurveSet {
         self.scene = crate::develop::scene_tone::SceneTone::new(r, &measures, haze);
     }
     pub(super) fn new(r: &Recipe) -> Self {
+        Self::new_for(r, false)
+    }
+    fn new_for(r: &Recipe, is_rendered: bool) -> Self {
         let photo = crate::develop::basic_tone::PhotoTone {
             contrast_pivot: crate::develop::basic_tone::TYPICAL_PIVOT,
         };
+        let hdr = HdrFinish::new(r);
+        let raw_sdr = !is_rendered && !r.hdr.is_active();
+        let rendered_tone = is_rendered && hdr.is_none();
         Self {
             output: PixelOutput::Display,
+            space: crate::color::OutputSpace::Srgb,
             exposure_gain: 2f32.powf(r.exposure + r.camera_exposure),
             basic: basic_tone(r, &photo),
             local: None,
             photo,
-            mixer: crate::develop::color_mixer::ColorMixer::new(r),
+            mixer: crate::develop::color_mixer::ColorMixer::for_source(r, is_rendered),
+            raw_saturation: if raw_sdr { r.saturation } else { 0. },
+            raw_vibrance: raw_sdr
+                .then(|| crate::develop::color_mixer::RawVibrance::new(r.vibrance))
+                .flatten(),
             gray_grid: r
                 .effects
                 .monochrome
@@ -192,11 +713,37 @@ impl CurveSet {
                 r.effects.shadow_tint,
             ),
             parametric: parametric_curve(r),
-            master: CurveLut::new(&r.curve),
-            channels: std::array::from_fn(|c| CurveLut::new(&r.effects.channels[c])),
+            master: (!r.curve.is_identity()).then(|| CurveLut::new(&r.curve)),
+            channels: channel_curves(r, hdr.is_none()),
             measures: Default::default(),
             scene: crate::develop::scene_tone::SceneTone::new(r, &Default::default(), None),
+            hdr,
+            // Only an HDR edit's SDR rendition keeps them (`Recipe::resolved`).
+            sdr_rendition: (!r.hdr.enabled)
+                .then(|| crate::develop::sdr_rendition::SdrRenditionTone::new(&r.hdr.sdr))
+                .flatten(),
+            rendered_tone,
+            print: crate::develop::negative::renders_as_print(r),
         }
+    }
+}
+/// Each channel's curve: the user's, then, in SDR (`sdr`), the look's (its
+/// `channels`, on [`crate::camera_profiles::CameraProfile::enhanced`]), which Camera
+/// Raw 18.7 applies after the user's, as one table on sRGB-encoded ProPhoto RGB. An
+/// HDR master keeps the user's alone, which its curves extend above white, and applies
+/// the look's after them by their own rule ([`LookChannels`]).
+fn channel_curves(r: &Recipe, sdr: bool) -> [CurveLut; 3] {
+    let user = std::array::from_fn(|c| CurveLut::new(&r.effects.channels[c]));
+    let look = r
+        .profile
+        .as_ref()
+        .and_then(|p| p.enhanced.as_ref()?.channels())
+        .filter(|_| sdr);
+    match look {
+        Some(look) => std::array::from_fn(|c: usize| {
+            CurveLut::from_fn(|i| look[c].evaluate_as_look(user[c].values()[i]))
+        }),
+        None => user,
     }
 }
 /// The curve after the profile: Contrast. Whites, Blacks and Dehaze are the scene tone
@@ -204,8 +751,8 @@ impl CurveSet {
 fn basic_tone(
     r: &Recipe,
     photo: &crate::develop::basic_tone::PhotoTone,
-) -> Option<crate::develop::basic_tone::BasicTone> {
-    crate::develop::basic_tone::BasicTone::new(r.contrast, photo)
+) -> Option<crate::develop::tone_lut::ToneLut> {
+    crate::develop::basic_tone::contrast_curve(r.contrast, photo)
 }
 /// `photo_measures`, and `photo_haze` when the recipe removes haze
 /// (`scene_tone::needs_haze`), through the stage cache when the source has its
@@ -229,7 +776,14 @@ fn cached_photo_measures(
             None,
         );
     };
-    let key = crate::develop::stage_cache::MeasuresKey::new(copy, im.unretouched, r, camera);
+    let mr = measure_recipe(im, r);
+    let key = crate::develop::stage_cache::MeasuresKey::new(
+        copy,
+        im.unretouched,
+        im.signed_measured,
+        &mr,
+        camera,
+    );
     // Not locked while measuring, whose parallel work may run other renders' tasks.
     let cache = || {
         cache
@@ -271,40 +825,387 @@ pub(super) fn photo_measures(
     r: &Recipe,
     camera: Camera,
 ) -> crate::develop::scene_tone::PhotoMeasures {
-    let small = measured_copy(im);
+    let mr = measure_recipe(im, r);
+    let copy = MeasuredCopy::for_recipe(im, &mr);
+    let small = &copy.image;
     let base = Recipe {
         exposure: 0.,
         ..r.clone()
     };
     let lut = CurveSet::new(&base);
-    let scene = measured_scene(&small, &base, &lut, camera);
-    // The copy without retouching, when it differs, for the darkest level.
-    let mut unretouched: Vec<f32> = match (im.measured, im.unretouched) {
-        (Some(copy), Some(plain)) if !Arc::ptr_eq(copy, plain) => {
-            measured_scene(plain, &base, &lut, camera)
-                .into_iter()
-                .map(crate::develop::scene_tone::luminance)
-                .collect()
+    let scene = measured_scene(small, &base, &lut, camera);
+    // The copy without retouching, when it differs, for the darkest level so a local
+    // repair (red eye, spot removal) does not move the whole photo's black. `measured_scene`
+    // is strictly per-pixel and `masked_lum` skips out-of-crop indices, so `plain` does
+    // not need a second crop-clamp pass.
+    let unretouched_scene: Option<Vec<[f32; 3]>> = match (im.measured, im.unretouched) {
+        (Some(mcopy), Some(plain)) if !Arc::ptr_eq(mcopy, plain) => {
+            Some(measured_scene(plain, &base, &lut, camera))
         }
-        _ => Vec::new(),
+        _ => None,
     };
     // The white point and the photo's maximum are the camera's: measured at the as-shot
     // white balance, so a white balance change keeps them (the synthetic chart's). A
-    // profile's matrices follow the temperature, so its as-shot one is used too.
+    // profile's matrices follow the white (Temp, and Tint for a profile without forward
+    // matrices: `CameraProfile::camera_matrix_at`), so its as-shot one is used too.
     let metadata = &small.metadata;
+    let (as_shot, shot_camera, base_lut) = as_shot_stage(metadata, r);
+    let camera_as_shot: Vec<[f32; 3]> = small
+        .pixels
+        .par_iter()
+        .map(|p| {
+            exposure_stage(
+                scene_color(*p, &as_shot, &base_lut, shot_camera, None),
+                &base_lut,
+                None,
+            )
+        })
+        .collect();
+    let edge = crate::develop::scene_tone::MAX_EDGE;
+    let max = copy
+        .box_reduce_active(&camera_as_shot, edge)
+        .into_iter()
+        .flatten()
+        .fold(f32::MIN_POSITIVE, f32::max);
+    // A neutral whose last channel just clips (highlight recovery rebuilds the others
+    // up to it): the sensor clips at 1 in camera values divided by the as-shot white
+    // balance, before the recipe's. Measured on the synthetic chart, whose white
+    // balance is not neutral. A converted negative has no such clip: the sensor's is
+    // the film base, the scene's darkest end, and the film holds highlights as far as
+    // it was exposed. Its white is its own brightest (the maximum above, at the
+    // as-shot white balance), but no lower than the conversion's `dmax` at 1 in every
+    // channel. Highlights Auto leaves above 1, metering the midtones, then roll off
+    // into the white point as a photo's below its sensor's clip do.
+    let (white, white_camera) = match shot_camera.negative {
+        Some(_) => (
+            crate::develop::negative::WHITE,
+            Camera {
+                negative: None,
+                ..shot_camera
+            },
+        ),
+        None => (
+            (0..3)
+                .map(|c| metadata.wb[c].max(1e-3))
+                .fold(0f32, f32::max),
+            shot_camera,
+        ),
+    };
+    let white = crate::develop::scene_tone::luminance(exposure_stage(
+        scene_color([white; 3], &as_shot, &base_lut, white_camera, None),
+        &base_lut,
+        None,
+    ));
+    let white = match shot_camera.negative {
+        Some(_) => white.max(max),
+        None => white,
+    };
+    // A rendered file's white curve is Camera Raw's default rendering at keys 0, which
+    // its pseudo-scene was made with (`develop::rendered`), whatever the scene measures:
+    // so the file renders back as it is at default settings. Not a converted scan's:
+    // its light is the conversion's, a positive of the film, which is measured as a
+    // RAW's is, its white following its highlights.
+    let rendered = metadata.is_rendered() && shot_camera.negative.is_none();
+    let sensor_crop =
+        crate::develop::local_tone::active_crop_rect(small).filter(|&[x0, y0, x1, y1]| {
+            // Tiny sub-percent sensor margins are already clamped at raw resolution by
+            // `crop_clamped_preview`; only slice `small` when a substantial optical-black
+            // border (>2% of pixels, e.g. Sony A7R VI) would bias quantiles like `p99`.
+            (x1 - x0) * (y1 - y0) < small.pixels.len() * 98 / 100
+        });
+    let crop = copy.combined_crop(sensor_crop);
+    let [cx0, cy0, cx1, cy1] = crop.unwrap_or([0, 0, small.width as usize, small.height as usize]);
+    let (cw, ch) = (cx1 - cx0, cy1 - cy0);
+    let crop_lum = |pixels: &[[f32; 3]]| -> Vec<f32> {
+        match crop {
+            Some([x0, y0, x1, y1]) => {
+                let w = small.width as usize;
+                let mut out = Vec::with_capacity(cw * ch);
+                for y in y0..y1 {
+                    out.extend(
+                        pixels[y * w + x0..y * w + x1]
+                            .iter()
+                            .map(|p| crate::develop::scene_tone::luminance(*p)),
+                    );
+                }
+                out
+            }
+            None => pixels
+                .iter()
+                .map(|p| crate::develop::scene_tone::luminance(*p))
+                .collect(),
+        }
+    };
+    let masked_lum = |pixels: &[[f32; 3]], mask: &[bool]| -> Vec<f32> {
+        let w = small.width as usize;
+        let mut out = Vec::with_capacity(cw * ch);
+        for y in cy0..cy1 {
+            let row = y * w;
+            for x in cx0..cx1 {
+                let idx = row + x;
+                if mask[idx] {
+                    out.push(crate::develop::scene_tone::luminance(pixels[idx]));
+                }
+            }
+        }
+        out
+    };
+    let mut grid_lum = crop_lum(&scene);
+    let mut active_lum = copy
+        .mask
+        .as_deref()
+        .map(|mask| masked_lum(&scene, mask))
+        .filter(|v| !v.is_empty());
+    // For SDR positive Whites (`whites_p99` and `whites_p01`), remove single-pixel
+    // point sources via a 3×3 median on the reduced copy, box-reduce to `MAX_EDGE`
+    // (128 px), and exclude flat cells (e.g. blown-out skies or uniform synthetic
+    // backgrounds, tested at as-shot white balance so Temp/Tint drags never flip a
+    // region in or out). Point sources (like night streetlamps) do not smear across
+    // `MAX_EDGE` boxes while textured highlights and dark pixels stay intact. Plain
+    // `p99` is kept untouched for HDR positive Whites (`PhotoMeasures::hdr_whites_level`).
+    let (whites_p99, whites_p01) = if !grid_lum.is_empty() && !rendered && white > 1e-6 {
+        let as_shot_lum = crop_lum(&camera_as_shot);
+        let scale = (edge as f32 / cw.max(ch) as f32).min(1.);
+        let (bw, bh) = (
+            ((cw as f32 * scale).round() as usize).max(1),
+            ((ch as f32 * scale).round() as usize).max(1),
+        );
+        // Apply 3×3 median before box-reduction when downsampling (so 1–2 px bright
+        // point sources do not inflate 4×4 linear box averages, matching Camera Raw's
+        // speckle and night-lamp response).
+        let (med_s, med_a) = if cw.max(ch) > edge as usize && cw >= 3 && ch >= 3 {
+            (
+                Some(median_3x3(&grid_lum, cw, ch)),
+                Some(median_3x3(&as_shot_lum, cw, ch)),
+            )
+        } else {
+            (None, None)
+        };
+        let src_s = med_s.as_deref().unwrap_or(&grid_lum);
+        let src_a = med_a.as_deref().unwrap_or(&as_shot_lum);
+        let total_cells = bw * bh;
+        let mut all_cells = Vec::with_capacity(total_cells);
+        let mut kept = Vec::with_capacity(total_cells);
+        for by in 0..bh {
+            let y0 = by * ch / bh;
+            let y1 = ((by + 1) * ch / bh).max(y0 + 1);
+            for bx in 0..bw {
+                let x0 = bx * cw / bw;
+                let x1 = ((bx + 1) * cw / bw).max(x0 + 1);
+                let count = (x1 - x0) * (y1 - y0);
+                let mut sum_s = 0f32;
+                let mut sum_a = 0f32;
+                let mut lo_a = f32::INFINITY;
+                let mut hi_a = f32::NEG_INFINITY;
+                for yy in y0..y1 {
+                    let row = yy * cw;
+                    for xx in x0..x1 {
+                        let idx = row + xx;
+                        sum_s += src_s[idx];
+                        let av = src_a[idx];
+                        sum_a += av;
+                        lo_a = lo_a.min(av);
+                        hi_a = hi_a.max(av);
+                    }
+                }
+                let mean_s = sum_s / count as f32;
+                all_cells.push(mean_s);
+                let flat = if count > 1 {
+                    let mean_a = sum_a / count as f32;
+                    hi_a - lo_a <= 1e-4 * mean_a.max(1e-6)
+                } else {
+                    let idx = y0 * cw + x0;
+                    let av = src_a[idx];
+                    let mut diff = 0f32;
+                    if y0 > 0 {
+                        diff = diff.max((av - src_a[idx - cw]).abs());
+                    }
+                    if y0 + 1 < ch {
+                        diff = diff.max((av - src_a[idx + cw]).abs());
+                    }
+                    if x0 > 0 {
+                        diff = diff.max((av - src_a[idx - 1]).abs());
+                    }
+                    if x0 + 1 < cw {
+                        diff = diff.max((av - src_a[idx + 1]).abs());
+                    }
+                    diff <= 1e-4 * av.max(1e-6)
+                };
+                if !flat {
+                    kept.push(mean_s);
+                }
+            }
+        }
+        let sample = if kept.len() >= 100 && kept.len() * 50 >= total_cells {
+            &mut kept
+        } else {
+            &mut all_cells
+        };
+        let k99 = (sample.len() - 1) * 99 / 100;
+        let wp99 = *sample.select_nth_unstable_by(k99, f32::total_cmp).1;
+        let k01 = (all_cells.len() - 1) / 100;
+        let wp01 = *all_cells.select_nth_unstable_by(k01, f32::total_cmp).1;
+        (Some(wp99), Some(wp01))
+    } else {
+        (None, None)
+    };
+    let lum = active_lum.as_mut().unwrap_or(&mut grid_lum);
+    let min = lum.iter().copied().fold(f32::INFINITY, f32::min);
+    let p99 = if lum.is_empty() {
+        1.
+    } else {
+        let k = (lum.len() - 1) * 99 / 100;
+        *lum.select_nth_unstable_by(k, f32::total_cmp).1
+    };
+    let whites_p99 = whites_p99.unwrap_or(p99);
+    let whites_p01 = whites_p01.unwrap_or(min);
+    let mut dark_lum = match unretouched_scene {
+        Some(ref plain) => match copy.mask.as_deref() {
+            Some(mask) => masked_lum(plain, mask),
+            None => crop_lum(plain),
+        },
+        None => Vec::new(),
+    };
+    let dark_slice = if dark_lum.is_empty() {
+        lum
+    } else {
+        &mut dark_lum
+    };
+    let dark = if dark_slice.is_empty() {
+        min
+    } else {
+        let k_dark = (dark_slice.len() - 1) / 1000;
+        *dark_slice.select_nth_unstable_by(k_dark, f32::total_cmp).1
+    };
+    let contrast_pivot = if rendered {
+        crate::develop::basic_tone::TYPICAL_PIVOT
+    } else {
+        // Camera Raw 18.7 measures a raw photo's Contrast pivot on the linear ProPhoto
+        // scene input (at Exposure 0, before the scene tone stage, profile curve and
+        // Dehaze) box-reduced to `MAX_EDGE` (128 px) without `clip_at_black` so zero-mean
+        // high-ISO shadow read noise averages cleanly instead of rectifying upward.
+        let signed_raw = match im.signed_measured {
+            Some(copy) => std::borrow::Cow::Borrowed(copy.as_ref()),
+            None => std::borrow::Cow::Owned(super::signed_measurement_source(
+                Source::new(im.untextured.unwrap_or(im.image)),
+                edge,
+                !r.file_lens_correction_left_out(&im.metadata),
+            )),
+        };
+        let signed_copy = apply_negative_crop(signed_raw, &mr);
+        let signed_img = &signed_copy.image;
+        let signed_sensor_crop = crate::develop::local_tone::active_crop_rect(signed_img)
+            .filter(|&[x0, y0, x1, y1]| (x1 - x0) * (y1 - y0) < signed_img.pixels.len() * 98 / 100);
+        let signed_crop = signed_copy.combined_crop(signed_sensor_crop);
+        let [sx0, sy0, sx1, sy1] =
+            signed_crop.unwrap_or([0, 0, signed_img.width as usize, signed_img.height as usize]);
+        let sw = signed_img.width as usize;
+        let mut lums = Vec::with_capacity((sx1 - sx0) * (sy1 - sy0));
+        for y in sy0..sy1 {
+            let row = y * sw;
+            for x in sx0..sx1 {
+                let pro = exposure_stage(
+                    scene_color(signed_img.pixels[row + x], &base, &lut, camera, None),
+                    &lut,
+                    None,
+                );
+                lums.push(crate::develop::basic_tone::scene_luminance(pro));
+            }
+        }
+        crate::develop::basic_tone::scene_pivot(&lums)
+    };
+    crate::develop::scene_tone::PhotoMeasures {
+        sensor_white: if rendered { 0. } else { white.max(1e-6).log2() },
+        // Highlights rebuilt above the sensor's clip do not raise it.
+        max: if rendered { 0. } else { max.min(white).log2() },
+        min: min.max(2f32.powi(-20)).log2(),
+        dark: dark.max(2f32.powi(-20)).log2(),
+        p99: crate::develop::local_tone::level(p99),
+        whites_p99: crate::develop::local_tone::level(whites_p99),
+        whites_p01: crate::develop::local_tone::level(whites_p01),
+        rendered,
+        contrast_pivot,
+    }
+}
+/// The haze Dehaze uses (`scene_tone::Haze`), on the scene values `photo_measures`
+/// reads: the measurement copy at the stage's input, Exposure 0. Airlight candidates
+/// are ranked in the camera's white-balanced values (`small.pixels` × `r.wb`), a
+/// scanned negative's converted first.
+pub(super) fn photo_haze(
+    im: Source,
+    r: &Recipe,
+    camera: Camera,
+) -> crate::develop::scene_tone::Haze {
+    let mr = measure_recipe(im, r);
+    let copy = MeasuredCopy::for_recipe(im, &mr);
+    let small = &copy.image;
+    let base = Recipe {
+        exposure: 0.,
+        ..r.clone()
+    };
+    let scene = measured_scene(small, &base, &CurveSet::new(&base), camera);
+    let ranked: Vec<[f32; 3]> = small
+        .pixels
+        .par_iter()
+        .map(|p| {
+            let p = camera.negative.as_ref().map_or(*p, |n| n.apply(*p));
+            std::array::from_fn(|c| {
+                let held = if p[c] > camera.clip[c] {
+                    camera.clip[c]
+                } else {
+                    p[c]
+                };
+                held * r.wb[c]
+            })
+        })
+        .collect();
+    if small.metadata.is_rendered() && small.metadata.hdr_source.is_none() {
+        crate::develop::scene_tone::Haze::of_rendered_in_mask(
+            &ranked,
+            &scene,
+            small.width as usize,
+            small.height as usize,
+            copy.mask.as_deref(),
+        )
+    } else {
+        crate::develop::scene_tone::Haze::of_in_mask(
+            &ranked,
+            &scene,
+            small.width as usize,
+            small.height as usize,
+            copy.mask.as_deref(),
+        )
+    }
+}
+/// The recipe, camera stage and curves at as-shot white balance and Exposure 0, shared
+/// by [`photo_measures`] and post-Highlights maximum measurement.
+fn as_shot_stage(metadata: &Metadata, r: &Recipe) -> (Recipe, Camera, CurveSet) {
+    let base = Recipe {
+        exposure: 0.,
+        ..r.clone()
+    };
+    let lut = CurveSet::new(&base);
+    let [temperature, tint] = r
+        .profile
+        .as_ref()
+        .and_then(|p| p.as_shot_white_balance(metadata))
+        .unwrap_or([r.temperature, r.tint]);
     let as_shot = Recipe {
         wb: [1.; 3],
         incremental_temperature: 0.,
         incremental_tint: 0.,
-        temperature: r
-            .profile
-            .as_ref()
-            .and_then(|p| p.as_shot_white_balance(metadata))
-            .map_or(r.temperature, |[temperature, _]| temperature),
+        temperature,
+        tint,
         ..base
     };
     let shot_camera = super::camera_stage(metadata, &as_shot);
-    let camera: Vec<[f32; 3]> = small
+    (as_shot, shot_camera, lut)
+}
+/// The measurement copy `small` at the scene tone stage's input with as-shot white
+/// balance and Exposure 0.
+fn as_shot_camera(small: &CameraImage, r: &Recipe) -> Vec<[f32; 3]> {
+    let (as_shot, shot_camera, lut) = as_shot_stage(&small.metadata, r);
+    small
         .pixels
         .par_iter()
         .map(|p| {
@@ -314,76 +1215,7 @@ pub(super) fn photo_measures(
                 None,
             )
         })
-        .collect();
-    let edge = crate::develop::scene_tone::MAX_EDGE;
-    let max = box_reduce(&camera, small.width, small.height, edge)
-        .into_iter()
-        .flatten()
-        .fold(f32::MIN_POSITIVE, f32::max);
-    let mut lum: Vec<f32> = scene
-        .iter()
-        .map(|p| crate::develop::scene_tone::luminance(*p))
-        .collect();
-    let min = lum.iter().copied().fold(f32::INFINITY, f32::min);
-    // The 0.1th percentile, before red eye corrections and spot removal: a few dark
-    // pixels do not move it, and a local repair does not move the whole photo's black.
-    let dark_lum = if unretouched.is_empty() {
-        &mut lum
-    } else {
-        &mut unretouched
-    };
-    let dark = if dark_lum.is_empty() {
-        min
-    } else {
-        let k = (dark_lum.len() - 1) / 1000;
-        *dark_lum.select_nth_unstable_by(k, f32::total_cmp).1
-    };
-    let k = (lum.len().max(1) - 1) * 99 / 100;
-    let p99 = if lum.is_empty() {
-        1.
-    } else {
-        *lum.select_nth_unstable_by(k, f32::total_cmp).1
-    };
-    // A neutral whose last channel just clips (highlight recovery rebuilds the others
-    // up to it): the sensor clips at 1 in camera values divided by the as-shot white
-    // balance, before the recipe's. Measured on the synthetic chart, whose white
-    // balance is not neutral.
-    let clip = (0..3)
-        .map(|c| metadata.wb[c].max(1e-3))
-        .fold(0f32, f32::max);
-    let white = crate::develop::scene_tone::luminance(exposure_stage(
-        scene_color([clip; 3], &as_shot, &lut, shot_camera, None),
-        &lut,
-        None,
-    ));
-    // A rendered file's white curve is Camera Raw's default rendering at keys 0, which
-    // its pseudo-scene was made with (`develop::rendered`), whatever the scene measures:
-    // so the file renders back as it is at default settings.
-    let rendered = metadata.is_rendered();
-    crate::develop::scene_tone::PhotoMeasures {
-        sensor_white: if rendered { 0. } else { white.max(1e-6).log2() },
-        // Highlights rebuilt above the sensor's clip do not raise it.
-        max: if rendered { 0. } else { max.min(white).log2() },
-        min: min.max(2f32.powi(-20)).log2(),
-        dark: dark.max(2f32.powi(-20)).log2(),
-        p99: crate::develop::local_tone::level(p99),
-    }
-}
-/// The haze positive Dehaze removes (`scene_tone::Haze`), on the scene values
-/// `photo_measures` reads: the measurement copy at the stage's input, Exposure 0. Reads
-/// what `photo_measures` reads, so it is kept with them.
-pub(super) fn photo_haze(
-    im: Source,
-    r: &Recipe,
-    camera: Camera,
-) -> crate::develop::scene_tone::Haze {
-    let small = measured_copy(im);
-    let base = Recipe {
-        exposure: 0.,
-        ..r.clone()
-    };
-    let scene = measured_scene(&small, &base, &CurveSet::new(&base), camera);
-    crate::develop::scene_tone::Haze::of(&scene, small.width as usize, small.height as usize)
+        .collect()
 }
 /// The measurement copy `small` at the scene tone stage's input for `base` (the recipe
 /// with Exposure 0) and its curves.
@@ -398,6 +1230,32 @@ fn measured_scene(
         .par_iter()
         .map(|p| exposure_stage(scene_color(*p, base, lut, camera, None), lut, None))
         .collect()
+}
+/// 3×3 median filter on a `w × h` single-channel plane (edge pixels clamped).
+fn median_3x3(src: &[f32], w: usize, h: usize) -> Vec<f32> {
+    let mut out = vec![0f32; w * h];
+    for y in 0..h {
+        let ym = y.saturating_sub(1);
+        let yp = (y + 1).min(h - 1);
+        for x in 0..w {
+            let xm = x.saturating_sub(1);
+            let xp = (x + 1).min(w - 1);
+            let mut win = [
+                src[ym * w + xm],
+                src[ym * w + x],
+                src[ym * w + xp],
+                src[y * w + xm],
+                src[y * w + x],
+                src[y * w + xp],
+                src[yp * w + xm],
+                src[yp * w + x],
+                src[yp * w + xp],
+            ];
+            win.select_nth_unstable_by(4, f32::total_cmp);
+            out[y * w + x] = win[4];
+        }
+    }
+    out
 }
 /// `pixels` (`width` × `height`) averaged into boxes so the long edge is `edge`.
 fn box_reduce(pixels: &[[f32; 3]], width: u32, height: u32, edge: u32) -> Vec<[f32; 3]> {
@@ -427,15 +1285,15 @@ fn box_reduce(pixels: &[[f32; 3]], width: u32, height: u32, edge: u32) -> Vec<[f
 }
 /// The measured parametric curve: the user's regions, then (layered) a look's own
 /// curve at its Profile Amount, as Camera Raw applies it.
-fn parametric_curve(r: &Recipe) -> Option<crate::develop::parametric::ParametricCurve> {
-    use crate::develop::parametric::ParametricCurve;
-    let user = ParametricCurve::new(r.effects.parametric, r.effects.splits);
+fn parametric_curve(r: &Recipe) -> Option<crate::develop::tone_lut::ToneLut> {
+    use crate::develop::{parametric::curve, tone_lut::ToneLut};
+    let user = curve(r.effects.parametric, r.effects.splits);
     let look = r
         .profile
         .as_ref()
         .and_then(|p| p.enhanced.as_ref())
-        .and_then(|look| ParametricCurve::new(look.settings.parametric, look.settings.splits));
-    ParametricCurve::then(user, look)
+        .and_then(|look| curve(look.settings.parametric, look.settings.splits));
+    ToneLut::then(user, look)
 }
 /// Whether the recipe's Contrast pivots where the photo's own measure puts it.
 pub(crate) fn measures_contrast_pivot(r: &Recipe) -> bool {
@@ -446,13 +1304,179 @@ pub(crate) fn measures_contrast_pivot(r: &Recipe) -> bool {
 }
 /// The photo reduced for measuring it, without the measured Texture: a user
 /// adjustment that depends on the preview size.
-fn measured_copy(im: Source<'_>) -> std::borrow::Cow<'_, CameraImage> {
+fn measured_copy<'a>(im: Source<'a>, r: &Recipe) -> std::borrow::Cow<'a, CameraImage> {
     match im.measured {
         Some(copy) => std::borrow::Cow::Borrowed(copy.as_ref()),
         None => std::borrow::Cow::Owned(super::measurement_source(
             Source::new(im.untextured.unwrap_or(im.image)),
             crate::develop::local_tone::MAP_EDGE,
+            !r.file_lens_correction_left_out(&im.metadata),
         )),
+    }
+}
+/// The recipe whose crop and aspect constraint negative measurements follow: `r` as-is
+/// normally, or with `im.measure_crop` restored while the Crop tool displays the full
+/// uncropped scan.
+fn measure_recipe<'a>(im: Source, r: &'a Recipe) -> std::borrow::Cow<'a, Recipe> {
+    let Some(mc) = im.measure_crop.filter(|_| r.negative.is_some()) else {
+        return std::borrow::Cow::Borrowed(r);
+    };
+    let mut m = r.clone();
+    m.crop = mc.crop;
+    m.constrain_crop = mc.constrain_crop;
+    std::borrow::Cow::Owned(m)
+}
+/// A measurement copy prepared for `r`: for a regular photo, the borrowed copy as-is;
+/// for a converted negative with an active crop or warp, a copy whose out-of-crop border
+/// pixels are clamped to the nearest in-crop pixel (eliminating film-holder spikes and
+/// cross-border filter halos while keeping exact spatial alignment with the full image),
+/// paired with the per-pixel in-crop mask and its tight pixel bounding box.
+struct MeasuredCopy<'a> {
+    image: std::borrow::Cow<'a, CameraImage>,
+    mask: Option<Vec<bool>>,
+    bounds: Option<[usize; 4]>,
+}
+impl<'a> MeasuredCopy<'a> {
+    fn for_recipe(im: Source<'a>, r: &Recipe) -> Self {
+        apply_negative_crop(measured_copy(im, r), r)
+    }
+    /// Intersects `sensor_crop` (optical-black camera crop) with this copy's negative
+    /// crop bounding box when present.
+    fn combined_crop(&self, sensor_crop: Option<[usize; 4]>) -> Option<[usize; 4]> {
+        match (sensor_crop, self.bounds) {
+            (Some([ax0, ay0, ax1, ay1]), Some([bx0, by0, bx1, by1])) => {
+                let (x0, y0, x1, y1) = (ax0.max(bx0), ay0.max(by0), ax1.min(bx1), ay1.min(by1));
+                if x0 < x1 && y0 < y1 {
+                    Some([x0, y0, x1, y1])
+                } else {
+                    Some([bx0, by0, bx1, by1])
+                }
+            }
+            (None, bounds) => bounds,
+            (sensor, None) => sensor,
+        }
+    }
+    /// Box-reduces `pixels` over the negative crop bounding box when present, or over
+    /// the whole measurement copy otherwise.
+    fn box_reduce_active(&self, pixels: &[[f32; 3]], edge: u32) -> Vec<[f32; 3]> {
+        match self.bounds {
+            Some([x0, y0, x1, y1]) => {
+                let w = self.image.width as usize;
+                let (cw, ch) = (x1 - x0, y1 - y0);
+                let mut sliced = Vec::with_capacity(cw * ch);
+                for y in y0..y1 {
+                    sliced.extend_from_slice(&pixels[y * w + x0..y * w + x1]);
+                }
+                box_reduce(&sliced, cw as u32, ch as u32, edge)
+            }
+            None => box_reduce(pixels, self.image.width, self.image.height, edge),
+        }
+    }
+}
+fn apply_negative_crop<'a>(
+    small: std::borrow::Cow<'a, CameraImage>,
+    r: &Recipe,
+) -> MeasuredCopy<'a> {
+    if r.negative.is_none() || small.width == 0 || small.height == 0 {
+        return MeasuredCopy {
+            image: small,
+            mask: None,
+            bounds: None,
+        };
+    }
+    let lens = crate::develop::image_space::LensMap::new(&small, r);
+    if r.crop == [0., 0., 1., 1.]
+        && r.straighten == 0.
+        && r.transform.is_identity()
+        && r.upright.correction().is_none()
+        && r.lens_manual_distortion == 0.
+        && lens.is_none()
+    {
+        return MeasuredCopy {
+            image: small,
+            mask: None,
+            bounds: None,
+        };
+    }
+    let g = crate::develop::Geometry::new(&small, r, 0);
+    let (w, h) = (small.width as usize, small.height as usize);
+    let coords: Vec<[f32; 2]> = (0..w * h)
+        .into_par_iter()
+        .map(|i| {
+            let (x, y) = ((i % w) as f32, (i / w) as f32);
+            let [lx, ly] = lens.as_ref().map_or([x, y], |l| l.inverse(x, y));
+            g.view(lx, ly)
+        })
+        .collect();
+    let mut mask = vec![false; w * h];
+    let (mut min_x, mut min_y, mut max_x, mut max_y) = (w, h, 0usize, 0usize);
+    let mut inside_count = 0usize;
+    for (i, &[u, v]) in coords.iter().enumerate() {
+        if u.is_finite() && v.is_finite() && (0. ..=1.).contains(&u) && (0. ..=1.).contains(&v) {
+            mask[i] = true;
+            inside_count += 1;
+            let (x, y) = (i % w, i / w);
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if inside_count == 0 || inside_count == w * h {
+        return MeasuredCopy {
+            image: small,
+            mask: None,
+            bounds: None,
+        };
+    }
+    let bounds = [min_x, min_y, max_x + 1, max_y + 1];
+    let first_inside = mask.iter().position(|&on| on).unwrap();
+    let eps_u = (0.5 / g.width.max(1) as f32).min(0.49);
+    let eps_v = (0.5 / g.height.max(1) as f32).min(0.49);
+    let map_in = |u: f32, v: f32| -> usize {
+        let [sx, sy] = g.source(u, v);
+        let [sx, sy] = lens.as_ref().map_or([sx, sy], |l| l.forward(sx, sy));
+        let ix = (sx.round() as isize).clamp(0, w as isize - 1) as usize;
+        let iy = (sy.round() as isize).clamp(0, h as isize - 1) as usize;
+        iy * w + ix
+    };
+    let center_idx = {
+        let c = map_in(0.5, 0.5);
+        if mask[c] { c } else { first_inside }
+    };
+    let mut clamped = (*small).clone();
+    clamped
+        .pixels
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(i, dst)| {
+            if mask[i] {
+                return;
+            }
+            let [u, v] = coords[i];
+            let uc = if u.is_finite() {
+                u.clamp(eps_u, 1. - eps_u)
+            } else {
+                0.5
+            };
+            let vc = if v.is_finite() {
+                v.clamp(eps_v, 1. - eps_v)
+            } else {
+                0.5
+            };
+            let mut idx = map_in(uc, vc);
+            if !mask[idx] {
+                let uc2 = (uc + (0.5 - uc).signum() * eps_u).clamp(0., 1.);
+                let vc2 = (vc + (0.5 - vc).signum() * eps_v).clamp(0., 1.);
+                let idx2 = map_in(uc2, vc2);
+                idx = if mask[idx2] { idx2 } else { center_idx };
+            }
+            *dst = small.pixels[idx];
+        });
+    MeasuredCopy {
+        image: std::borrow::Cow::Owned(clamped),
+        mask: Some(mask),
+        bounds: Some(bounds),
     }
 }
 /// Camera Raw's Contrast pivot for this photo, from its reduced copy rendered as the
@@ -466,14 +1490,31 @@ pub(super) fn contrast_pivot(
     measures: &crate::develop::scene_tone::PhotoMeasures,
     haze: Option<Arc<crate::develop::scene_tone::Haze>>,
 ) -> f32 {
-    let small = measured_copy(im);
-    let default = Recipe {
+    if !im.metadata.is_rendered() {
+        return measures.contrast_pivot;
+    }
+    let mr = measure_recipe(im, r);
+    let copy = MeasuredCopy::for_recipe(im, &mr);
+    let small = &copy.image;
+    // Measured on the SDR rendering, HDR or not, as Camera Raw measures it.
+    // Saturation and Vibrance apply inside `profile_stage`, so clear them here
+    // to match the cached pivot key (`MeasuresKey` + Dehaze).
+    let mut default = Recipe {
         exposure: 0.,
         whites: 0.,
         blacks: 0.,
+        saturation: 0.,
+        vibrance: 0.,
         ..r.clone()
     };
-    let mut lut = CurveSet::new(&default);
+    default.hdr.enabled = false;
+    // The SDR rendering keeps the SDR camera-stage clip even when the HDR master does not.
+    let camera = if r.hdr.is_active() {
+        camera_stage(&small.metadata, &default)
+    } else {
+        camera
+    };
+    let mut lut = CurveSet::new_for(&default, small.metadata.is_rendered());
     let haze = haze.map(|haze| {
         crate::develop::scene_tone::Dehazing::new(haze, [small.width, small.height], 0.)
     });
@@ -488,16 +1529,23 @@ pub(super) fn contrast_pivot(
             tone_stage(*p, &default, &lut, camera, pos, None).map(|v| srgb_encode(v.clamp(0., 1.)))
         })
         .collect();
-    let pivot = crate::develop::basic_tone::photo_pivot(&crate::develop::basic_tone::blocks(
-        &encoded,
-        small.width as usize,
-        small.height as usize,
-    ));
-    if small.metadata.is_rendered() {
-        crate::develop::basic_tone::rendered_pivot(pivot)
-    } else {
-        pivot
-    }
+    let blocks = match copy.bounds {
+        Some([x0, y0, x1, y1]) => {
+            let (cw, ch) = (x1 - x0, y1 - y0);
+            let mut cropped = Vec::with_capacity(cw * ch);
+            for y in y0..y1 {
+                cropped.extend_from_slice(&encoded[y * width + x0..y * width + x1]);
+            }
+            crate::develop::basic_tone::blocks(&cropped, cw, ch)
+        }
+        None => crate::develop::basic_tone::blocks(
+            &encoded,
+            small.width as usize,
+            small.height as usize,
+        ),
+    };
+    let pivot = crate::develop::basic_tone::photo_pivot(&blocks);
+    crate::develop::basic_tone::rendered_pivot(pivot)
 }
 pub(super) fn apply_reference_curves(
     rgb: [f32; 3],
@@ -508,16 +1556,9 @@ pub(super) fn apply_reference_curves(
     let p = curve_input(rgb, r, lut, local);
     // No region set: the identity.
     let p = lut.parametric.as_ref().map_or(p, |curve| curve.apply(p));
-    let lo = p.into_iter().fold(f32::INFINITY, f32::min);
-    let hi = p.into_iter().fold(0f32, f32::max);
-    let a = lut.master.evaluate(lo);
-    let b = lut.master.evaluate(hi);
-    let master = if hi - lo > 1e-8 {
-        p.map(|v| a + (b - a) * (v - lo) / (hi - lo))
-    } else {
-        [a; 3]
-    };
-    let master = refine_saturation(p, master, r.curve_saturation);
+    let master = lut.master.as_ref().map_or(p, |curve| {
+        apply_master(p, |x| curve.evaluate(x), r.curve_saturation)
+    });
     let channels = std::array::from_fn(|c| srgb_decode(lut.channels[c].evaluate(master[c])));
     mul(crate::camera_profiles::PRO_TO_RGB, channels)
 }
@@ -531,7 +1572,7 @@ pub(super) fn curve_input(
     local: Option<&LocalDelta>,
 ) -> [f32; 3] {
     let p = mul(crate::camera_profiles::RGB_TO_PRO, rgb).map(|v| srgb_encode(v.clamp(0., 1.)));
-    let p = lut.basic.as_ref().map_or(p, |b| b.apply(p));
+    let p = lut.basic.as_ref().map_or(p, |b| b.apply_smooth(p));
     let p = match local {
         Some(d) if local::uses(d, &local::TONE_SLOTS) => local::tone(d, p, &lut.photo),
         _ => p,
@@ -544,4 +1585,552 @@ pub(super) fn curve_input(
         // the GPU port also applies.
         x / (x + (1. - x)).max(1e-8)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A mask's positive Saturation in the master keeps a color outside the display
+    /// gamut as `saturate_hdr` renders it: its value and hue are not clipped away.
+    #[test]
+    fn hdr_mask_saturation_keeps_wide_gamut_colours() {
+        use crate::camera_profiles::{PRO_TO_RGB, RGB_TO_PRO};
+        let mut d = [0.; crate::develop::masks::local::LEN];
+        d[slot::SATURATION] = 0.5;
+        let pro = [3., 0.3, 0.15];
+        let rgb = mul(PRO_TO_RGB, pro);
+        assert!(
+            rgb.iter().any(|v| *v < 0.),
+            "{rgb:?} is in the display gamut"
+        );
+        let expected = local::saturate_hdr(&d, pro);
+        let rendered = mul(RGB_TO_PRO, local_color_hdr(&d, rgb));
+        for c in 0..3 {
+            assert!(
+                (rendered[c] - expected[c]).abs() < 1e-4,
+                "{rendered:?} {expected:?}"
+            );
+        }
+    }
+
+    /// A channel curve on the diagonal that ends left of white renders its channel as
+    /// the identity in the master, above 16 times white too, as the default curve does.
+    #[test]
+    fn a_diagonal_channel_curve_ending_left_of_white_is_the_identity() {
+        let mut r = Recipe::default();
+        r.hdr.enabled = true;
+        r.effects.channels[0].points = vec![[0., 0.], [200. / 255., 200. / 255.]];
+        r.curve.points = vec![[0., 0.], [0.5, 0.55], [1., 1.]];
+        let with = HdrCurves::new(&r).unwrap();
+        r.effects.channels[0] = Default::default();
+        let without = HdrCurves::new(&r).unwrap();
+        for v in [0.2, 1., 3., 32., 64.] {
+            let pro = [v, v * 0.8, v * 0.6];
+            assert_eq!(with.apply(pro), without.apply(pro), "{v}");
+        }
+    }
+
+    /// With Shadows and Highlights both set, `default_black`'s dark key follows the pair's
+    /// combined dark-end lift rather than Shadows alone, stays continuous as Shadows → 0,
+    /// and leaves Highlights-only identical to default.
+    #[test]
+    fn pair_dark_key_follows_both_sliders_and_vanishes_at_zero_shadows() {
+        let (w, h) = (64u32, 64u32);
+        // Dark scene with a bright highlight corner so default_black stays well inside
+        // its active [-14, -7] EV range even after Shadows +100, and the pair interaction
+        // shifts dark tones beyond Shadows alone.
+        let pixels: Vec<[f32; 3]> = (0..w * h)
+            .map(|i| {
+                let x = (i % w) as f32 / w as f32;
+                let y = (i / w) as f32 / h as f32;
+                let v = if x > 0.85 && y > 0.85 {
+                    0.8
+                } else {
+                    (-14. + 6. * x + 0.3 * ((i * 37 % 13) as f32 / 13.)).exp2()
+                };
+                [v; 3]
+            })
+            .collect();
+        let im = CameraImage {
+            width: w,
+            height: h,
+            recovered: Default::default(),
+            pixels: pixels.into(),
+            metadata: Metadata {
+                wb: [1., 1., 1.],
+                matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                ..Default::default()
+            },
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+        };
+        let eval = |shadows: f32, highlights: f32| {
+            let r = Recipe {
+                shadows,
+                highlights,
+                ..Default::default()
+            };
+            let cam = camera_stage(&im.metadata, &r);
+            let lut = CurveSet::for_image(Source::new(&im), &r, cam, false);
+            // Probe a deep shadow pixel through default_black (`GlobalTone::apply`),
+            // alongside the default_black LUT samples directly.
+            (
+                lut.scene.global.apply([(-10.0f32).exp2(); 3])[0],
+                lut.scene.global.default_black_samples().map(|s| s.to_vec()),
+            )
+        };
+        let (def, def_black) = eval(0., 0.);
+        let (h_only, h_only_black) = eval(0., 1.);
+        let (tiny_s_with_h, _) = eval(1e-4, 1.);
+        let (s_only, _) = eval(1., 0.);
+        let (both_up, _) = eval(1., 1.);
+        // Highlights alone does not shift default_black (though post-Highlights max may
+        // shift white3.bin's row slightly); tiny Shadows + Highlights stays continuous
+        // with Highlights alone (no jump at shadows = 0).
+        assert_eq!(h_only_black, def_black);
+        assert!(
+            (h_only - def).abs() < 2e-5,
+            "unexpected deep-shadow drift under H+100 alone: def={def} h_only={h_only}"
+        );
+        assert!(
+            (tiny_s_with_h - h_only).abs() < 1e-4,
+            "jump at shadows -> 0: h_only={h_only} tiny={tiny_s_with_h}"
+        );
+        // S+100/H+100 lifts the dark end further than S+100 alone, moving default_black's
+        // key upward (darker output at the same scene input as the black point rises).
+        assert!(
+            (both_up - s_only).abs() > 1e-5,
+            "pair dark_key did not move from S-only: s_only={s_only} both_up={both_up}"
+        );
+    }
+
+    /// Global Highlights moves `GlobalTone`'s white point W* with the post-Highlights
+    /// 128 px maximum: `H−100` lowers W* (less shoulder compression at bright scene
+    /// values), `H+100` raises W* up to `sensor_white` (capped there), the response is
+    /// continuous as `highlights -> 0` (alone, with Shadows, and with Clarity), and
+    /// Shadows-only, masked-only Highlights, HDR and rendered files stay untouched.
+    #[test]
+    fn post_highlights_white_point_moves_with_global_highlights_and_respects_invariants() {
+        let make_image = |bright: f32, source: rawmakase_model::camera_data::Source| {
+            let (w, h) = (64u32, 64u32);
+            let pixels: Vec<[f32; 3]> = (0..w * h)
+                .map(|i| {
+                    let x = (i % w) as f32 / w as f32;
+                    let y = (i / w) as f32 / h as f32;
+                    let tex = 1. + 0.08 * ((i * 37 % 17) as f32 / 17. - 0.5);
+                    let v = if x > 0.65 && y > 0.65 {
+                        bright * tex
+                    } else {
+                        (-6. + 3. * x).exp2() * tex
+                    };
+                    [v; 3]
+                })
+                .collect();
+            CameraImage {
+                width: w,
+                height: h,
+                recovered: Default::default(),
+                pixels: pixels.into(),
+                metadata: Metadata {
+                    source,
+                    wb: [1., 1., 1.],
+                    matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                    ..Default::default()
+                },
+                fast: false,
+                scale_factor: 1.,
+                scale_clipped: 0,
+                hdr: Default::default(),
+            }
+        };
+        let white_at = |im: &CameraImage, r: &Recipe, local_tone: bool| {
+            let cam = camera_stage(&im.metadata, r);
+            let lut = CurveSet::for_image(Source::new(im), r, cam, local_tone);
+            // Output at scene 0.8 (inside the shoulder when W* > 1) and gpu_keys()[0] (top).
+            (
+                lut.scene.global.white_curve(0.8),
+                lut.scene.global.gpu_keys()[0],
+            )
+        };
+
+        // Case 1: baseline +2 EV (sensor_white = 4.0), bright patch at 0.50 (scene = 2.0 -> W* = 4.0).
+        // H−100 pulls bright patch down, lowering W* and lifting white_curve(0.8) toward linear.
+        let im_hi = make_image(0.50, rawmakase_model::camera_data::Source::Raw);
+        let base_r = Recipe {
+            camera_exposure: 2.,
+            ..Default::default()
+        };
+        let (def_y, def_top) = white_at(&im_hi, &base_r, false);
+        let (h_down_y, h_down_top) = white_at(
+            &im_hi,
+            &Recipe {
+                highlights: -1.,
+                ..base_r.clone()
+            },
+            false,
+        );
+        assert!(
+            h_down_top < def_top - 0.3 && h_down_y > def_y + 0.02,
+            "H-100 should lower top/W* and lift white_curve(0.8): def=({def_y}, {def_top}) h-100=({h_down_y}, {h_down_top})"
+        );
+
+        // Shadows-only and masked-only Highlights leave white_curve untouched.
+        let (s_only_y, s_only_top) = white_at(
+            &im_hi,
+            &Recipe {
+                shadows: 1.,
+                ..base_r.clone()
+            },
+            false,
+        );
+        assert_eq!(s_only_top, def_top);
+        assert_eq!(s_only_y, def_y);
+        let (mask_only_y, mask_only_top) = white_at(&im_hi, &base_r, true);
+        assert_eq!(mask_only_top, def_top);
+        assert_eq!(mask_only_y, def_y);
+
+        // Continuity as highlights -> 0 (alone, with Shadows, and with Clarity).
+        let (tiny_h_y, tiny_h_top) = white_at(
+            &im_hi,
+            &Recipe {
+                highlights: -1e-4,
+                ..base_r.clone()
+            },
+            false,
+        );
+        assert!(
+            (tiny_h_top - def_top).abs() < 1e-3 && (tiny_h_y - def_y).abs() < 1e-4,
+            "discontinuity at h -> 0: def=({def_y}, {def_top}) tiny=({tiny_h_y}, {tiny_h_top})"
+        );
+        let mut r_sc = Recipe {
+            shadows: 0.8,
+            ..base_r.clone()
+        };
+        r_sc.effects.clarity = 0.7;
+        let (sc_y, sc_top) = white_at(&im_hi, &r_sc, false);
+        let (sc_tiny_y, sc_tiny_top) = white_at(
+            &im_hi,
+            &Recipe {
+                highlights: -1e-4,
+                ..r_sc
+            },
+            false,
+        );
+        assert!(
+            (sc_tiny_top - sc_top).abs() < 1e-3 && (sc_tiny_y - sc_y).abs() < 1e-4,
+            "discontinuity at h -> 0 with Shadows+Clarity: sc=({sc_y}, {sc_top}) tiny=({sc_tiny_y}, {sc_tiny_top})"
+        );
+        // Continuity as highlights -> 0 with positive Clarity alone (Shadows == 0):
+        // positive Clarity must be divided out of the Highlights white-point key just like
+        // negative Clarity, and must not shift W* when Highlights leaves 0.
+        let im_dim_c = make_image(0.16, rawmakase_model::camera_data::Source::Raw);
+        let mut r_c_only = base_r.clone();
+        r_c_only.effects.clarity = 0.7;
+        let (c_y, c_top) = white_at(&im_dim_c, &r_c_only, false);
+        let (c_tiny_y, c_tiny_top) = white_at(
+            &im_dim_c,
+            &Recipe {
+                highlights: -1e-4,
+                ..r_c_only
+            },
+            false,
+        );
+        assert!(
+            (c_tiny_top - c_top).abs() < 1e-3 && (c_tiny_y - c_y).abs() < 1e-4,
+            "discontinuity at h -> 0 with positive Clarity alone: c=({c_y}, {c_top}) tiny=({c_tiny_y}, {c_tiny_top})"
+        );
+
+        // Case 2: dim scene (baseline +2 EV -> sensor_white = 4.0, bright = 0.16 -> scene = 0.64 -> W* ≈ 1.3).
+        // H+100 lifts the bright patch, raising top/W* up toward sensor_white (and capping at sensor_white = 2.0 log2).
+        let im_dim = make_image(0.16, rawmakase_model::camera_data::Source::Raw);
+        let (dim_def_y, dim_def_top) = white_at(&im_dim, &base_r, false);
+        let (dim_up_y, dim_up_top) = white_at(
+            &im_dim,
+            &Recipe {
+                highlights: 1.,
+                ..base_r.clone()
+            },
+            false,
+        );
+        assert!(
+            dim_up_top > dim_def_top + 0.3
+                && dim_up_top <= 2. + 1e-3
+                && dim_up_y < dim_def_y - 0.01,
+            "H+100 should raise top/W* capped at sensor_white: def=({dim_def_y}, {dim_def_top}) h+100=({dim_up_y}, {dim_up_top})"
+        );
+
+        // Case 3: HDR and rendered files keep their global white curve unchanged under Highlights.
+        let mut r_hdr = Recipe {
+            highlights: -1.,
+            ..base_r.clone()
+        };
+        r_hdr.hdr.enabled = true;
+        let mut r_hdr_def = base_r;
+        r_hdr_def.hdr.enabled = true;
+        assert_eq!(
+            white_at(&im_hi, &r_hdr, false),
+            white_at(&im_hi, &r_hdr_def, false)
+        );
+
+        let im_ren = make_image(0.50, rawmakase_model::camera_data::Source::Rendered);
+        let ren_def = Recipe::default();
+        let ren_hl = Recipe {
+            highlights: -1.,
+            ..Default::default()
+        };
+        assert_eq!(
+            white_at(&im_ren, &ren_hl, false),
+            white_at(&im_ren, &ren_def, false)
+        );
+    }
+
+    /// `photo_measures`'s `p99` excludes flat sensor-clipped highlight regions while
+    /// keeping dark scenes and textured highlights intact.
+    #[test]
+    fn photo_measures_p99_ignores_flat_clipped_highlights_but_keeps_dark_scenes() {
+        let make = |pixels: Vec<[f32; 3]>| CameraImage {
+            width: 128,
+            height: 128,
+            recovered: Default::default(),
+            pixels: pixels.into(),
+            metadata: Metadata {
+                source: rawmakase_model::camera_data::Source::Raw,
+                wb: [1., 1., 1.],
+                matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                ..Default::default()
+            },
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+        };
+        let measure = |im: &CameraImage, r: &Recipe| {
+            let cam = camera_stage(&im.metadata, r);
+            photo_measures(Source::new(im), r, cam)
+        };
+        // Textured mid-dark scene (~0.125) plus a 12.5% flat clipped white block (1.0):
+        // flat clipped sky is excluded from SDR `whites_p99` (near −3 EV), while plain
+        // `p99` (used by HDR) stays near 0 EV.
+        let mut clipped = Vec::with_capacity(128 * 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let v = if y < 16 {
+                    1.0
+                } else {
+                    0.125 * (1. + 0.1 * ((x as f32 * 0.4).sin() * (y as f32 * 0.4).cos()))
+                };
+                clipped.push([v; 3]);
+            }
+        }
+        let clipped_im = make(clipped);
+        let m_clip = measure(&clipped_im, &Recipe::default());
+        assert!(
+            m_clip.whites_p99 < -2.5,
+            "flat clipped sky leaked into whites_p99: {}",
+            m_clip.whites_p99
+        );
+        assert!(
+            m_clip.p99 > -0.2,
+            "plain p99 (HDR) should keep the clipped block: {}",
+            m_clip.p99
+        );
+        // Shifting white balance lowers the recipe-WB luminance of the clipped region,
+        // yet `whites_p99` still excludes it because the clip test uses as-shot WB.
+        let shifted_wb = Recipe {
+            wb: [0.6, 0.85, 1.4],
+            ..Recipe::default()
+        };
+        let m_shifted = measure(&clipped_im, &shifted_wb);
+        assert!(
+            m_shifted.whites_p99 < -2.5,
+            "white balance shift re-admitted flat clipped sky: {}",
+            m_shifted.whites_p99
+        );
+
+        // Dark scene (~0.004) with tiny gradient (< 1e-4) plus 0.5% bright speculars (0.5):
+        // dark pixels must NOT be dropped, so both `whites_p99` and `p99` stay near −8 EV.
+        let mut dark = Vec::with_capacity(128 * 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let v = if y == 0 && x < 64 { 0.5 } else { 0.004 };
+                dark.push([v; 3]);
+            }
+        }
+        let m_dark = measure(&make(dark), &Recipe::default());
+        assert!(
+            m_dark.whites_p99 < -7.0 && m_dark.p99 < -7.0,
+            "dark pixels were dropped from p99/whites_p99: {} / {}",
+            m_dark.p99,
+            m_dark.whites_p99
+        );
+    }
+
+    #[test]
+    fn rendered_and_raw_sdr_route_saturation_and_vibrance_to_their_stages_on_cpu_and_gpu() {
+        let rendered = rendered_fixture(&[[180, 90, 50]; 64]);
+        let mut raw = rendered.clone();
+        raw.metadata.source = rawmakase_model::camera_data::Source::Raw;
+        let r = Recipe {
+            saturation: 0.75,
+            vibrance: -0.5,
+            ..Recipe::for_rendered(&rendered.metadata)
+        };
+        let cam_ren = camera_stage(&rendered.metadata, &r);
+        let cam_raw = camera_stage(&raw.metadata, &r);
+        let lut_ren = CurveSet::for_image(Source::new(&rendered), &r, cam_ren, false);
+        let lut_raw = CurveSet::for_image(Source::new(&raw), &r, cam_raw, false);
+
+        // Rendered SDR puts Saturation and Vibrance in ColorMixer (rendered_sat_vib.bin).
+        let expected_ren = crate::develop::color_mixer::ColorMixer::for_source(&r, true).unwrap();
+        assert_eq!(lut_ren.mixer.as_ref().unwrap().delta, expected_ren.delta);
+        assert_eq!(lut_ren.raw_saturation, 0.);
+        assert!(lut_ren.raw_vibrance.is_none());
+
+        // RAW SDR puts Saturation and Vibrance in profile_stage, leaving ColorMixer for HSL only.
+        assert!(lut_raw.mixer.is_none());
+        assert_eq!(lut_raw.raw_saturation, 0.75);
+        let expected_vib = crate::develop::color_mixer::RawVibrance::new(-0.5).unwrap();
+        assert_eq!(
+            lut_raw.raw_vibrance.as_ref().unwrap().factors,
+            expected_vib.factors
+        );
+
+        // GPU pixel_params mirrors the exact CPU routing for both rendered and RAW SDR.
+        let gpu_ren = super::pixel_params::pixel_params(Source::new(&rendered), &r).unwrap();
+        let mixer_at = gpu_ren.get(super::pixel_params::slot::MIXER)[0] as usize;
+        let uploaded_ren = &gpu_ren.tables[mixer_at..mixer_at + expected_ren.delta.len() * 3];
+        assert_eq!(uploaded_ren, expected_ren.delta.as_flattened());
+        assert_eq!(
+            gpu_ren.get(super::pixel_params::slot::RAW_SATURATION)[0],
+            0.
+        );
+        assert_eq!(gpu_ren.get(super::pixel_params::slot::RAW_VIBRANCE)[0], -1.);
+
+        let gpu_raw = super::pixel_params::pixel_params(Source::new(&raw), &r).unwrap();
+        assert_eq!(gpu_raw.get(super::pixel_params::slot::MIXER)[0], -1.);
+        assert_eq!(
+            gpu_raw.get(super::pixel_params::slot::RAW_SATURATION)[0],
+            0.75
+        );
+        let vib_at = gpu_raw.get(super::pixel_params::slot::RAW_VIBRANCE)[0] as usize;
+        let uploaded_vib = &gpu_raw.tables[vib_at..vib_at + expected_vib.factors.len() * 2];
+        assert_eq!(uploaded_vib, expected_vib.factors.as_flattened());
+
+        // Contrast pivot stays invariant to RAW SDR Saturation and Vibrance so its cache key
+        // (`MeasuresKey` + Dehaze) cannot serve a different pivot on cached vs uncached renders.
+        let base_r = Recipe {
+            contrast: 0.5,
+            ..Recipe::for_rendered(&raw.metadata)
+        };
+        let sat_r = Recipe {
+            saturation: 1.,
+            vibrance: 1.,
+            ..base_r.clone()
+        };
+        let p_base = CurveSet::with_photo_measures(Source::new(&raw), &base_r, cam_raw)
+            .photo
+            .contrast_pivot;
+        let p_sat = CurveSet::with_photo_measures(Source::new(&raw), &sat_r, cam_raw)
+            .photo
+            .contrast_pivot;
+        assert_eq!(p_base, p_sat);
+    }
+
+    /// `photo_measures`'s `median_3x3 -> 128 px` SDR `whites_p99` rejects scattered 1×1
+    /// point sources (like night streetlamps) while keeping larger textured highlights,
+    /// measures `whites_p01` across all cells (including flat dark backgrounds), and sets
+    /// `rendered` for rendered sources.
+    #[test]
+    fn photo_measures_whites_p99_rejects_point_sources_and_tracks_dynamic_range() {
+        let make = |w: u32,
+                    h: u32,
+                    pixels: Vec<[f32; 3]>,
+                    source: rawmakase_model::camera_data::Source| CameraImage {
+            width: w,
+            height: h,
+            recovered: Default::default(),
+            pixels: pixels.into(),
+            metadata: Metadata {
+                source,
+                wb: [1., 1., 1.],
+                matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
+                ..Default::default()
+            },
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+        };
+        let measure = |im: &CameraImage| {
+            let r = Recipe::default();
+            let cam = camera_stage(&im.metadata, &r);
+            photo_measures(Source::new(im), &r, cam)
+        };
+        // 512×512 dark textured scene (~0.004) with isolated 1×1 bright lamps (1.0) in
+        // about 3% of 4×4 boxes: without median_3x3 those boxes average to ~0.066 (-3.9 EV)
+        // and drag whites_p99 up by +4 stops; with median_3x3 they vanish (< -7.0 EV).
+        let (w, h) = (512u32, 512u32);
+        let mut lamps = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let is_lamp = (x % 16 == 2) && (y % 32 == 2);
+                let v = if is_lamp {
+                    1.0
+                } else {
+                    0.004 * (1. + 0.05 * ((x as f32 * 0.3).sin() * (y as f32 * 0.3).cos()))
+                };
+                lamps.push([v; 3]);
+            }
+        }
+        let m_lamps = measure(&make(
+            w,
+            h,
+            lamps,
+            rawmakase_model::camera_data::Source::Raw,
+        ));
+        assert!(
+            m_lamps.whites_p99 < -7.0,
+            "isolated 1×1 point sources leaked into whites_p99: {}",
+            m_lamps.whites_p99
+        );
+        assert!(
+            !m_lamps.rendered && m_lamps.whites_p01 < -7.5,
+            "unexpected lamps measures: {:?}",
+            m_lamps
+        );
+
+        // Flat dark background (0.004, >80% of cells flat) + textured mid-bright patch
+        // (0.25, 10% of frame): whites_p99 tracks the textured patch (~-2 EV) while
+        // whites_p01 still reads the flat dark background (~-8 EV), so dr > 5 stops.
+        let mut ramp = Vec::with_capacity((w * h) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let v = if y < 64 {
+                    0.25 * (1. + 0.1 * ((x as f32 * 0.25).sin() * (y as f32 * 0.25).cos()))
+                } else {
+                    0.004
+                };
+                ramp.push([v; 3]);
+            }
+        }
+        let m_ramp = measure(&make(w, h, ramp, rawmakase_model::camera_data::Source::Raw));
+        assert!(
+            (m_ramp.whites_p99 - (-2.0)).abs() < 0.3 && m_ramp.whites_p01 < -7.5,
+            "whites_p99={} whites_p01={}",
+            m_ramp.whites_p99,
+            m_ramp.whites_p01
+        );
+
+        // Rendered source pins sensor_white and max to 0 and flags `rendered = true`.
+        let m_ren = measure(&make(
+            64,
+            64,
+            vec![[0.2; 3]; 64 * 64],
+            rawmakase_model::camera_data::Source::Rendered,
+        ));
+        assert!(m_ren.rendered && m_ren.sensor_white == 0. && m_ren.max == 0.);
+    }
 }

@@ -1,6 +1,6 @@
 //! Optional remote inference for RAWmakase's selection models.
 //!
-//! The app normally runs the models itself (see `rawmakase-inference`, which is
+//! The app normally runs the models itself (see `rawmakase-selection`, which is
 //! still the default and still owns the model contract). This crate is the
 //! small, explicit alternative: a worker binary,
 //! `rawmakase-remote-worker`, that loads the same models where a capable GPU
@@ -13,6 +13,10 @@
 //! SSH tunnel from another computer; it binds the loopback by default, speaks
 //! no credentials of its own, and answers `ping` with what it actually loaded.
 //! See `docs/remote-inference.md` for setup.
+#![forbid(unsafe_code)]
+// Every public item says what it is for: the protocol and the client are a
+// contract between processes.
+#![warn(missing_docs)]
 
 pub mod client;
 pub mod protocol;

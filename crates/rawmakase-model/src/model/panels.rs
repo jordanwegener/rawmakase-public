@@ -105,12 +105,7 @@ impl Panel {
                 r.point_colors = defaults.point_colors.clone();
             }
             Panel::BlackWhiteMix => e.gray_mix = d.gray_mix,
-            Panel::ColorGrading => {
-                r.grading = defaults.grading;
-                e.balance = d.balance;
-                e.blending = d.blending;
-                e.global_grade = d.global_grade;
-            }
+            Panel::ColorGrading => super::color_grading::set_defaults(r, defaults),
             Panel::Detail => {
                 r.sharpening = 0.;
                 r.sharpening_radius = defaults.sharpening_radius;
@@ -118,6 +113,9 @@ impl Panel {
                 r.sharpening_masking = defaults.sharpening_masking;
                 r.noise_luma = 0.;
                 r.noise_chroma = 0.;
+                // Off. The recipe this works on is a copy (`as_rendered`,
+                // `holds_change`): the edit keeps its Amount for when the panel is on.
+                r.ai_denoise = defaults.ai_denoise;
                 e.luma_detail = d.luma_detail;
                 e.luma_contrast = d.luma_contrast;
                 e.chroma_detail = d.chroma_detail;
@@ -126,6 +124,7 @@ impl Panel {
             // The correction a camera stores in its RAW stays: Lightroom applies it
             // outside the panel's controls (inferred; not yet measured).
             Panel::LensCorrections => {
+                r.lens_file_correction = defaults.lens_file_correction;
                 r.lens_profile = false;
                 r.lens_profile_choice = defaults.lens_profile_choice.clone();
                 r.lens_ca = false;
@@ -205,6 +204,19 @@ impl Recipe {
 mod tests {
     use super::*;
 
+    /// With Detail switched off, moving AI Denoise's Amount is still Detail's change
+    /// (so editing it switches the panel back on), and the edit keeps the Amount.
+    #[test]
+    fn ai_denoise_amount_belongs_to_detail_when_it_is_off() {
+        let mut before = Recipe::default();
+        before.ai_denoise.enabled = true;
+        before.panels.set(Panel::Detail, PanelState::Off);
+        let mut after = before.clone();
+        after.ai_denoise.amount = 0.8;
+        assert!(Panel::Detail.holds_change(&before, &after));
+        assert!(!after.as_rendered().ai_denoise.renders());
+        assert_eq!(after.ai_denoise.amount, 0.8);
+    }
     #[test]
     fn grain_and_vignette_panel_does_not_bypass_or_reset_film_effects() {
         let mut r = Recipe::default();
@@ -253,6 +265,7 @@ mod tests {
             feather: 0.5,
             opacity: 1.,
             offset: [0.2, 0.],
+            patch: None,
         });
         assert!(Panel::SpotRemoval.holds_change(&before, &after));
         // Detail's reset sets the default sharpening.

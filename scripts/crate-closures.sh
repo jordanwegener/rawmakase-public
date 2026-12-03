@@ -8,11 +8,11 @@
 #
 # The catalog's bundled SQLite (libsqlite3-sys) is intended and allowed. The
 # renderer has wgpu for its GPU preview port. RAW files are read by
-# RAWmakase's own decoders (rawmakase-raw) and colour is managed in Rust
+# RAWmakase's own decoders (rawmakase-raw) and color is managed in Rust
 # (moxcms): no crate may bring a C RAW library (LibRaw) or Little CMS back,
-# whether as a crate or linked by a build script. Export reads Inter and
-# the installed-font directories from fastframe-fonts, which brings egui (but
-# no window or GPU backend) along.
+# whether as a crate or linked by a build script. Export resolves system fonts and
+# lists installed-font directories itself, so no GUI crate reaches it;
+# only the app uses fastframe-fonts, for its interface.
 set -euo pipefail
 
 gui='egui.*|eframe|epaint|winit|fastframe-fonts'
@@ -20,15 +20,21 @@ gui='egui.*|eframe|epaint|winit|fastframe-fonts'
 c_imaging='lcms2.*|.*lcms.*|libraw.*|.*-libraw.*|rsraw.*'
 native="rawmakase-decode|rawmakase-raw|$c_imaging"
 # The ONNX Runtime binding opens a library at run time. Only the app composes it: no
-# value, file-format, catalog or rendering crate may reach it, so saved masks render
-# without any inference installed.
-inference='rawmakase-inference|ort.*'
+# value, file-format, catalog or rendering crate may reach it or the selection models
+# built on it, so saved masks render without any inference installed.
+inference='rawmakase-inference|rawmakase-selection|ort.*'
 leaf="rawmakase|wgpu.*|naga|$gui|$native|$inference"
 status=0
+# `check crate forbidden [allowed]` with every feature on; FEATURES, when set,
+# names the features to check with instead.
 check() {
     local crate=$1 forbidden="^($2) "
+    local features=(--all-features)
+    if [ -n "${FEATURES:-}" ]; then
+        features=(--features "$FEATURES")
+    fi
     # Every platform's dependencies, not only this machine's.
-    found=$(cargo tree --locked -p "$crate" --all-features --target all -e normal,build \
+    found=$(cargo tree --locked -p "$crate" "${features[@]}" --target all -e normal,build \
         --prefix none --format '{p}' | sort -u | grep -E "$forbidden" || true)
     if [ -n "${3:-}" ]; then
         found=$(echo "$found" | grep -Ev "^($3) " || true)
@@ -39,7 +45,13 @@ check() {
         status=1
     fi
 }
-for crate in rawmakase-tiff rawmakase-model rawmakase-interop rawmakase-catalog rawmakase-protocol; do
+for crate in rawmakase-cancel rawmakase-pack rawmakase-fs rawmakase-tiff rawmakase-model rawmakase-interop rawmakase-editing rawmakase-catalog rawmakase-protocol; do
+    check "$crate" "$leaf"
+done
+# The extension protocol, the SDK, the host and cargo-rawmakase build without the
+# app, a GPU, a GUI, native imaging libraries or inference: extension programs
+# and their authors' tools stay as light as the control clients.
+for crate in rawmakase-extension-protocol rawmakase-extension rawmakase-extensions rawmakase-example rawmakase-midi cargo-rawmakase; do
     check "$crate" "$leaf"
 done
 check rawmakase-engine "rawmakase|rawmakase-catalog|rawmakase-export|$gui|$native|$inference"
@@ -50,7 +62,10 @@ check rawmakase-engine "rawmakase|rawmakase-catalog|rawmakase-export|$gui|$nativ
 # workspace may turn asm on. Drop the exception once rav1d makes them optional,
 # or the AV1 decoder needs no build script.
 rav1d_build='cc|nasm-rs'
-check rawmakase-decode "rawmakase|rawmakase-catalog|rawmakase-export|cc|nasm.*|cmake|pkg-config|$gui|$c_imaging|$inference" "$rav1d_build"
+# Decoding writes no encoded image either: the JPEG XL encoders, which export
+# writes its JPEG XL files with, stay export's.
+encoders='zune-jpegxl|jixel'
+check rawmakase-decode "rawmakase|rawmakase-catalog|rawmakase-export|cc|nasm.*|cmake|pkg-config|$encoders|$gui|$c_imaging|$inference" "$rav1d_build"
 decode_tree=$(cargo tree --locked -p rawmakase-decode --all-features --target all -e normal,build \
     --prefix none --format '{p}')
 for dep in cc nasm-rs; do
@@ -70,15 +85,62 @@ if [ -n "$asm" ]; then
     echo "$asm" | sed 's/^/    /' >&2
     status=1
 fi
-check rawmakase-export "rawmakase|eframe|winit|egui-wgpu|egui-winit|egui_extras|$c_imaging|$inference"
-# Inference itself is a leaf: it takes pixels and returns coverage, and knows no
-# workspace crate, window, GPU or imaging library.
-check rawmakase-inference "rawmakase|rawmakase-model|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|rawmakase-protocol|wgpu.*|naga|$gui|$native"
-# The remote worker and its client sit on top of inference alone: the protocol
+check rawmakase-export "rawmakase|$gui|$c_imaging|$inference"
+# The library is what an app outside the workspace links: never the app, its
+# GUI (egui's parts emath and ecolor named too), its file chooser or the
+# extension host, and no C imaging library or HTTP client. Inference comes
+# only with the `ai-denoise` feature: every other feature on, it has none.
+check rawmakase-core "rawmakase|rawmakase-extensions|rfd|emath|ecolor|ureq|rustls.*|$gui|$c_imaging"
+FEATURES=edit,export,gpu-metal,gpu-vulkan,gpu-dx12 check rawmakase-core "$inference"
+# Merge to HDR reads RAWs through decoding and writes DNGs: no app, catalog,
+# export, window, GUI, C imaging library or inference.
+check rawmakase-hdr-merge "rawmakase|rawmakase-catalog|rawmakase-export|rawmakase-denoise|$gui|$c_imaging|$inference"
+# Photo Merge > Panorama reads RAWs through decoding: no app, catalog, export,
+# window, GUI, C imaging library or inference.
+check rawmakase-pano "rawmakase|rawmakase-catalog|rawmakase-export|rawmakase-denoise|$gui|$c_imaging|$inference"
+# Inference itself is a leaf: it runs the ONNX Runtime and AI Denoise's model,
+# and knows no workspace crate but the cancellation token and the pack record
+# (not the selection models or the remote worker built on it), and no window,
+# GPU or imaging library.
+check rawmakase-inference "rawmakase|rawmakase-model|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|rawmakase-protocol|rawmakase-selection|rawmakase-remote|wgpu.*|naga|$gui|$native"
+# AI Denoise's service sits on inference and decoding: no app, catalog,
+# export, selection model, installer or HTTP client (whether its pack is
+# installed is rawmakase-pack's to answer), window, GUI or C imaging library. It
+# reaches wgpu only through the renderer, whose decoded-image types it passes on.
+check rawmakase-denoise "rawmakase|rawmakase-catalog|rawmakase-export|rawmakase-selection|rawmakase-remote|rawmakase-install|ureq|rustls.*|$gui|$c_imaging"
+# What RAWmakase downloads on request is checked and put in a folder its
+# caller names: no workspace crate but the model and the pack record, and no
+# inference, GPU, GUI or native imaging library (an HTTPS client brings ring,
+# built from C, which decoding's trees must not share).
+check rawmakase-install "rawmakase|rawmakase-inference|rawmakase-selection|rawmakase-engine|rawmakase-decode|rawmakase-raw|rawmakase-interop|rawmakase-catalog|wgpu.*|naga|$gui|$native|$inference"
+# The selection models take pixels and return coverage: no workspace crate but
+# inference, the cancellation token and the pack record, and no edit, catalog,
+# renderer, decoder, extension host, window, GPU or imaging library.
+check rawmakase-selection "rawmakase|rawmakase-model|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|rawmakase-protocol|rawmakase-remote|rawmakase-extension.*|wgpu.*|naga|$gui|$native"
+# The remote worker and its client sit on top of the selection models and inference (and the cancellation token) alone: the protocol
 # and the worker know no catalog, renderer, GUI or native library, and only the
-# app composes the client.
+# AI masks extension composes the client.
 check rawmakase-remote "rawmakase|rawmakase-model|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|rawmakase-protocol|wgpu.*|naga|$gui|$native"
-# RAWmakase's own RAW decoders sit on the TIFF reader alone: no workspace crate
+# The AI masks extension sits on the selection models, the remote client and
+# the installer: no catalog, renderer, decoder, GUI, GPU or native imaging
+# library.
+check rawmakase-ai-masks "rawmakase|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-interop|rawmakase-decode|wgpu.*|naga|$gui|$native"
+# The MCP server is a client of the control protocol alone: no workspace crate
+# but the protocol and the control client, and no GPU, GUI, native library or
+# inference.
+check rawmakase-mcp "rawmakase|rawmakase-cancel|rawmakase-fs|rawmakase-tiff|rawmakase-model|rawmakase-interop|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-decode|rawmakase-remote|wgpu.*|naga|$gui|$native|$inference"
+# The app runs the bundled MCP program (`rawmakase mcp`) and never links it:
+# no MCP server or its runtime in the app binary. (tokio still appears in the
+# app's tree for wasm targets only, through wasm-bindgen-futures.)
+check rawmakase "rawmakase-mcp|rmcp.*"
+# Nor does it link the bundled MIDI program, or a MIDI library: MIDI input is
+# that program's (extensions/midi), which the app starts beside it.
+check rawmakase "rawmakase-midi|midir|coremidi|alsa.*"
+# Nor the bundled AI masks program, the selection models it runs or the
+# remote worker's client (extensions/ai-masks): the app runs AI Denoise on
+# rawmakase-inference alone.
+check rawmakase "rawmakase-ai-masks|rawmakase-selection|rawmakase-remote"
+# RAWmakase's own RAW decoders sit on the TIFF reader and the cancellation token alone: no workspace crate
 # above them, no GPU, GUI or inference, and nothing built from C (no build
 # script crates).
 check rawmakase-raw "rawmakase|rawmakase-model|rawmakase-interop|rawmakase-catalog|rawmakase-engine|rawmakase-export|rawmakase-decode|rawmakase-protocol|rawmakase-remote|wgpu.*|naga|cc|pkg-config|$gui|$c_imaging|$inference"
@@ -108,19 +170,50 @@ if [ -n "$linking" ]; then
 fi
 # The app and export reach the decoders only through rawmakase-decode's raw
 # adapter: no direct dependency and no rawmakase_raw path anywhere else.
-for manifest in Cargo.toml crates/*/Cargo.toml tools/*/Cargo.toml; do
+for manifest in Cargo.toml crates/*/Cargo.toml tools/*/Cargo.toml extensions/*/Cargo.toml; do
     case "$manifest" in crates/rawmakase-decode/*|crates/rawmakase-raw/*) continue ;; esac
     if grep -q '^rawmakase-raw' "$manifest"; then
         echo "$manifest must not depend on rawmakase-raw (only rawmakase-decode's raw adapter uses it)" >&2
         status=1
     fi
 done
-paths=$(grep -rln 'rawmakase_raw::' --include='*.rs' src crates tools examples tests \
+# The files Git keeps or would keep: an example's build and Node folders,
+# which it ignores, are not searched.
+paths=$(git grep -l --untracked 'rawmakase_raw::' -- '*.rs' \
+    | grep -E '^(src|crates|tools|extensions|examples|tests)/' \
     | grep -v -e '^crates/rawmakase-decode/src/raw/' -e '^crates/rawmakase-raw/' || true)
 if [ -n "$paths" ]; then
     echo "rawmakase_raw is used outside rawmakase-decode's raw adapter:" >&2
     echo "$paths" | sed 's/^/    /' >&2
     status=1
 fi
+# The reference apps (examples/*/, each a workspace of its own) link the
+# library as a stranger's app would, and their trees keep out what the
+# library's does, read from each one's own lock file: the app, its GUI, file
+# chooser and extension host, and no C imaging library, SQLite, HTTP client
+# or ONNX Runtime binding (the plan's eighth measure).
+apps='sqlite.*|libsqlite3-sys|rusqlite|reqwest|ureq|hyper|isahc|curl.*|attohttpc'
+for manifest in $(git ls-files 'examples/*/Cargo.toml'); do
+    # A tree that can't be read (a lock file out of date) fails the check,
+    # rather than reading as a tree with nothing forbidden in it.
+    if ! tree=$(cargo tree --locked --manifest-path "$manifest" --all-features --target all \
+        -e normal,build --prefix none --format '{p}'); then
+        echo "$manifest: its tree can't be read from its lock file" >&2
+        status=1
+        continue
+    fi
+    found=$(echo "$tree" | sort -u \
+        | grep -E "^(rawmakase|rawmakase-extensions|rawmakase-catalog|rfd|emath|ecolor|$gui|$c_imaging|$inference|$apps) " || true)
+    if [ -n "$found" ]; then
+        echo "$manifest must not depend on:" >&2
+        echo "$found" | sed 's/^/    /' >&2
+        status=1
+    fi
+    deps=$(grep -oE '^rawmakase-[a-z-]+' "$manifest" | sort -u || true)
+    if [ "$deps" != "rawmakase-core" ]; then
+        echo "$manifest names one RAWmakase crate, rawmakase-core, not: $deps" >&2
+        status=1
+    fi
+done
 [ "$status" -eq 0 ] && echo "The extracted crates depend on no app, GPU, GUI or native imaging crate beyond their own, and nothing links a C RAW library or Little CMS."
 exit "$status"

@@ -15,7 +15,7 @@ use crate::error::{Error, Result, corrupt};
 use crate::info::{Cfa, RawInfo};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
-use std::sync::atomic::{AtomicBool, Ordering};
+use rawmakase_cancel::Cancel;
 
 /// The raw block's header size, after which the rows start.
 const HEADER: u64 = 32768;
@@ -204,14 +204,14 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &BrcmPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let width = plan.width as usize;
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
     let start = usize::try_from(plan.data).map_err(|_| corrupt("Broadcom data"))?;
     let rows = bytes.get(start..).unwrap_or(&[]);
     for (y, out) in data.chunks_exact_mut(width).enumerate() {
-        if y % 64 == 0 && cancel.load(Ordering::Relaxed) {
+        if y % 64 == 0 && cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         // Truncated files keep what they have.
@@ -233,7 +233,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [0, 0, info.width, info.height],
         black: [plan.black; 4],
         black_pattern: (0, 0, Vec::new()),
@@ -242,40 +242,44 @@ pub(crate) fn decode(
     })
 }
 
+/// `jpeg`, a byte, then a raw block of `sensor` of 8 × 2: a Raspberry Pi's
+/// file, for tests here and in other crates.
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn test_file(jpeg: &[u8], sensor: &str, bits: u8) -> Vec<u8> {
+    let mut out = jpeg.to_vec();
+    out.push(b'@');
+    let at = out.len();
+    out.extend(b"BRCMo\0\0\0");
+    out.resize(at + 16, 0);
+    out.extend(sensor.as_bytes());
+    out.resize(at + 0xa0, 0);
+    out.extend(16u16.to_le_bytes());
+    out.resize(at + 0xd0, 0);
+    out.extend(8u16.to_le_bytes());
+    out.extend(2u16.to_le_bytes());
+    out.resize(at + 0xf6, 0);
+    out.push(bits);
+    out.resize(at + HEADER as usize, 0);
+    // Each row: samples 4, 5, 6, 7 (high bits 1, low bits 0, 1, 2, 3),
+    // twice, then padding.
+    for _ in 0..2 {
+        for _ in 0..2 {
+            out.extend([1, 1, 1, 1, 0b11_10_01_00]);
+        }
+        out.extend([0xaa; 6]);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_file as with_jpeg;
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     /// An empty JPEG, then a raw block of `sensor` of 8 × 2.
     fn file(sensor: &str, bits: u8) -> Vec<u8> {
         with_jpeg(&[0xff, 0xd8, 0xff, 0xd9], sensor, bits)
-    }
-
-    /// `jpeg`, a byte, then a raw block of `sensor` of 8 × 2.
-    fn with_jpeg(jpeg: &[u8], sensor: &str, bits: u8) -> Vec<u8> {
-        let mut out = jpeg.to_vec();
-        out.push(b'@');
-        let at = out.len();
-        out.extend(b"BRCMo\0\0\0");
-        out.resize(at + 16, 0);
-        out.extend(sensor.as_bytes());
-        out.resize(at + 0xa0, 0);
-        out.extend(16u16.to_le_bytes());
-        out.resize(at + 0xd0, 0);
-        out.extend(8u16.to_le_bytes());
-        out.extend(2u16.to_le_bytes());
-        out.resize(at + 0xf6, 0);
-        out.push(bits);
-        out.resize(at + HEADER as usize, 0);
-        // Each row: samples 4, 5, 6, 7 (high bits 1, low bits 0, 1, 2, 3),
-        // twice, then padding.
-        for _ in 0..2 {
-            for _ in 0..2 {
-                out.extend([1, 1, 1, 1, 0b11_10_01_00]);
-            }
-            out.extend([0xaa; 6]);
-        }
-        out
     }
 
     #[test]
@@ -287,12 +291,12 @@ mod tests {
             (info.make.as_str(), info.model.as_str()),
             ("Broadcom", "RPi IMX219")
         );
-        let s = crate::decode(&info, &f, &AtomicBool::new(false)).unwrap();
-        assert_eq!(&s.data[..8], &[4, 5, 6, 7, 4, 5, 6, 7]);
+        let s = crate::decode(&info, &f, Cancel::NEVER).unwrap();
+        assert_eq!(&s.data.u16s()[..8], &[4, 5, 6, 7, 4, 5, 6, 7]);
         assert_eq!((s.black, s.white), ([66; 4], 1023));
         assert_eq!(&crate::preview(&info, &f).unwrap()[..], &f[..4]);
         assert_eq!(
-            crate::decode(&info, &f, &AtomicBool::new(true)).unwrap_err(),
+            crate::decode(&info, &f, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
             Error::Cancelled
         );
         assert!(matches!(
@@ -305,7 +309,7 @@ mod tests {
         ));
         for end in 0..f.len().min(40000) {
             if let Ok(info) = crate::open(&f[..end]) {
-                let _ = crate::decode(&info, &f[..end], &AtomicBool::new(false));
+                let _ = crate::decode(&info, &f[..end], Cancel::NEVER);
             }
         }
         assert_eq!(
@@ -344,8 +348,8 @@ mod tests {
         let f = with_jpeg(&jpeg, "imx219 version 1.0", 10);
         let info = crate::open(&f).unwrap();
         assert_eq!(info.variant, Variant::BrcmPacked);
-        let s = crate::decode(&info, &f, &AtomicBool::new(false)).unwrap();
-        assert_eq!(&s.data[..4], &[4, 5, 6, 7]);
+        let s = crate::decode(&info, &f, Cancel::NEVER).unwrap();
+        assert_eq!(&s.data.u16s()[..4], &[4, 5, 6, 7]);
         assert_eq!(&crate::preview(&info, &f).unwrap()[..], &jpeg[..]);
         // A block whose rows are not in the file is none.
         assert!(!is_brcm(&f[..f.len() - 1]));
@@ -357,5 +361,16 @@ mod tests {
         let mut f = jpeg_with_app2(b"x");
         f.resize(24_000_000, 0);
         assert_eq!(crate::open(&f).unwrap_err(), Error::NotRaw);
+    }
+
+    /// A Raspberry Pi's RAW starts as a JPEG does, but is no rendered file,
+    /// whatever its name; the same JPEG without the block is one.
+    #[test]
+    fn a_raspberry_pi_raw_is_not_a_rendered_file() -> std::io::Result<()> {
+        let raw = file("imx219 version 1.0", 10);
+        assert!(!crate::is_rendered(&mut std::io::Cursor::new(&raw))?);
+        let jpeg = jpeg_with_app2(b"x");
+        assert!(crate::is_rendered(&mut std::io::Cursor::new(&jpeg))?);
+        Ok(())
     }
 }

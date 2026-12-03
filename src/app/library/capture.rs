@@ -28,12 +28,12 @@ impl Library {
         }
         // One pass over the photos: whether each folder has one online.
         let mut online: HashMap<FolderId, bool> = HashMap::new();
-        for p in &self.session.photos {
+        for p in self.session.photos() {
             *online.entry(p.folder).or_default() |= self.is_available(&p.path);
         }
         let missing = self
             .session
-            .folders
+            .folders()
             .iter()
             .filter(|f| online.get(&f.id) == Some(&false))
             .count();
@@ -41,7 +41,7 @@ impl Library {
             self.messages.warn(format!(
                 "{} found on this computer. Locate them in Preferences › Catalog › \
                  Folder locations, or right-click a folder.",
-                super::super::widgets::plural(missing, "folder isn't", "folders aren't")
+                crate::app::ui::widgets::plural(missing, "folder isn't", "folders aren't")
             ));
         }
     }
@@ -53,7 +53,9 @@ impl Library {
         self.session
             .start_capture_times(|path| availability.is_available(path));
     }
-    /// Saves the capture times read so far and sorts the photos again.
+    /// Saves the capture times read so far and sorts the photos again; the
+    /// locations the same reads found show in the Metadata panel and on the
+    /// map.
     pub(super) fn poll_capture_times(&mut self) {
         let polled = self.session.poll_capture_times();
         if let Some(e) = polled.error {
@@ -62,8 +64,11 @@ impl Library {
             self.messages
                 .fail(format!("Capture times could not be saved: {e}"));
         }
-        if !polled.saved.is_empty() {
+        if !polled.saved.times.is_empty() {
             self.resort_by_capture_time();
+        }
+        if !polled.saved.located.is_empty() {
+            self.fields.reload();
         }
         if polled.start_again {
             // Photos added while it ran.
@@ -75,10 +80,6 @@ impl Library {
     /// was on screen.
     pub(super) fn resort_by_capture_time(&mut self) {
         self.sort_keys = None;
-        self.resort_in_place(|library| {
-            library.session.photos.sort_by(|a, b| {
-                (&a.captured, &a.filename, a.id).cmp(&(&b.captured, &b.filename, b.id))
-            });
-        });
+        self.resort_in_place(|library| library.session.sort_photos_by_capture_time());
     }
 }

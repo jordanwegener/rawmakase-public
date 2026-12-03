@@ -1,5 +1,8 @@
 use super::PhotoMeasures;
 use super::Preset;
+use crate::lens::lensfun::installed::Handle;
+use crate::model::camera_raw as crs;
+use crate::model::color_grading::Region;
 use crate::model::recipe::Recipe;
 use crate::{camera_data::Metadata, camera_profiles::CameraProfile};
 use anyhow::{Context, Result, ensure};
@@ -19,7 +22,7 @@ fn number(values: &BTreeMap<String, String>, key: &str) -> Result<Option<f32>> {
         })
         .transpose()
 }
-fn boolean(values: &BTreeMap<String, String>, key: &str) -> Result<Option<bool>> {
+pub(crate) fn boolean(values: &BTreeMap<String, String>, key: &str) -> Result<Option<bool>> {
     values
         .get(key)
         // Lightroom writes some flags empty (e.g. ConvertToGrayscale=""),
@@ -34,14 +37,14 @@ fn boolean(values: &BTreeMap<String, String>, key: &str) -> Result<Option<bool>>
 }
 /// The settings Lightroom's Auto Settings sets.
 pub(crate) const AUTO_TONE_KEYS: [&str; 8] = [
-    "Exposure2012",
-    "Contrast2012",
-    "Highlights2012",
-    "Shadows2012",
-    "Whites2012",
-    "Blacks2012",
-    "Vibrance",
-    "Saturation",
+    crs::EXPOSURE.key,
+    crs::CONTRAST.key,
+    crs::HIGHLIGHTS.key,
+    crs::SHADOWS.key,
+    crs::WHITES.key,
+    crs::BLACKS.key,
+    crs::VIBRANCE.key,
+    crs::SATURATION.key,
 ];
 /// The value Lightroom's catalog holds in each of [`AUTO_TONE_KEYS`] while an Auto
 /// Settings is still to be measured.
@@ -62,18 +65,21 @@ struct Settings<'a> {
 impl Settings<'_> {
     /// [`Self::assign`], leaving `out` as it is for an Auto Settings still to be
     /// measured (see [`unmeasured`]).
-    fn assign_tone(&mut self, key: &str, out: &mut f32, scale: f32) -> Result<()> {
-        if unmeasured(self.values, key)? {
-            self.seen.insert(key.to_string());
+    fn assign_tone(&mut self, slider: crs::Slider, out: &mut f32) -> Result<()> {
+        if unmeasured(self.values, slider.key)? {
+            self.seen.insert(slider.key.to_string());
             return Ok(());
         }
-        let limit = if key == "Exposure2012" { 8. } else { 1. };
-        self.assign(key, out, scale, -limit, limit)
+        let limit = if slider == crs::EXPOSURE { 8. } else { 1. };
+        self.assign(slider, out, -limit, limit)
     }
-    fn assign(&mut self, key: &str, out: &mut f32, scale: f32, lo: f32, hi: f32) -> Result<()> {
+    /// `slider`'s value in recipe units into `out`, when it is set; an error outside
+    /// `lo..=hi` (in recipe units).
+    fn assign(&mut self, slider: crs::Slider, out: &mut f32, lo: f32, hi: f32) -> Result<()> {
+        let key = slider.key;
         self.seen.insert(key.to_string());
         if let Some(value) = number(self.values, key)? {
-            let value = value * scale;
+            let value = value * slider.scale();
             ensure!(
                 (lo..=hi).contains(&value),
                 "{key} is outside supported range"
@@ -115,6 +121,8 @@ const METADATA: &[&str] = &[
     "OverrideLookVignette",
     "CompatibleVersion",
     "AlreadyApplied",
+    // Lightroom 18 marks presets that may carry filters; `FilterList` holds them.
+    "AllowFilters",
     "RawFileName",
     // Marks a preset made in RAWmakase, which it may update, rename or delete.
     "RAWmakasePreset",
@@ -124,14 +132,57 @@ const METADATA: &[&str] = &[
     "RAWmakaseMarkers",
     "RAWmakaseWhiteBalanceModel",
 ];
+/// The profile named `name` that fits `m` (DCP, embedded DNG profile,
+/// built-in, or enhanced look), without any Adobe fallback.
+pub(crate) fn profile_named(
+    name: &str,
+    m: &Metadata,
+    profiles: &[Arc<CameraProfile>],
+) -> Option<Arc<CameraProfile>> {
+    profiles
+        .iter()
+        .find(|p| p.name == name && p.ensure_camera(m).is_ok())
+        .cloned()
+}
+
+/// The enhanced look named `name` (with optional `uuid`) that fits `m`,
+/// without any Adobe fallback: prefers an exact `(name, uuid)` match, then
+/// `uuid` alone (so a renamed look still resolves), or `name` alone when
+/// `uuid` is `None`. Never matches a non-enhanced DCP.
+pub(crate) fn look_named(
+    name: &str,
+    uuid: Option<&str>,
+    m: &Metadata,
+    profiles: &[Arc<CameraProfile>],
+) -> Option<Arc<CameraProfile>> {
+    let looks = || {
+        profiles
+            .iter()
+            .filter(|p| p.ensure_camera(m).is_ok())
+            .filter_map(|p| Some((p, p.enhanced.as_ref()?)))
+    };
+    looks()
+        .find(|(p, look)| {
+            p.name == name && uuid.is_none_or(|uuid| look.uuid.eq_ignore_ascii_case(uuid))
+        })
+        .or_else(|| {
+            let uuid = uuid?;
+            looks().find(|(_, look)| look.uuid.eq_ignore_ascii_case(uuid))
+        })
+        .map(|(p, _)| p)
+        .cloned()
+}
+
 impl Preset {
-    /// Apply to a private recipe, publishing only after every stage validates.
+    /// Apply to a private recipe, publishing only after every stage validates. A
+    /// Lensfun lens the settings name resolves against `lensfun`.
     pub fn apply(
         &self,
         base: &Recipe,
         m: &Metadata,
         profiles: &[Arc<CameraProfile>],
         image: Option<&dyn PhotoMeasures>,
+        lensfun: &Handle,
     ) -> Result<Recipe> {
         ensure!(self.blockers.is_empty(), "{}", self.blockers.join("; "));
         let mut settings = Settings {
@@ -140,9 +191,10 @@ impl Preset {
         };
         let mut recipe = base.clone();
         self.apply_profile(&mut settings, &mut recipe, m, profiles)?;
+        self.apply_treatment(&mut settings, &mut recipe, m, profiles)?;
         self.apply_basic(&mut settings, &mut recipe)?;
         // Auto white balance is measured on the crop, so geometry comes first.
-        self.apply_geometry(&mut settings, &mut recipe, m)?;
+        self.apply_geometry(&mut settings, &mut recipe, m, lensfun)?;
         // Before white balance: Auto measures the photo as Upright frames it.
         self.apply_upright(&mut settings, &mut recipe)?;
         self.apply_white_balance(&mut settings, &mut recipe, m, image)?;
@@ -153,27 +205,29 @@ impl Preset {
         self.apply_auto_gray_mix(&mut settings, &mut recipe, m, image)?;
         self.apply_auto_tone(&mut settings, &mut recipe, image)?;
         self.apply_panels(&mut settings, &mut recipe)?;
+        self.apply_hdr(&mut settings, &mut recipe)?;
         let skipped = self.apply_local(&mut recipe, m);
         ensure!(skipped.is_empty(), "{}", skipped.join("; "));
         self.validate_remaining(&mut settings, m)?;
         self.keep_upright_fitting(base, &mut recipe);
         recipe.preset_name = self.name.clone();
-        recipe.preset_settings = self.settings.clone();
         recipe.validate()?;
         Ok(recipe)
     }
     /// Lightroom-style best effort: when `apply` rejects the preset (missing
     /// profile, camera restriction, unsupported settings), apply every stage
     /// that validates, keep the base values for stages that don't, and return
-    /// what was skipped. Fails only if the combined recipe is invalid.
+    /// what was skipped. Fails if the combined recipe is invalid. A Lensfun lens
+    /// resolves against `lensfun`.
     pub fn apply_lenient(
         &self,
         base: &Recipe,
         m: &Metadata,
         profiles: &[Arc<CameraProfile>],
         image: Option<&dyn PhotoMeasures>,
+        lensfun: &Handle,
     ) -> Result<(Recipe, Vec<String>)> {
-        if let Ok(recipe) = self.apply(base, m, profiles, image) {
+        if let Ok(recipe) = self.apply(base, m, profiles, image, lensfun) {
             return Ok((recipe, self.ignored_white_balance(m).into_iter().collect()));
         }
         let mut warnings = self.blockers.clone();
@@ -195,10 +249,13 @@ impl Preset {
             self.apply_profile(&mut settings.borrow_mut(), r, m, profiles)
         });
         stage(&mut recipe, &|r| {
+            self.apply_treatment(&mut settings.borrow_mut(), r, m, profiles)
+        });
+        stage(&mut recipe, &|r| {
             self.apply_basic(&mut settings.borrow_mut(), r)
         });
         stage(&mut recipe, &|r| {
-            self.apply_geometry(&mut settings.borrow_mut(), r, m)
+            self.apply_geometry(&mut settings.borrow_mut(), r, m, lensfun)
         });
         stage(&mut recipe, &|r| {
             self.apply_upright(&mut settings.borrow_mut(), r)
@@ -227,6 +284,9 @@ impl Preset {
         stage(&mut recipe, &|r| {
             self.apply_panels(&mut settings.borrow_mut(), r)
         });
+        stage(&mut recipe, &|r| {
+            self.apply_hdr(&mut settings.borrow_mut(), r)
+        });
         stage(&mut recipe, &|_| {
             self.validate_remaining(&mut settings.borrow_mut(), m)
         });
@@ -235,7 +295,6 @@ impl Preset {
         warnings.extend(skipped);
         self.keep_upright_fitting(base, &mut recipe);
         recipe.preset_name = self.name.clone();
-        recipe.preset_settings = self.settings.clone();
         recipe.validate()?;
         Ok((recipe, warnings))
     }
@@ -280,57 +339,32 @@ impl Preset {
         m: &Metadata,
         profiles: &[Arc<CameraProfile>],
     ) -> Option<Arc<CameraProfile>> {
-        let find = |name: &str| {
-            profiles
-                .iter()
-                .find(|p| p.name == name && p.ensure_camera(m).is_ok())
-                .cloned()
-        };
-        find(name).or_else(|| {
+        profile_named(name, m, profiles).or_else(|| {
             if !self.falls_back() {
                 return None;
             }
             match name {
                 "Adobe Standard" => crate::camera_profiles::builtin(m)
-                    .or_else(|| find(crate::camera_profiles::open::STANDARD)),
-                "Adobe Color" => find(crate::camera_profiles::open::COLOR),
+                    .or_else(|| profile_named(crate::camera_profiles::open::STANDARD, m, profiles)),
+                "Adobe Color" => profile_named(crate::camera_profiles::open::COLOR, m, profiles),
                 _ => None,
             }
         })
     }
     /// The imported enhanced look this preset names (Lightroom writes Adobe Color and
     /// the other Adobe looks as a `Look` over Adobe Standard). Where `resolve_profile`
-    /// falls back, Adobe Color falls back to RAWmakase Color too.
+    /// falls back, Adobe Color falls back to RAWmakase Color too. A look renamed in
+    /// the library since is found by the UUID the preset carries.
     fn resolve_look(
         &self,
         m: &Metadata,
         profiles: &[Arc<CameraProfile>],
     ) -> Option<Arc<CameraProfile>> {
-        profiles
-            .iter()
-            .find(|p| {
-                p.name == self.look
-                    && p.ensure_camera(m).is_ok()
-                    && p.enhanced.as_ref().is_some_and(|look| {
-                        self.settings
-                            .get("RAWmakaseLookUUID")
-                            .is_none_or(|uuid| look.uuid.eq_ignore_ascii_case(uuid))
-                    })
-            })
-            .cloned()
-            .or_else(|| {
-                (self.falls_back() && self.look == "Adobe Color")
-                    .then(|| {
-                        profiles
-                            .iter()
-                            .find(|p| {
-                                p.name == crate::camera_profiles::open::COLOR
-                                    && p.ensure_camera(m).is_ok()
-                            })
-                            .cloned()
-                    })
-                    .flatten()
-            })
+        look_named(&self.look, self.look_uuid(), m, profiles).or_else(|| {
+            (self.falls_back() && self.look == "Adobe Color")
+                .then(|| profile_named(crate::camera_profiles::open::COLOR, m, profiles))
+                .flatten()
+        })
     }
     /// The fitted camera look these settings carry (`rawmakase:FittedProfile`), for
     /// a look that names one: an error when it is missing, damaged, altered or for
@@ -351,6 +385,13 @@ impl Preset {
             );
         }
         Ok(Some(p))
+    }
+    /// The UUID of the look this preset names, when it carries one.
+    fn look_uuid(&self) -> Option<&str> {
+        self.settings
+            .get("RAWmakaseLookUUID")
+            .map(String::as_str)
+            .filter(|uuid| !uuid.is_empty())
     }
     /// Whether this preset's look, if it names one, can be rendered here.
     pub fn look_available(&self, m: &Metadata, profiles: &[Arc<CameraProfile>]) -> bool {
@@ -374,7 +415,14 @@ impl Preset {
         } else {
             (self.look.as_str(), self.resolve_look(m, profiles)?)
         };
-        (used.name != name).then(|| (name.to_string(), used.name.clone()))
+        // The very look, renamed in the library since, stands in for nothing.
+        let same_look = !self.look.is_empty()
+            && self.look_uuid().is_some_and(|uuid| {
+                used.enhanced
+                    .as_ref()
+                    .is_some_and(|look| look.uuid.eq_ignore_ascii_case(uuid))
+            });
+        (used.name != name && !same_look).then(|| (name.to_string(), used.name.clone()))
     }
     fn apply_profile(
         &self,
@@ -405,10 +453,12 @@ impl Preset {
             r.profile = Some(Arc::new(fitted));
         } else {
             if let Some(name) = self.requested_profile() {
-                r.profile =
-                    Some(self.resolve_profile(name, m, profiles).with_context(|| {
-                        format!("Missing camera profile ‘{name}’ for {}", m.model)
-                    })?);
+                r.profile = Some(self.resolve_profile(name, m, profiles).ok_or_else(|| {
+                    rawmakase_model::error::MissingProfile::new(format!(
+                        "Missing camera profile ‘{name}’ for {}",
+                        m.model
+                    ))
+                })?);
             }
             if !self.look.is_empty() {
                 r.profile = Some(self.resolve_look(m, profiles).with_context(|| {
@@ -437,26 +487,34 @@ impl Preset {
     }
 
     fn apply_basic(&self, settings: &mut Settings<'_>, r: &mut Recipe) -> Result<()> {
-        settings.assign_tone("Exposure2012", &mut r.exposure, 1.)?;
-        settings.assign_tone("Contrast2012", &mut r.contrast, 0.01)?;
-        settings.assign_tone("Highlights2012", &mut r.highlights, 0.01)?;
-        settings.assign_tone("Shadows2012", &mut r.shadows, 0.01)?;
-        settings.assign_tone("Whites2012", &mut r.whites, 0.01)?;
-        settings.assign_tone("Blacks2012", &mut r.blacks, 0.01)?;
-        settings.assign_tone("Saturation", &mut r.saturation, 0.01)?;
-        settings.assign_tone("Vibrance", &mut r.vibrance, 0.01)?;
-        settings.assign("Sharpness", &mut r.sharpening, 1. / 150., 0., 1.)?;
-        settings.assign("SharpenRadius", &mut r.sharpening_radius, 1., 0.5, 3.)?;
-        settings.assign("SharpenDetail", &mut r.sharpening_detail, 0.01, 0., 1.)?;
-        settings.assign(
-            "SharpenEdgeMasking",
-            &mut r.sharpening_masking,
-            0.01,
-            0.,
-            1.,
-        )?;
-        settings.assign("LuminanceSmoothing", &mut r.noise_luma, 0.01, 0., 1.)?;
-        settings.assign("ColorNoiseReduction", &mut r.noise_chroma, 0.01, 0., 1.)?;
+        settings.assign_tone(crs::EXPOSURE, &mut r.exposure)?;
+        settings.assign_tone(crs::CONTRAST, &mut r.contrast)?;
+        settings.assign_tone(crs::HIGHLIGHTS, &mut r.highlights)?;
+        settings.assign_tone(crs::SHADOWS, &mut r.shadows)?;
+        settings.assign_tone(crs::WHITES, &mut r.whites)?;
+        settings.assign_tone(crs::BLACKS, &mut r.blacks)?;
+        settings.assign_tone(crs::SATURATION, &mut r.saturation)?;
+        settings.assign_tone(crs::VIBRANCE, &mut r.vibrance)?;
+        settings.assign(crs::SHARPNESS, &mut r.sharpening, 0., 1.)?;
+        settings.assign(crs::SHARPEN_RADIUS, &mut r.sharpening_radius, 0.5, 3.)?;
+        settings.assign(crs::SHARPEN_DETAIL, &mut r.sharpening_detail, 0., 1.)?;
+        settings.assign(crs::SHARPEN_EDGE_MASKING, &mut r.sharpening_masking, 0., 1.)?;
+        settings.assign(crs::LUMINANCE_SMOOTHING, &mut r.noise_luma, 0., 1.)?;
+        settings.assign(crs::COLOR_NOISE_REDUCTION, &mut r.noise_chroma, 0., 1.)?;
+        // Lightroom's Denoise, from the Enhance filter (`filter_list`): AI Denoise at its
+        // Amount. Without one, the photo's own setting stays.
+        let key = super::filter_list::AI_DENOISE;
+        settings.seen.insert(key.into());
+        if let Some(amount) = number(settings.values, key)? {
+            ensure!(
+                (0. ..=100.).contains(&amount),
+                "{key} is outside supported range"
+            );
+            r.ai_denoise = crate::model::ai_denoise::AiDenoise {
+                enabled: true,
+                amount: amount / 100.,
+            };
+        }
         Ok(())
     }
 
@@ -563,13 +621,12 @@ impl Preset {
             Some(other) => anyhow::bail!("Unsupported white balance mode: {other}"),
         }
         settings.assign(
-            "IncrementalTemperature",
+            crs::INCREMENTAL_TEMPERATURE,
             &mut r.incremental_temperature,
-            1.,
             -100.,
             100.,
         )?;
-        settings.assign("IncrementalTint", &mut r.incremental_tint, 1., -100., 100.)?;
+        settings.assign(crs::INCREMENTAL_TINT, &mut r.incremental_tint, -100., 100.)?;
         if given {
             r.update_wb(m);
             r.auto_white_balance = None;
@@ -579,8 +636,9 @@ impl Preset {
 
     /// The note for white balance these settings carry that photo `m` ignores:
     /// Kelvin Temperature and Tint, and the named modes they stand for, apply to RAW
-    /// files only, as in Lightroom.
-    pub(crate) fn ignored_white_balance(&self, m: &Metadata) -> Option<String> {
+    /// files only, as in Lightroom. [`Preset::apply`] leaves it out without
+    /// saying so; [`Preset::apply_lenient`] says so.
+    pub fn ignored_white_balance(&self, m: &Metadata) -> Option<String> {
         let v = &self.settings;
         let kelvin = v.contains_key("Temperature")
             || v.contains_key("Tint")
@@ -601,82 +659,39 @@ impl Preset {
                 v.get("ColorVariance").map(String::as_str),
             )?;
         }
-        let bands = [
-            "Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta",
-        ];
-        for (i, band) in bands.iter().enumerate() {
-            for (j, control) in ["Hue", "Saturation", "Luminance"].iter().enumerate() {
-                settings.assign(
-                    &format!("{control}Adjustment{band}"),
-                    &mut r.hsl[i][j],
-                    0.01,
-                    -1.,
-                    1.,
-                )?;
+        let bands = crs::HSL.iter().zip(&mut r.hsl);
+        for ((sliders, band), (gray_slider, gray)) in
+            bands.zip(crs::GRAY_MIXER.iter().zip(&mut r.effects.gray_mix))
+        {
+            for (slider, value) in sliders.iter().zip(band) {
+                settings.assign(*slider, value, -1., 1.)?;
             }
-            settings.assign(
-                &format!("GrayMixer{band}"),
-                &mut r.effects.gray_mix[i],
-                0.01,
-                -1.,
-                1.,
-            )?;
+            settings.assign(*gray_slider, gray, -1., 1.)?;
         }
-        for (i, band) in ["Red", "Green", "Blue"].iter().enumerate() {
-            settings.assign(
-                &format!("{band}Hue"),
-                &mut r.effects.calibration[i][0],
-                0.01,
-                -1.,
-                1.,
-            )?;
-            settings.assign(
-                &format!("{band}Saturation"),
-                &mut r.effects.calibration[i][1],
-                0.01,
-                -1.,
-                1.,
-            )?;
+        for (sliders, primary) in crs::CALIBRATION.iter().zip(&mut r.effects.calibration) {
+            for (slider, value) in sliders.iter().zip(primary) {
+                settings.assign(*slider, value, -1., 1.)?;
+            }
         }
-        settings.assign("ShadowTint", &mut r.effects.shadow_tint, 0.01, -1., 1.)?;
+        settings.assign(crs::SHADOW_TINT, &mut r.effects.shadow_tint, -1., 1.)?;
         Ok(())
     }
 
     fn apply_curves(&self, settings: &mut Settings<'_>, r: &mut Recipe) -> Result<()> {
-        let v = settings.values;
-        for (i, name) in ["Shadows", "Darks", "Lights", "Highlights"]
-            .iter()
-            .enumerate()
-        {
-            settings.assign(
-                &format!("Parametric{name}"),
-                &mut r.effects.parametric[i],
-                0.01,
-                -1.,
-                1.,
-            )?;
+        for (slider, value) in crs::PARAMETRIC.iter().zip(&mut r.effects.parametric) {
+            settings.assign(*slider, value, -1., 1.)?;
         }
         settings.assign(
-            "CurveRefineSaturation",
+            crs::CURVE_REFINE_SATURATION,
             &mut r.curve_saturation,
-            0.01,
             0.,
             2.,
         )?;
-        for (i, name) in ["Shadow", "Midtone", "Highlight"].iter().enumerate() {
-            settings.assign(
-                &format!("Parametric{name}Split"),
-                &mut r.effects.splits[i],
-                0.01,
-                0.01,
-                0.99,
-            )?;
+        for (slider, value) in crs::PARAMETRIC_SPLITS.iter().zip(&mut r.effects.splits) {
+            settings.assign(*slider, value, 0.01, 0.99)?;
         }
-        if let Some(c) = self
-            .curves
-            .get("ToneCurvePV2012")
-            .or_else(|| self.curves.get("ToneCurve"))
-        {
+        let [first, second] = self.point_curve_keys();
+        if let Some(c) = self.curves.get(first).or_else(|| self.curves.get(second)) {
             r.curve = c.clone();
         }
         // Camera Raw reads the Red, Green and Blue curves only as the full set, with
@@ -687,11 +702,41 @@ impl Preset {
                 ["Red", "Green", "Blue"].map(|name| self.curves.get(&format!("{prefix}{name}")));
             Some([red?, green?, blue?])
         };
-        if let Some(set) = channel_set("ToneCurvePV2012").or_else(|| channel_set("ToneCurve")) {
+        if let Some(set) = channel_set(first).or_else(|| channel_set(second)) {
             r.effects.channels = set.map(Clone::clone);
         }
+        Ok(())
+    }
+
+    /// The Treatment. A look that carries its own settings decides it, as in Camera
+    /// Raw 18.7: on the synthetic chart a color look renders in color over a photo
+    /// set to black & white, a black & white look in black & white over a photo set
+    /// to color, and a look whose settings leave the flag out in color, whatever
+    /// its `SupportsMonochrome` and Amount (#666). Without such a look, or when the
+    /// look isn't the profile the settings end up with, the photo's own flag does.
+    fn apply_treatment(
+        &self,
+        settings: &mut Settings<'_>,
+        r: &mut Recipe,
+        m: &Metadata,
+        profiles: &[Arc<CameraProfile>],
+    ) -> Result<()> {
+        let v = settings.values;
         settings.seen.insert("ConvertToGrayscale".into());
+        settings.seen.insert(super::look::GRAYSCALE.into());
         if let Some(b) = boolean(v, "ConvertToGrayscale")? {
+            r.effects.monochrome = b;
+        }
+        let look_applied = || {
+            !self.look.is_empty()
+                && self
+                    .resolve_look(m, profiles)
+                    .zip(r.profile.as_ref())
+                    .is_some_and(|(look, used)| Arc::ptr_eq(&look, used))
+        };
+        if let Some(b) = boolean(v, super::look::GRAYSCALE)?
+            && look_applied()
+        {
             r.effects.monochrome = b;
         }
         Ok(())
@@ -729,71 +774,49 @@ impl Preset {
 
     fn apply_grading(&self, settings: &mut Settings<'_>, r: &mut Recipe) -> Result<()> {
         let v = settings.values;
-        for (i, name) in [(0, "Shadow"), (2, "Highlight")] {
-            settings.assign(
-                &format!("SplitToning{name}Hue"),
-                &mut r.grading[i][0],
-                1. / 360.,
-                0.,
-                1.,
-            )?;
-            settings.assign(
-                &format!("SplitToning{name}Saturation"),
-                &mut r.grading[i][1],
-                0.01,
-                0.,
-                1.,
-            )?;
-            settings.assign(
-                &format!("ColorGrade{name}Lum"),
-                &mut r.grading[i][2],
-                0.01,
-                -1.,
-                1.,
-            )?;
+        for (n, region) in [Region::Shadows, Region::Highlights]
+            .into_iter()
+            .enumerate()
+        {
+            let [hue, saturation, luminance] = region.grade_mut(r);
+            settings.assign(crs::SPLIT_TONING_HUE[n], hue, 0., 1.)?;
+            settings.assign(crs::SPLIT_TONING_SATURATION[n], saturation, 0., 1.)?;
+            settings.assign(crs::COLOR_GRADE_LUM[n], luminance, -1., 1.)?;
         }
-        settings.assign(
-            "ColorGradeMidtoneHue",
-            &mut r.grading[1][0],
-            1. / 360.,
-            0.,
-            1.,
-        )?;
-        settings.assign("ColorGradeMidtoneSat", &mut r.grading[1][1], 0.01, 0., 1.)?;
-        settings.assign("ColorGradeMidtoneLum", &mut r.grading[1][2], 0.01, -1., 1.)?;
-        settings.assign("SplitToningBalance", &mut r.effects.balance, 0.01, -1., 1.)?;
+        let [hue, saturation, luminance] = Region::Midtones.grade_mut(r);
+        settings.assign(crs::COLOR_GRADE_MIDTONE_HUE, hue, 0., 1.)?;
+        settings.assign(crs::COLOR_GRADE_MIDTONE_SAT, saturation, 0., 1.)?;
+        settings.assign(crs::COLOR_GRADE_MIDTONE_LUM, luminance, -1., 1.)?;
+        settings.assign(crs::SPLIT_TONING_BALANCE, &mut r.effects.balance, -1., 1.)?;
         // Adobe's pre-Color-Grading split toning used full tonal overlap.
         // Only split-tone records without any modern grading keys imply that mode.
         if v.keys().any(|key| key.starts_with("SplitToning"))
             && !v.keys().any(|key| key.starts_with("ColorGrade"))
         {
             r.effects.blending = 1.;
-            r.grading[1] = [0.; 3];
-            r.grading[0][2] = 0.;
-            r.grading[2][2] = 0.;
-            r.effects.global_grade = [0.; 3];
+            *Region::Midtones.grade_mut(r) = [0.; 3];
+            Region::Shadows.grade_mut(r)[2] = 0.;
+            Region::Highlights.grade_mut(r)[2] = 0.;
+            *Region::Global.grade_mut(r) = [0.; 3];
         }
-        settings.assign("ColorGradeBlending", &mut r.effects.blending, 0.01, 0., 1.)?;
-        for (i, (name, scale)) in [("Hue", 1. / 360.), ("Sat", 0.01), ("Lum", 0.01)]
+        settings.assign(crs::COLOR_GRADE_BLENDING, &mut r.effects.blending, 0., 1.)?;
+        let global = crs::COLOR_GRADE_GLOBAL
             .iter()
-            .enumerate()
-        {
-            settings.assign(
-                &format!("ColorGradeGlobal{name}"),
-                &mut r.effects.global_grade[i],
-                *scale,
-                if i == 2 { -1. } else { 0. },
-                1.,
-            )?;
+            .zip(Region::Global.grade_mut(r));
+        for (i, (slider, value)) in global.enumerate() {
+            settings.assign(*slider, value, if i == 2 { -1. } else { 0. }, 1.)?;
         }
         Ok(())
     }
 
     fn apply_effects(&self, settings: &mut Settings<'_>, r: &mut Recipe) -> Result<()> {
         let v = settings.values;
-        settings.assign("Clarity2012", &mut r.effects.clarity, 0.01, -1., 1.)?;
-        settings.assign("Texture", &mut r.effects.texture, 0.01, -1., 1.)?;
-        settings.assign("Dehaze", &mut r.effects.dehaze, 0.01, -1., 1.)?;
+        settings.assign(crs::CLARITY, &mut r.effects.clarity, -1., 1.)?;
+        settings.assign(crs::TEXTURE, &mut r.effects.texture, -1., 1.)?;
+        settings.assign(crs::DEHAZE, &mut r.effects.dehaze, -1., 1.)?;
+        settings.assign(crs::GRAIN_AMOUNT, &mut r.effects.grain, 0., 1.)?;
+        settings.assign(crs::GRAIN_SIZE, &mut r.effects.grain_size, 0., 1.)?;
+        settings.assign(crs::GRAIN_FREQUENCY, &mut r.effects.grain_roughness, 0., 1.)?;
         settings.seen.insert(super::FILM_DIFFUSION_KEY.into());
         if let Some(value) = v.get(super::FILM_DIFFUSION_KEY) {
             let film: crate::model::film::FilmEffects =
@@ -826,51 +849,37 @@ impl Preset {
             film.validate()?;
             r.effects.film = film;
         }
-        settings.assign("GrainAmount", &mut r.effects.grain, 0.01, 0., 1.)?;
-        settings.assign("GrainSize", &mut r.effects.grain_size, 0.01, 0., 1.)?;
-        settings.assign(
-            "GrainFrequency",
-            &mut r.effects.grain_roughness,
-            0.01,
-            0.,
-            1.,
-        )?;
         settings.seen.insert("GrainSeed".into());
         if let Some(seed) = v.get("GrainSeed") {
             r.effects.grain_seed = seed.parse().context("Invalid grain seed")?;
         }
         settings.assign(
-            "PostCropVignetteAmount",
+            crs::POST_CROP_VIGNETTE_AMOUNT,
             &mut r.effects.vignette,
-            0.01,
             -1.,
             1.,
         )?;
         settings.assign(
-            "PostCropVignetteMidpoint",
+            crs::POST_CROP_VIGNETTE_MIDPOINT,
             &mut r.effects.vignette_midpoint,
-            0.01,
             0.,
             1.,
         )?;
         settings.assign(
-            "PostCropVignetteRoundness",
+            crs::POST_CROP_VIGNETTE_ROUNDNESS,
             &mut r.effects.vignette_roundness,
-            0.01,
             -1.,
             1.,
         )?;
         settings.assign(
-            "PostCropVignetteFeather",
+            crs::POST_CROP_VIGNETTE_FEATHER,
             &mut r.effects.vignette_feather,
-            0.01,
             0.,
             1.,
         )?;
         settings.assign(
-            "PostCropVignetteHighlightContrast",
+            crs::POST_CROP_VIGNETTE_HIGHLIGHT_CONTRAST,
             &mut r.effects.vignette_highlights,
-            0.01,
             0.,
             1.,
         )?;
@@ -882,68 +891,49 @@ impl Preset {
                 .and_then(|code| code.try_into().ok())
                 .with_context(|| format!("Unsupported PostCropVignetteStyle {style}"))?;
         }
+        settings.assign(crs::VIGNETTE_AMOUNT, &mut r.effects.lens_vignette, -1., 1.)?;
         settings.assign(
-            "VignetteAmount",
-            &mut r.effects.lens_vignette,
-            0.01,
-            -1.,
-            1.,
-        )?;
-        settings.assign(
-            "VignetteMidpoint",
+            crs::VIGNETTE_MIDPOINT,
             &mut r.effects.lens_vignette_midpoint,
-            0.01,
             0.,
             1.,
         )?;
-        for (i, name) in ["Purple", "Green"].iter().enumerate() {
+        for i in 0..2 {
+            settings.assign(crs::DEFRINGE_AMOUNT[i], &mut r.effects.defringe[i], 0., 1.)?;
             settings.assign(
-                &format!("Defringe{name}Amount"),
-                &mut r.effects.defringe[i],
-                0.05,
-                0.,
-                1.,
-            )?;
-            settings.assign(
-                &format!("Defringe{name}HueLo"),
+                crs::DEFRINGE_HUE_LO[i],
                 &mut r.effects.defringe_ranges[i][0],
-                0.01,
                 0.,
                 1.,
             )?;
             settings.assign(
-                &format!("Defringe{name}HueHi"),
+                crs::DEFRINGE_HUE_HI[i],
                 &mut r.effects.defringe_ranges[i][1],
-                0.01,
                 0.,
                 1.,
             )?;
         }
         settings.assign(
-            "LuminanceNoiseReductionDetail",
+            crs::LUMINANCE_NOISE_REDUCTION_DETAIL,
             &mut r.effects.luma_detail,
-            0.01,
             0.,
             1.,
         )?;
         settings.assign(
-            "LuminanceNoiseReductionContrast",
+            crs::LUMINANCE_NOISE_REDUCTION_CONTRAST,
             &mut r.effects.luma_contrast,
-            0.01,
             0.,
             1.,
         )?;
         settings.assign(
-            "ColorNoiseReductionDetail",
+            crs::COLOR_NOISE_REDUCTION_DETAIL,
             &mut r.effects.chroma_detail,
-            0.01,
             0.,
             1.,
         )?;
         settings.assign(
-            "ColorNoiseReductionSmoothness",
+            crs::COLOR_NOISE_REDUCTION_SMOOTHNESS,
             &mut r.effects.chroma_smoothness,
-            0.01,
             0.,
             1.,
         )?;
@@ -988,6 +978,15 @@ impl Preset {
             || v.get("WhiteBalance").is_some_and(|wb| wb == "Auto")
     }
 
+    /// Whether these settings name an Upright mode, which a preset applied
+    /// to a photo keeps without the corrections it records, the photo being
+    /// analysed for its own. Settings that can't be read count as naming one.
+    pub fn names_upright(&self) -> bool {
+        number(&self.settings, "PerspectiveUpright")
+            .unwrap_or(Some(1.))
+            .is_some_and(|mode| mode != 0.)
+    }
+
     /// Lightroom's panel switches. A panel is off when any of its keys says so, and
     /// turned back on by a setting that says it is on.
     fn apply_panels(&self, settings: &mut Settings<'_>, r: &mut Recipe) -> Result<()> {
@@ -1016,9 +1015,9 @@ impl Preset {
         settings: &mut Settings<'_>,
         r: &mut Recipe,
         m: &Metadata,
+        lensfun: &Handle,
     ) -> Result<()> {
         let v = settings.values;
-        settings.assign("CropAngle", &mut r.straighten, 1., -45., 45.)?;
         // An angle the settings give is theirs, not Auto's, even Auto's own number.
         if v.contains_key("CropAngle") {
             r.straighten_auto = None;
@@ -1063,24 +1062,21 @@ impl Preset {
             settings.seen.insert(key.into());
         }
         if let Some(choice) = lensfun_choice(v)? {
-            let choice = m
-                .lensfun
+            let choice = lensfun
                 .get()
                 .and_then(|installed| choice.resolved(&installed.db, m))
                 .unwrap_or(choice);
             r.lens_profile_choice.choose_lensfun(choice);
         }
         settings.assign(
-            "LensProfileDistortionScale",
+            crs::LENS_PROFILE_DISTORTION_SCALE,
             &mut r.lens_distortion,
-            0.01,
             0.,
             2.,
         )?;
         settings.assign(
-            "LensProfileVignettingScale",
+            crs::LENS_PROFILE_VIGNETTING_SCALE,
             &mut r.lens_vignetting,
-            0.01,
             0.,
             2.,
         )?;
@@ -1092,10 +1088,13 @@ impl Preset {
             };
             r.set_profile_corrections(m, state);
         }
+        settings.seen.insert(super::FILE_LENS_CORRECTION_KEY.into());
+        if let Some(on) = boolean(v, super::FILE_LENS_CORRECTION_KEY)? {
+            r.lens_file_correction = on;
+        }
         settings.assign(
-            "LensManualDistortionAmount",
+            crs::LENS_MANUAL_DISTORTION_AMOUNT,
             &mut r.lens_manual_distortion,
-            0.01,
             -1.,
             1.,
         )?;
@@ -1104,18 +1103,25 @@ impl Preset {
             r.lens_ca = ca != 0.;
         }
         let t = &mut r.transform;
-        settings.assign("PerspectiveVertical", &mut t.vertical, 0.01, -1., 1.)?;
-        settings.assign("PerspectiveHorizontal", &mut t.horizontal, 0.01, -1., 1.)?;
-        settings.assign("PerspectiveRotate", &mut t.rotate, 1., -10., 10.)?;
-        settings.assign("PerspectiveAspect", &mut t.aspect, 0.01, -1., 1.)?;
-        settings.assign("PerspectiveScale", &mut t.scale, 0.01, 0.5, 1.5)?;
-        settings.assign("PerspectiveX", &mut t.offset_x, 0.01, -1., 1.)?;
-        settings.assign("PerspectiveY", &mut t.offset_y, 0.01, -1., 1.)?;
-        // Camera Raw crops only with HasCrop: without it the photo is uncropped, even
-        // one the camera cropped to another aspect ratio, which Camera Raw records as
-        // a crop. Without HasCrop or crop values the photo keeps its starting crop.
-        if boolean(v, "HasCrop")? == Some(false) {
+        settings.assign(crs::PERSPECTIVE_VERTICAL, &mut t.vertical, -1., 1.)?;
+        settings.assign(crs::PERSPECTIVE_HORIZONTAL, &mut t.horizontal, -1., 1.)?;
+        settings.assign(crs::PERSPECTIVE_ROTATE, &mut t.rotate, -10., 10.)?;
+        settings.assign(crs::PERSPECTIVE_ASPECT, &mut t.aspect, -1., 1.)?;
+        settings.assign(crs::PERSPECTIVE_SCALE, &mut t.scale, 0.5, 1.5)?;
+        settings.assign(crs::PERSPECTIVE_X, &mut t.offset_x, -1., 1.)?;
+        settings.assign(crs::PERSPECTIVE_Y, &mut t.offset_y, -1., 1.)?;
+        // HasCrop False without all four corners is the whole frame, even for a photo the
+        // camera cropped to another aspect ratio, which Camera Raw records as a crop.
+        // Camera Raw crops to the four corners the settings give whatever HasCrop says
+        // (docs/transform.md). Without HasCrop or crop values the photo keeps its
+        // starting crop.
+        let all_corners = crs::CROP.iter().all(|edge| v.contains_key(edge.key));
+        if boolean(v, "HasCrop")? == Some(false) && !all_corners {
+            // Without a crop Camera Raw leaves the photo unturned too.
+            let mut angle = 0.;
+            settings.assign(crs::CROP_ANGLE, &mut angle, -45., 45.)?;
             r.crop = [0., 0., 1., 1.];
+            r.straighten = 0.;
             for name in ["Left", "Top", "Right", "Bottom"] {
                 settings.seen.insert(format!("Crop{name}"));
             }
@@ -1124,19 +1130,52 @@ impl Preset {
             // the camera records its aspect-ratio crop; RAWmakase's is of the photo as
             // shown. Rotate and Flip stay out of XMP (docs/transform.md). Presets from
             // RAWmakase before #483 (marked 1) hold the crop as shown, and keep meaning it.
+            let marker = v.get("RAWmakasePreset").map(String::as_str);
             let mut frame = crate::model::image_frame::ImageFrame::for_metadata(m);
-            if v.get("RAWmakasePreset").is_some_and(|v| v == "1") {
+            if marker == Some("1") {
                 frame.turns = 0;
             }
-            let start = frame.rect_to_unrotated(r.crop);
-            let mut crop = start;
-            for (i, name) in ["Left", "Top", "Right", "Bottom"].iter().enumerate() {
-                settings.assign(&format!("Crop{name}"), &mut crop[i], 1., 0., 1.)?;
+            // Presets from RAWmakase before #1059 (marked 1 or 2) hold its own crop of the
+            // straightened photo and its own Straighten, and keep meaning them. Everything
+            // else holds Lightroom's turned crop (`crop.rs`).
+            let own = matches!(marker, Some("1" | "2"));
+            let [w, h] = frame.size();
+            let size = if frame.turns % 2 == 1 { [h, w] } else { [w, h] };
+            let unrotated = frame.rect_to_unrotated(r.crop);
+            let start = if own {
+                (unrotated, r.straighten)
+            } else {
+                super::crop::to_lightroom(unrotated, r.straighten, size)
+            };
+            let (mut corners, mut angle) = start;
+            for (edge, out) in crs::CROP.into_iter().zip(&mut corners) {
+                settings.assign(edge, out, 0., 1.)?;
             }
-            if crop != start {
-                // Turning sorts the edges, so a reversed crop is refused before it is.
-                ensure!(crop[0] < crop[2] && crop[1] < crop[3], "Invalid crop");
+            settings.assign(crs::CROP_ANGLE, &mut angle, -45., 45.)?;
+            // Camera Raw leaves a photo whose settings give an angle without all four
+            // corners unturned and uncropped, so an uncropped photo stays so.
+            if !own && !all_corners && start == (super::crop::WHOLE, 0.) {
+                angle = 0.;
+            }
+            if (corners, angle) != start {
+                let (crop, straighten) = if own {
+                    // Turning sorts the edges, so a reversed crop is refused before it is.
+                    let ordered = corners[0] < corners[2] && corners[1] < corners[3];
+                    ordered.then_some((corners, angle))
+                } else {
+                    // The whole frame where it makes no rectangle at its angle (a landscape
+                    // frame at +45) renders unturned and uncropped in Camera Raw 19. Other
+                    // such crops were not measured and are still refused.
+                    let whole = corners == super::crop::WHOLE;
+                    super::crop::from_lightroom(corners, angle, size)
+                        .or(whole.then_some((super::crop::WHOLE, 0.)))
+                }
+                .context("Invalid crop")?;
                 r.crop = frame.rect_from_unrotated(crop);
+                if !own {
+                    r.crop = super::crop::at_least_minimum(r.crop);
+                }
+                r.straighten = straighten;
             }
         }
         // Lightroom's Constrain Crop, not to be confused with `CropConstrainToUnitSquare`.
@@ -1258,11 +1297,44 @@ impl Preset {
         }
         edits.skipped
     }
+    /// High Dynamic Range's mode, limit and SDR rendition. Camera Raw 18.7 replaces a
+    /// limit outside its range with its default and an SDR slider outside -100..+100
+    /// with 0, rather than refusing them: they are read the same way. Values kept while
+    /// HDR is off are read too, so switching HDR on restores them.
+    fn apply_hdr(&self, settings: &mut Settings<'_>, r: &mut Recipe) -> Result<()> {
+        use crate::model::hdr::{DEFAULT_LIMIT, LIMIT_RANGE};
+        let v = settings.values;
+        let mode = "HDREditMode";
+        settings.seen.insert(mode.into());
+        if let Some(on) = number(v, mode)? {
+            ensure!(on == 0. || on == 1., "Invalid {mode}");
+            r.hdr.enabled = on == 1.;
+        }
+        settings.seen.insert(crs::HDR_MAX_VALUE.key.into());
+        if let Some(limit) = number(v, crs::HDR_MAX_VALUE.key)? {
+            r.hdr.limit = if LIMIT_RANGE.contains(&limit) {
+                limit
+            } else {
+                DEFAULT_LIMIT
+            };
+        }
+        for (slider, out) in crs::SDR_RENDITION.iter().zip(r.hdr.sdr.values_mut()) {
+            settings.seen.insert(slider.key.into());
+            if let Some(value) = number(v, slider.key)? {
+                let value = value * slider.scale();
+                *out = if (-1. ..=1.).contains(&value) {
+                    value
+                } else {
+                    0.
+                };
+            }
+        }
+        Ok(())
+    }
     fn validate_remaining(&self, settings: &mut Settings<'_>, m: &Metadata) -> Result<()> {
         let v = settings.values;
         // No-op geometry/default flags are safe; active unsupported operations are explicit blockers.
         for (key, default) in [
-            ("HDREditMode", "0"),
             ("IncrementalTemperature", "0"),
             ("IncrementalTint", "0"),
             // Camera Raw 18.6 effects without rendering support yet.
@@ -1285,27 +1357,20 @@ impl Preset {
         // constrains the crop tool and does not change rendering.
         settings.seen.insert("CropConstrainToUnitSquare".into());
         // Lightroom 15 writes these into every record. Glow's own controls do nothing
-        // while Glow is 0 (an active Glow is refused above), the SDR and HDR values
-        // apply only in HDR editing, and Distraction Removal's switch changes nothing
-        // without removals, which are reported on their own.
+        // while Glow is 0 (an active Glow is refused above), and Distraction Removal's
+        // switch changes nothing without removals, which are reported on their own.
         let at_rest = |key: &str| v.get(key).is_none_or(|value| value.parse() == Ok(0f32));
         let mut neutral = vec!["EnableDistractionRemoval"];
         if at_rest("Glow") {
             neutral.extend(["GlowRange", "GlowSpread", "GlowStyle", "GlowWarmth"]);
         }
-        if at_rest("HDREditMode") {
-            neutral.extend([
-                "HDRMaxValue",
-                "SDRBlend",
-                "SDRBrightness",
-                "SDRClarity",
-                "SDRContrast",
-                "SDRHighlights",
-                "SDRShadows",
-                "SDRWhites",
-            ]);
-        }
         settings.seen.extend(neutral.into_iter().map(String::from));
+        // Tables a look or a filter names, which Lightroom writes beside the settings
+        // as `Table_<md5>` (a user look's table, #666). The look renders from the
+        // profile library and the filter list reads its own, so they are data here.
+        settings
+            .seen
+            .extend(v.keys().filter(|k| k.starts_with("Table_")).cloned());
         let unknown: Vec<_> = v
             .keys()
             .filter(|k| !settings.seen.contains(*k))

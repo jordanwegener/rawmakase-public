@@ -7,16 +7,17 @@
 //! (an image twice the size renders the same per pixel). It leaves large flat areas
 //! alone, boosts faint detail most (×1.78 at ±0.1 EV and +100) and strong contrast
 //! hardly at all (×1.05 at ±2 EV), so edges get soft halos fading over about thirty
-//! pixels. Here the detail is a Laplacian pyramid of the log of each colour channel
-//! (Camera Raw's Texture also raises colour contrast at colour edges, up to +19
+//! pixels. Here the detail is a Laplacian pyramid of the log of each color channel
+//! (Camera Raw's Texture also raises color contrast at color edges, up to +19
 //! chroma beside a saturated red, as if each channel had its own): each level is
 //! compressed where it is strong and weighted, and the sum scaled by a strength that
 //! Texture sets. Fitted to the gratings within 0.04 RMS (×gain) and to the edges'
 //! halos within 2.4% of the edge's step.
+use super::laplacian::Plane;
 use crate::camera_data::CameraImage;
-use anyhow::{Result, ensure};
+use anyhow::Result;
+use rawmakase_cancel::Cancel;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The Texture this recipe renders with the measured operator.
 pub(crate) fn measured(r: &crate::model::recipe::Recipe) -> f32 {
@@ -25,10 +26,10 @@ pub(crate) fn measured(r: &crate::model::recipe::Recipe) -> f32 {
 
 /// Pyramid levels, in full-resolution pixels: level `l` holds detail about `2^l`
 /// pixels across.
-const LEVELS: usize = 6;
+pub(crate) const LEVELS: usize = 6;
 /// Each level's weight and the log2 contrast above which it is compressed.
-const WEIGHTS: [f32; LEVELS] = [1.402, 0.665, 1.571, 0.583, 0., 0.072];
-const THRESHOLDS: [f32; LEVELS] = [0.506, 0.098, 0.167, 0.192, 0.135, 0.176];
+pub(crate) const WEIGHTS: [f32; LEVELS] = [1.402, 0.665, 1.571, 0.583, 0., 0.072];
+pub(crate) const THRESHOLDS: [f32; LEVELS] = [0.506, 0.098, 0.167, 0.192, 0.135, 0.176];
 /// Strength by Texture.
 const AMOUNTS: [f32; 6] = [-1., -0.5, 0., 0.25, 0.5, 1.];
 const STRENGTH: [f32; 6] = [-0.752, -0.499, 0., 0.334, 0.546, 0.852];
@@ -49,21 +50,37 @@ pub(crate) struct TextureDetail {
     channels: [Vec<i16>; 3],
 }
 /// The log2 detail per stored step: ±4 EV at 1/8192 EV.
-const DETAIL_STEP: f32 = 1. / 8192.;
+pub(crate) const DETAIL_STEP: f32 = 1. / 8192.;
+
+/// The full-resolution pyramid level that `im`'s finest level represents at `scale`.
+pub(crate) fn level_offset(im: &CameraImage, scale: f32) -> usize {
+    // The image's size against the full-resolution photo's, also for a half-size
+    // draft decode whose caller passes scale 1 (`render_stage`).
+    let full = im.metadata.width.max(im.metadata.height);
+    let scale = if full > 0 {
+        (im.width.max(im.height) as f32 / full as f32).min(scale.max(1e-3))
+    } else {
+        scale
+    };
+    // A reduced image's level 0 is a coarser full-resolution level.
+    (-scale.max(1e-3).log2()).round().max(0.) as usize
+}
+
+/// Quantizes log2 Texture detail into `i16` steps of [`DETAIL_STEP`] (±4 EV).
+pub(crate) fn quantize_detail(data: &[f32]) -> Vec<i16> {
+    data.par_iter()
+        .map(|d| (d / DETAIL_STEP).round().clamp(-32767., 32767.) as i16)
+        .collect()
+}
+
 impl TextureDetail {
+    pub(crate) fn from_channels(channels: [Vec<i16>; 3]) -> Self {
+        Self { channels }
+    }
     /// The detail of `im`, an image `scale` times the full-resolution photo's size;
     /// stops with an error when `cancel` is set.
-    pub(crate) fn of(im: &CameraImage, scale: f32, cancel: &AtomicBool) -> Result<Self> {
-        // The image's size against the full-resolution photo's, also for a half-size
-        // draft decode, which renders at scale 1.
-        let full = im.metadata.width.max(im.metadata.height);
-        let scale = if full > 0 {
-            (im.width.max(im.height) as f32 / full as f32).min(scale.max(1e-3))
-        } else {
-            scale
-        };
-        // A reduced image's level 0 is a coarser full-resolution level.
-        let offset = (-scale.max(1e-3).log2()).round().max(0.) as usize;
+    pub(crate) fn of(im: &CameraImage, scale: f32, cancel: Cancel<'_>) -> Result<Self> {
+        let offset = level_offset(im, scale);
         let mut channels: [Vec<i16>; 3] = Default::default();
         for (c, out) in channels.iter_mut().enumerate() {
             let logs = Plane {
@@ -72,14 +89,14 @@ impl TextureDetail {
                 data: im
                     .pixels
                     .par_iter()
-                    .map(|p| p[c].max(1e-6).log2())
+                    .map(|p| {
+                        crate::develop::color_noise::clip_at_black(*p)[c]
+                            .max(1e-6)
+                            .log2()
+                    })
                     .collect(),
             };
-            *out = detail(&logs, offset, cancel)?
-                .data
-                .par_iter()
-                .map(|d| (d / DETAIL_STEP).round().clamp(-32767., 32767.) as i16)
-                .collect();
+            *out = quantize_detail(&detail(&logs, offset, cancel)?.data);
         }
         Ok(Self { channels })
     }
@@ -90,7 +107,11 @@ impl TextureDetail {
         out.recovered = Default::default();
         out.pixels.par_iter_mut().enumerate().for_each(|(i, p)| {
             for (v, detail) in p.iter_mut().zip(&self.channels) {
-                *v *= (s * detail[i] as f32).exp2();
+                // Detail was measured on `log2(max(v, 1e-6))`, so leave below-black
+                // negative sensor noise unscaled instead of amplifying it.
+                if *v > 0. {
+                    *v *= (s * detail[i] as f32).exp2();
+                }
             }
         });
         out
@@ -117,7 +138,7 @@ impl TextureDetail {
 /// The compressed, weighted detail of `plane` as pyramid level `level` and coarser,
 /// expanded to its size. Only the level's plane, its blurred copy and the result are
 /// full size at once.
-fn detail(plane: &Plane, level: usize, cancel: &AtomicBool) -> Result<Plane> {
+fn detail(plane: &Plane, level: usize, cancel: Cancel<'_>) -> Result<Plane> {
     if level >= LEVELS || plane.w < 4 || plane.h < 4 {
         return Ok(Plane {
             w: plane.w,
@@ -125,12 +146,12 @@ fn detail(plane: &Plane, level: usize, cancel: &AtomicBool) -> Result<Plane> {
             data: vec![0.; plane.w * plane.h],
         });
     }
-    ensure!(!cancel.load(Ordering::Relaxed), "Render superseded");
-    let coarse = plane.down();
-    let mut out = detail(&coarse, level + 1, cancel)?.up(plane.w, plane.h);
-    let blurred = coarse.up(plane.w, plane.h);
+    cancel.check("Render superseded")?;
+    let coarse = plane.down(Cancel::NEVER);
+    let mut out = detail(&coarse, level + 1, cancel)?.up(plane.w, plane.h, Cancel::NEVER);
+    let blurred = coarse.up(plane.w, plane.h, Cancel::NEVER);
     drop(coarse);
-    ensure!(!cancel.load(Ordering::Relaxed), "Render superseded");
+    cancel.check("Render superseded")?;
     let (w, t) = (WEIGHTS[level], THRESHOLDS[level]);
     out.data
         .par_iter_mut()
@@ -143,82 +164,10 @@ fn detail(plane: &Plane, level: usize, cancel: &AtomicBool) -> Result<Plane> {
     Ok(out)
 }
 
-/// One channel at one pyramid level.
-struct Plane {
-    w: usize,
-    h: usize,
-    data: Vec<f32>,
-}
-/// The 5-tap binomial filter, and its expanding weights for even and odd samples.
-const TAPS: [f32; 5] = [1. / 16., 4. / 16., 6. / 16., 4. / 16., 1. / 16.];
-const EVEN: [f32; 3] = [TAPS[0] * 2., TAPS[2] * 2., TAPS[4] * 2.];
-const ODD: f32 = TAPS[1] * 2.;
-fn mirror(v: isize, n: usize) -> usize {
-    let n = n as isize;
-    let v = v.abs();
-    (if v >= n { 2 * n - 2 - v } else { v }).clamp(0, n - 1) as usize
-}
-impl Plane {
-    /// Blurred and halved.
-    fn down(&self) -> Self {
-        let (w, h) = (self.w.div_ceil(2), self.h.div_ceil(2));
-        let mut wide = vec![0.; w * self.h];
-        wide.par_chunks_mut(w)
-            .zip(self.data.par_chunks(self.w))
-            .for_each(|(out, row)| {
-                for (x, o) in out.iter_mut().enumerate() {
-                    *o = (0..5)
-                        .map(|k| row[mirror(2 * x as isize + k - 2, self.w)] * TAPS[k as usize])
-                        .sum();
-                }
-            });
-        let mut data = vec![0.; w * h];
-        data.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
-            let rows: [&[f32]; 5] = std::array::from_fn(|k| {
-                let r = mirror(2 * y as isize + k as isize - 2, self.h);
-                &wide[r * w..(r + 1) * w]
-            });
-            for (x, o) in out.iter_mut().enumerate() {
-                *o = (0..5).map(|k| rows[k][x] * TAPS[k]).sum();
-            }
-        });
-        Plane { w, h, data }
-    }
-    /// Doubled to `w` × `h` and blurred, as a Laplacian pyramid expands a level.
-    fn up(&self, w: usize, h: usize) -> Self {
-        let expand = |i: usize, at: &dyn Fn(isize) -> f32| -> f32 {
-            let c = (i / 2) as isize;
-            if i.is_multiple_of(2) {
-                at(c - 1) * EVEN[0] + at(c) * EVEN[1] + at(c + 1) * EVEN[2]
-            } else {
-                (at(c) + at(c + 1)) * ODD
-            }
-        };
-        let mut wide = vec![0.; w * self.h];
-        wide.par_chunks_mut(w)
-            .zip(self.data.par_chunks(self.w))
-            .for_each(|(out, row)| {
-                for (x, o) in out.iter_mut().enumerate() {
-                    *o = expand(x, &|c| row[mirror(c, self.w)]);
-                }
-            });
-        let mut data = vec![0.; w * h];
-        data.par_chunks_mut(w).enumerate().for_each(|(y, out)| {
-            let row = |c: isize| {
-                let r = mirror(c, self.h);
-                &wide[r * w..(r + 1) * w]
-            };
-            for (x, o) in out.iter_mut().enumerate() {
-                *o = expand(y, &|c| row(c)[x]);
-            }
-        });
-        Plane { w, h, data }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     /// The gain Texture `amount` gives a vertical sine grating of `f` cycles per pixel
     /// and `amplitude` EV, on a full-resolution image.
@@ -238,8 +187,9 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
         };
-        let out = TextureDetail::of(&im, 1., &AtomicBool::new(false))
+        let out = TextureDetail::of(&im, 1., Cancel::NEVER)
             .unwrap()
             .apply(&im, amount);
         let amp = |im: &CameraImage| {
@@ -275,8 +225,8 @@ mod tests {
         assert!(gain_at(0.03, 0.5, -1.) < 0.75);
         assert!((gain_at(0.03, 0.5, 0.) - 1.).abs() < 1e-4);
     }
-    /// A half-size draft decode renders at scale 1, but its pixels are twice the size
-    /// of the photo's: Texture works at the photo's scale, as on a reduced copy.
+    /// A half-size draft decode given scale 1, whose pixels are twice the size of the
+    /// photo's, still has Texture work at the photo's scale, as on a reduced copy.
     #[test]
     fn half_size_decodes_texture_at_the_photo_scale() {
         let (w, h) = (256u32, 128u32);
@@ -295,12 +245,48 @@ mod tests {
             fast: true,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
         };
         let cancel = AtomicBool::new(false);
-        let draft = TextureDetail::of(&image(2 * w), 1., &cancel).unwrap();
-        let reduced = TextureDetail::of(&image(0), 0.5, &cancel).unwrap();
-        let full = TextureDetail::of(&image(0), 1., &cancel).unwrap();
+        let draft = TextureDetail::of(&image(2 * w), 1., Cancel::new(&cancel)).unwrap();
+        let reduced = TextureDetail::of(&image(0), 0.5, Cancel::new(&cancel)).unwrap();
+        let full = TextureDetail::of(&image(0), 1., Cancel::new(&cancel)).unwrap();
         assert_eq!(draft.channels, reduced.channels);
         assert_ne!(draft.channels, full.channels);
+    }
+
+    #[test]
+    fn negative_channels_are_not_amplified_by_texture() {
+        let (w, h) = (64u32, 64u32);
+        let im = CameraImage {
+            recovered: Default::default(),
+            width: w,
+            height: h,
+            pixels: (0..w * h)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        [-0.02, 0.01, -0.03]
+                    } else {
+                        [0.05, 0.04, 0.06]
+                    }
+                })
+                .collect(),
+            metadata: Default::default(),
+            fast: false,
+            scale_factor: 1.,
+            scale_clipped: 0,
+            hdr: Default::default(),
+        };
+        let detail = TextureDetail::of(&im, 1., Cancel::NEVER).unwrap();
+        for amount in [-1., 1.] {
+            let out = detail.apply(&im, amount);
+            for (orig, got) in im.pixels.iter().zip(&out.pixels) {
+                for c in 0..3 {
+                    if orig[c] <= 0. {
+                        assert_eq!(got[c], orig[c], "amount={amount} ch={c}");
+                    }
+                }
+            }
+        }
     }
 }

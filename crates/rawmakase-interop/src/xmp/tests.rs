@@ -1,13 +1,57 @@
 use super::*;
 use crate::xml::ns::{CRS, RDF};
 use crate::{camera_data::Metadata, model::recipe::Recipe};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::Path;
 fn xml(attrs: &str, body: &str) -> String {
     format!(
         r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="{RDF}"><r:Description xmlns:c="{CRS}" {attrs}>{body}</r:Description></r:RDF></x:xmpmeta>"#
     )
 }
+/// A Look without a UUID resolves only enhanced profiles, never a same-named
+/// non-enhanced DCP.
+#[test]
+#[allow(clippy::approx_constant)] // Exact camera matrix coefficients, not mathematical constants.
+fn look_without_uuid_does_not_match_same_named_dcp() -> Result<()> {
+    let m = Metadata {
+        make: "Fujifilm".into(),
+        model: "X100F".into(),
+        wb: [2., 1., 1.5],
+        cam_xyz: [
+            [1.1434, -0.4948, -0.121],
+            [-0.3746, 1.2042, 0.1903],
+            [-0.0666, 0.1479, 0.5235],
+        ],
+        ..Default::default()
+    };
+    let mut dcp = crate::camera_profiles::open::standard(&m).unwrap();
+    dcp.name = "Same Name".into();
+    assert!(dcp.enhanced.is_none());
+    let profiles = vec![std::sync::Arc::new(dcp)];
+    let xmp_text = xml(
+        r#"c:PresetType="Normal" c:Version="15.0""#,
+        r#"<c:Look><r:Description c:Name="Same Name"/></c:Look>"#,
+    );
+    let preset = parse(Path::new("look-only.xmp"), &xmp_text)?;
+    assert_eq!(preset.look, "Same Name");
+    assert!(!preset.look_available(&m, &profiles));
+    assert!(
+        preset
+            .apply(
+                &Recipe::with_profiles(&m, &profiles),
+                &m,
+                &profiles,
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )
+            .is_err()
+    );
+    // By contrast, profile_named finds the DCP directly.
+    assert!(profile_named("Same Name", &m, &profiles).is_some());
+    assert!(look_named("Same Name", None, &m, &profiles).is_none());
+    Ok(())
+}
+
 /// Packets and presets of earlier releases named the operators and white balance a
 /// recipe kept from before they were measured. One engine renders every edit now:
 /// those markers are ignored, whatever they say, and no longer written.
@@ -31,7 +75,13 @@ fn markers_of_earlier_releases_are_ignored() -> Result<()> {
     assert!(!text.contains("RAWmakaseMarkers"), "{text}");
     assert!(!text.contains("RAWmakaseWhiteBalanceModel"), "{text}");
     let plain = r#"c:Temperature="5000" c:Tint="10" c:Sharpness="40" c:Clarity2012="20""#;
-    let expected = parse(Path::new("plain.xmp"), &xml(plain, ""))?.apply(&fresh, &m, &[], None)?;
+    let expected = parse(Path::new("plain.xmp"), &xml(plain, ""))?.apply(
+        &fresh,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     for markers in [
         r#"c:RAWmakaseMarkers="2""#,
         r#"c:RAWmakaseMarkers="3" c:RAWmakaseOriginal="Sharpening,Clarity""#,
@@ -41,11 +91,16 @@ fn markers_of_earlier_releases_are_ignored() -> Result<()> {
         r#"c:RAWmakasePreset="2""#,
     ] {
         let attrs = format!("{markers} {plain}");
-        let back = parse(Path::new("old.xmp"), &xml(&attrs, ""))?.apply(&fresh, &m, &[], None)?;
+        let back = parse(Path::new("old.xmp"), &xml(&attrs, ""))?.apply(
+            &fresh,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         assert_eq!(
             Recipe {
                 preset_name: expected.preset_name.clone(),
-                preset_settings: expected.preset_settings.clone(),
                 ..back
             },
             expected,
@@ -73,7 +128,13 @@ fn lenient_white_balance_failure_preserves_its_basic_edits() -> Result<()> {
         r#"c:WhiteBalance="Unsupported" c:Exposure2012="0.7""#,
     ] {
         let preset = parse(Path::new("broken-wb.xmp"), &xml(attrs, ""))?;
-        let (back, warnings) = preset.apply_lenient(&base, &m, &[], None)?;
+        let (back, warnings) = preset.apply_lenient(
+            &base,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         assert!(!warnings.is_empty());
         assert_eq!(
             (back.temperature, back.tint, back.wb),
@@ -168,7 +229,13 @@ fn legacy_split_toning_restores_full_overlap_but_modern_presets_preserve_it() ->
             "",
         ),
     )?;
-    let r = old.apply(&base, &Metadata::default(), &[], None)?;
+    let r = old.apply(
+        &base,
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.grading[0], [2. / 3., 0.5, 0.]);
     assert_eq!(r.effects.blending, 1.);
     assert_eq!(r.grading[1], [0.; 3]);
@@ -180,7 +247,13 @@ fn legacy_split_toning_restores_full_overlap_but_modern_presets_preserve_it() ->
             "",
         ),
     )?;
-    let r = modern.apply(&base, &Metadata::default(), &[], None)?;
+    let r = modern.apply(
+        &base,
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.effects.blending, 0.75);
     assert_eq!(r.grading[1], base.grading[1]);
     assert_eq!(r.effects.global_grade, base.effects.global_grade);
@@ -198,17 +271,47 @@ fn photo_sidecar_empty_point_colors_and_preset_provenance() {
     let p = parse(Path::new("photo.xmp"), &text).unwrap();
     assert!(p.blockers.is_empty(), "{:?}", p.blockers);
     let r = p
-        .apply(&Recipe::default(), &Metadata::default(), &[], None)
+        .apply(
+            &Recipe::default(),
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
         .unwrap();
     assert_eq!(r.exposure, 0.5);
     assert!(r.point_colors.is_empty());
     let hdr = text.replace("c:HDREditMode=\"0\"", "c:HDREditMode=\"1\"");
-    assert!(
-        parse(Path::new("hdr.xmp"), &hdr)
-            .unwrap()
-            .apply(&Recipe::default(), &Metadata::default(), &[], None)
-            .is_err()
+    let r = parse(Path::new("hdr.xmp"), &hdr)
+        .unwrap()
+        .apply(
+            &Recipe::default(),
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert!(r.hdr.is_active());
+    // With an adjustment HDR does not render yet, HDR on is kept, not dropped: the
+    // HDR master is what is refused (`model::hdr::check_recipe`).
+    let clarity = hdr.replace(
+        "c:Exposure2012=\"0.5\"",
+        "c:Exposure2012=\"0.5\" c:Clarity2012=\"-60\"",
     );
+    let p = parse(Path::new("hdr.xmp"), &clarity).unwrap();
+    let r = p
+        .apply(
+            &Recipe::default(),
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert!(r.hdr.is_active() && r.effects.clarity < 0.);
+    let error = crate::model::hdr::check_recipe(&r).unwrap_err().to_string();
+    assert!(error.contains("not supported in HDR"), "{error}");
 }
 
 /// Swatches as Camera Raw 18.7 stores them: hue in sixths of a turn, then saturation,
@@ -229,7 +332,13 @@ fn point_colors_import_and_write_back() {
     .unwrap();
     assert!(p.blockers.is_empty(), "{:?}", p.blockers);
     let r = p
-        .apply(&Recipe::default(), &Metadata::default(), &[], None)
+        .apply(
+            &Recipe::default(),
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
         .unwrap();
     // Camera Raw drops the swatch whose hue is out of range; variances stay paired.
     assert_eq!(r.point_colors.len(), 2);
@@ -270,7 +379,13 @@ fn resolved_photo_white_balance_differs_from_as_shot_preset() -> Result<()> {
     };
     let attrs = r#"c:WhiteBalance="As Shot" c:Temperature="6500" c:Tint="25""#;
     let preset = parse(Path::new("preset.xmp"), &xml(attrs, ""))?;
-    let result = preset.apply(&Recipe::default(), &m, &[], None)?;
+    let result = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(result.wb, [1.; 3]);
     let sidecar = parse(
         Path::new("photo.xmp"),
@@ -281,7 +396,13 @@ fn resolved_photo_white_balance_differs_from_as_shot_preset() -> Result<()> {
             "",
         ),
     )?;
-    let result = sidecar.apply(&Recipe::default(), &m, &[], None)?;
+    let result = sidecar.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(result.temperature, 6500.);
     assert_eq!(result.tint, 25.);
     assert_ne!(result.wb, [1.; 3]);
@@ -296,10 +417,29 @@ fn a_crop_angle_from_xmp_is_not_auto() -> Result<()> {
     let mut auto = Recipe::default();
     auto.set_auto_straighten(Some(0.));
     let angle = parse(Path::new("preset.xmp"), &xml(r#"c:CropAngle="0""#, ""))?;
-    assert_eq!(angle.apply(&auto, &m, &[], None)?.straighten_auto, None);
+    assert_eq!(
+        angle
+            .apply(
+                &auto,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )?
+            .straighten_auto,
+        None
+    );
     let exposure = parse(Path::new("preset.xmp"), &xml(r#"c:Exposure2012="0.5""#, ""))?;
     assert_eq!(
-        exposure.apply(&auto, &m, &[], None)?.auto_straighten(),
+        exposure
+            .apply(
+                &auto,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )?
+            .auto_straighten(),
         Some(AutoStraighten::Measured(0.))
     );
     Ok(())
@@ -323,20 +463,38 @@ fn named_white_balance_presets_apply_their_values() -> Result<()> {
         auto_white_balance: Some([5500., 10.]),
         ..Default::default()
     };
-    let r = preset.apply(&auto, &m, &[], None)?;
+    let r = preset.apply(
+        &auto,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!((r.temperature, r.tint), (5500., 10.));
     assert_eq!(r.auto_white_balance, None);
     // Stored values win, and one missing value falls back to the name's.
     let attrs = r#"c:WhiteBalance="Flash" c:Temperature="5300""#;
     let preset = parse(Path::new("preset.xmp"), &xml(attrs, ""))?;
-    let r = preset.apply(&Recipe::default(), &m, &[], None)?;
+    let r = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!((r.temperature, r.tint), (5300., 0.));
     assert!(
         parse(
             Path::new("preset.xmp"),
             &xml(r#"c:WhiteBalance="Moonlight""#, "")
         )?
-        .apply(&Recipe::default(), &m, &[], None)
+        .apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none()
+        )
         .is_err()
     );
     Ok(())
@@ -356,7 +514,13 @@ fn auto_white_balance_presets_use_the_wb_menus_auto() -> Result<()> {
         r#"c:WhiteBalance="Auto" c:CropLeft="0" c:CropTop="0" c:CropRight="0.45" c:CropBottom="1""#;
     let preset = parse(Path::new("preset.xmp"), &xml(attrs, ""))?;
     let photo = FakeMeasures::default();
-    let result = preset.apply(&Recipe::default(), &m, &[], Some(&photo))?;
+    let result = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        Some(&photo),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(result.crop, [0., 0., 0.45, 1.]);
     assert_eq!(
         photo.white_balance_crops.borrow().as_slice(),
@@ -371,7 +535,8 @@ fn auto_white_balance_presets_use_the_wb_menus_auto() -> Result<()> {
 /// A photo the camera cropped to 1:1 starts with that crop, which Camera Raw writes
 /// as a crop of the whole frame (CR3 from an EOS M6 Mark II through DNG Converter:
 /// CropLeft 0.166667, CropRight 0.833333, HasCrop True). Lightroom's crop values
-/// replace it; HasCrop False is the whole frame; an edit without crop keeps it.
+/// replace it, all four with or without HasCrop; HasCrop False without all four is the
+/// whole frame; an edit without crop keeps it.
 #[test]
 fn lightroom_crops_are_relative_to_the_frame_around_the_camera_crop() -> Result<()> {
     let m = Metadata {
@@ -389,7 +554,13 @@ fn lightroom_crops_are_relative_to_the_frame_around_the_camera_crop() -> Result<
     let base = Recipe::with_profiles(&m, &[]);
     assert_eq!(base.crop, [1. / 6., 0., 5. / 6., 1.]);
     let apply = |attrs: &str| -> Result<Recipe> {
-        parse(Path::new("photo.xmp"), &xml(attrs, ""))?.apply(&base, &m, &[], None)
+        parse(Path::new("photo.xmp"), &xml(attrs, ""))?.apply(
+            &base,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let adobe = r#"c:HasCrop="True" c:CropTop="0" c:CropLeft="0.166667" c:CropBottom="1" c:CropRight="0.833333""#;
     let square = apply(adobe)?.crop;
@@ -402,6 +573,14 @@ fn lightroom_crops_are_relative_to_the_frame_around_the_camera_crop() -> Result<
     assert_eq!(apply(r#"c:HasCrop="False""#)?.crop, [0., 0., 1., 1.]);
     let ignored = r#"c:HasCrop="False" c:CropLeft="0.3" c:CropRight="0.7""#;
     assert_eq!(apply(ignored)?.crop, [0., 0., 1., 1.]);
+    // Camera Raw crops to all four corners even with HasCrop False (corners 0.1 to 0.9
+    // on a synthetic chart render cropped, docs/transform.md).
+    let unflagged =
+        r#"c:HasCrop="False" c:CropTop="0" c:CropLeft="0.3" c:CropBottom="1" c:CropRight="0.7""#;
+    assert_eq!(apply(unflagged)?.crop, [0.3, 0., 0.7, 1.]);
+    let uncropped =
+        r#"c:HasCrop="False" c:CropLeft="0" c:CropTop="0" c:CropRight="1" c:CropBottom="1""#;
+    assert_eq!(apply(uncropped)?.crop, [0., 0., 1., 1.]);
     assert_eq!(apply(r#"c:Exposure2012="0.5""#)?.crop, base.crop);
     // Written back as Camera Raw writes it, and read back the same.
     let packet = write::packet(
@@ -444,7 +623,13 @@ fn lightroom_crops_of_a_photo_held_upright_are_of_the_unrotated_frame() -> Resul
     let base = Recipe::with_profiles(&m, &[]);
     near(base.crop, [0., 0.0555, 1., 0.9445]);
     let apply = |m: &Metadata, attrs: &str| -> Result<Recipe> {
-        parse(Path::new("photo.xmp"), &xml(attrs, ""))?.apply(&base, m, &[], None)
+        parse(Path::new("photo.xmp"), &xml(attrs, ""))?.apply(
+            &base,
+            m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let adobe = r#"c:HasCrop="True" c:CropTop="0" c:CropLeft="0.0555" c:CropBottom="1" c:CropRight="0.9445""#;
     let r = apply(&m, adobe)?;
@@ -468,7 +653,7 @@ fn lightroom_crops_of_a_photo_held_upright_are_of_the_unrotated_frame() -> Resul
     let cw = Metadata {
         flip: 6,
         camera_crop: None,
-        ..m.clone()
+        ..m
     };
     let left =
         r#"c:HasCrop="True" c:CropTop="0" c:CropLeft="0" c:CropBottom="1" c:CropRight="0.5""#;
@@ -489,8 +674,287 @@ fn lightroom_crops_of_a_photo_held_upright_are_of_the_unrotated_frame() -> Resul
         &crate::xmp::preset_write::PresetInfo::new("Top", "Mine"),
         &crate::model::settings_groups::GroupSelection::all(),
     );
-    let back = parse(Path::new("top.xmp"), &preset)?.apply(&base, &cw, &[], None)?;
+    let back = parse(Path::new("top.xmp"), &preset)?.apply(
+        &base,
+        &cw,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     near(back.crop, drawn.crop);
+    Ok(())
+}
+/// A crop past 0–1 writes a preset that reads back: kept where it lies on the turned
+/// photo, and as rendered where it no longer does (Straighten changed after a Lightroom
+/// crop was read).
+#[test]
+fn presets_of_crops_past_the_frame_read_back() -> Result<()> {
+    let m = Metadata {
+        width: 3000,
+        height: 2000,
+        wb: [2., 1., 1.5],
+        daylight_wb: [2., 1., 1.5],
+        ..Default::default()
+    };
+    let base = Recipe::with_profiles(&m, &[]);
+    for (rotation, crop, straighten, want) in [
+        // On the photo turned by 3°.
+        (0, [-0.02, 0.1, 1.02, 0.9], 3., [-0.02, 0.1, 1.02, 0.9]),
+        (0, [-0.02, 0.1, 1.02, 0.9], 0., [0., 0.1, 1., 0.9]),
+        // XMP leaves Rotate out, so a crop is converted on the photo before Rotate
+        // (3000 × 2000 here, though it renders on the 2000 × 3000 one). This crop
+        // reaches past that photo, so it writes its part inside 0–1, which reads back
+        // as written.
+        (1, [0.1, -0.02, 0.9, 1.02], 3., [0.1, 0., 0.9, 1.]),
+        // Wholly past the photo once nearly level.
+        (0, [1.01, 0.3, 1.02, 0.4], 0.01, [0., 0., 1., 1.]),
+        (0, [1.01, 0.3, 1.02, 0.4], 0., [0., 0., 1., 1.]),
+    ] {
+        // Rotate stays out of XMP, so the preset is applied to the photo as rotated.
+        let base = Recipe {
+            rotation,
+            ..base.clone()
+        };
+        let drawn = Recipe {
+            crop,
+            straighten,
+            ..base.clone()
+        };
+        let preset = crate::xmp::preset_write::preset(
+            &drawn,
+            &m,
+            &crate::xmp::preset_write::PresetInfo::new("Crop", "Mine"),
+            &crate::model::settings_groups::GroupSelection::all(),
+        );
+        let back = parse(Path::new("crop.xmp"), &preset)?.apply(
+            &base,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
+        assert!(
+            back.crop
+                .iter()
+                .zip(want)
+                .all(|(g, w)| (g - w).abs() < 1e-3),
+            "{crop:?} at {straighten}: {:?}",
+            back.crop
+        );
+        assert!((back.straighten - straighten).abs() < 1e-3, "{crop:?}");
+    }
+    Ok(())
+}
+/// Lightroom's `CropAngle` turns the photo the other way from Straighten, and its
+/// corners are opposite corners of the turned crop (#1059). Sizes are Camera Raw's
+/// renders of a synthetic 970 × 742 chart (docs/transform.md).
+#[test]
+fn lightroom_crop_angle_turns_its_crop() -> Result<()> {
+    use crate::model::image_frame::straighten_zoom;
+    let m = Metadata {
+        width: 970,
+        height: 742,
+        wb: [2., 1., 1.5],
+        daylight_wb: [2., 1., 1.5],
+        ..Default::default()
+    };
+    let base = Recipe::with_profiles(&m, &[]);
+    let apply = |m: &Metadata, attrs: &str| -> Result<Recipe> {
+        parse(Path::new("photo.xmp"), &xml(attrs, ""))?.apply(
+            &base,
+            m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+    };
+    // The output's size in the photo's pixels, as shown.
+    let size = |r: &Recipe, [w, h]: [f32; 2]| {
+        let zoom = straighten_zoom(r.straighten, [w, h]);
+        [
+            (r.crop[2] - r.crop[0]) * w / zoom,
+            (r.crop[3] - r.crop[1]) * h / zoom,
+        ]
+    };
+    let near = |got: [f32; 2], want: [f32; 2]| {
+        assert!(
+            (got[0] - want[0]).abs() < 1. && (got[1] - want[1]).abs() < 1.,
+            "{got:?} != {want:?}"
+        );
+    };
+    let turned = r#"c:HasCrop="True" c:CropLeft="0.1" c:CropTop="0.1" c:CropRight="0.9" c:CropBottom="0.9" c:CropAngle="5""#;
+    let r = apply(&m, turned)?;
+    assert_eq!(r.straighten, -5.);
+    near(size(&r, [970., 742.]), [825., 524.]);
+    // On a photo the camera turned a quarter, the same crop of the sensor, turned with it.
+    let portrait = Metadata {
+        flip: 6,
+        ..m.clone()
+    };
+    let p = apply(&portrait, turned)?;
+    assert_eq!(p.straighten, -5.);
+    near(size(&p, [742., 970.]), [524., 825.]);
+    // With an angle but not all four corners, Camera Raw leaves the photo unturned.
+    for attrs in [
+        r#"c:CropAngle="5""#,
+        r#"c:HasCrop="True" c:CropAngle="5""#,
+        r#"c:HasCrop="False" c:CropAngle="5""#,
+    ] {
+        let r = apply(&m, attrs)?;
+        assert_eq!((r.straighten, r.crop), (0., [0., 0., 1., 1.]), "{attrs}");
+    }
+    // Some corners alone move their sides, as a preset that gives them does, but don't
+    // turn the photo. (A sidecar with some corners Camera Raw leaves uncropped.)
+    let left = apply(&m, r#"c:HasCrop="True" c:CropLeft="0.1" c:CropAngle="5""#)?;
+    assert_eq!((left.straighten, left.crop), (0., [0.1, 0., 1., 1.]));
+    // Corners on the whole frame turn, shrunk to fit at their aspect (Camera Raw: 922 ×
+    // 585, shrunk to the photo itself).
+    let whole = apply(
+        &m,
+        r#"c:HasCrop="True" c:CropLeft="0" c:CropTop="0" c:CropRight="1" c:CropBottom="1" c:CropAngle="5""#,
+    )?;
+    assert_eq!(whole.straighten, -5.);
+    let [w, h] = size(&whole, [970., 742.]);
+    assert!((w / h / (922. / 585.) - 1.).abs() < 0.005, "{w} × {h}");
+    // At +45 the whole landscape frame makes no rectangle, and Camera Raw 19 renders it unturned.
+    let flat = apply(
+        &m,
+        r#"c:HasCrop="True" c:CropLeft="0" c:CropTop="0" c:CropRight="1" c:CropBottom="1" c:CropAngle="45""#,
+    )?;
+    assert_eq!((flat.straighten, flat.crop), (0., [0., 0., 1., 1.]));
+
+    // Written back, Lightroom's corners and angle, which read back as the same edit.
+    let photo = write::Photo {
+        settings: true,
+        ..Default::default()
+    };
+    for (m, r) in [(&m, &r), (&portrait, &p)] {
+        let packet = write::packet(r, m, &photo);
+        assert!(packet.contains(r#"crs:CropAngle="+5.00""#), "{packet}");
+        for (key, value) in [
+            ("Left", "0.1"),
+            ("Top", "0.1"),
+            ("Right", "0.9"),
+            ("Bottom", "0.9"),
+        ] {
+            assert!(
+                packet.contains(&format!("crs:Crop{key}=\"{value}00000\"")),
+                "{packet}"
+            );
+        }
+    }
+    // A photo straightened but not cropped is written as the largest crop at its
+    // aspect inside the turned photo, not the whole frame Camera Raw would leave level.
+    let straightened = Recipe {
+        straighten: 3.,
+        ..base.clone()
+    };
+    let packet = write::packet(&straightened, &m, &photo);
+    assert!(packet.contains(r#"crs:CropAngle="-3.00""#), "{packet}");
+    assert!(packet.contains(r#"crs:HasCrop="True""#), "{packet}");
+    assert!(!packet.contains(r#"crs:CropLeft="0.000000""#), "{packet}");
+    let back = parse(Path::new("back.xmp"), &packet)?.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!(back.straighten, 3.);
+    assert!(
+        back.crop
+            .iter()
+            .zip([0., 0., 1., 1.])
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "{:?}",
+        back.crop
+    );
+
+    // Presets RAWmakase wrote before (marked 2) hold its own crop and Straighten.
+    let legacy = apply(&m, &format!(r#"c:RAWmakasePreset="2" {turned}"#))?;
+    assert_eq!((legacy.straighten, legacy.crop), (5., [0.1, 0.1, 0.9, 0.9]));
+    // Presets written now carry Lightroom's, and read back as drawn.
+    let drawn = Recipe {
+        straighten: 4.,
+        crop: [0.1, 0.2, 0.7, 0.9],
+        ..base.clone()
+    };
+    let preset = crate::xmp::preset_write::preset(
+        &drawn,
+        &m,
+        &crate::xmp::preset_write::PresetInfo::new("Level", "Mine"),
+        &crate::model::settings_groups::GroupSelection::all(),
+    );
+    assert!(preset.contains(r#"crs:CropAngle="-4.00""#), "{preset}");
+    let back = parse(Path::new("level.xmp"), &preset)?.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!(back.straighten, 4.);
+    assert!(
+        back.crop
+            .iter()
+            .zip(drawn.crop)
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "{:?}",
+        back.crop
+    );
+    Ok(())
+}
+/// A crop at the smallest size, written and read back at any angle and camera
+/// orientation, loads: the corners' six decimals and the orientation's turn leave it
+/// just under the minimum, which is widened back (found in #1072).
+#[test]
+fn the_smallest_crop_reads_back_in_every_orientation() -> Result<()> {
+    let photo = write::Photo {
+        settings: true,
+        ..Default::default()
+    };
+    for flip in [0, 3, 5, 6] {
+        let m = Metadata {
+            width: 970,
+            height: 742,
+            flip,
+            wb: [2., 1., 1.5],
+            daylight_wb: [2., 1., 1.5],
+            ..Default::default()
+        };
+        let base = Recipe::with_profiles(&m, &[]);
+        for straighten in [-44.99, -5., -1.23, 0., 1.23, 30.] {
+            for crop in [
+                [0.75, 0.2, 0.7600001, 0.9],
+                [0.3, 0.4, 0.3100001, 0.4100001],
+                [0., 0.9899999, 0.5, 1.],
+            ] {
+                let r = Recipe {
+                    straighten,
+                    crop,
+                    ..base.clone()
+                };
+                let packet = write::packet(&r, &m, &photo);
+                let back = parse(Path::new("min.xmp"), &packet)?
+                    .apply(
+                        &base,
+                        &m,
+                        &[],
+                        None,
+                        &crate::lens::lensfun::installed::Handle::none(),
+                    )
+                    .with_context(|| format!("flip {flip}, {straighten}°, {crop:?}"))?;
+                assert!(
+                    back.crop
+                        .iter()
+                        .zip(crop)
+                        .all(|(a, b)| (a - b).abs() < 1e-4),
+                    "flip {flip}, {straighten}°, {crop:?}: {:?}",
+                    back.crop
+                );
+            }
+        }
+    }
     Ok(())
 }
 #[test]
@@ -509,7 +973,13 @@ fn partial_preset_preserves_omitted_settings_and_zero_resets() -> Result<()> {
         ..Default::default()
     };
     r.effects.monochrome = true;
-    let out = p.apply(&r, &Metadata::default(), &[], None)?;
+    let out = p.apply(
+        &r,
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(out.exposure, 1.7);
     assert_eq!(out.temperature, 4700.);
     assert_eq!(out.contrast, 0.);
@@ -527,7 +997,13 @@ fn names_entities_and_rgb_curves_parse_with_namespace_aliases() -> Result<()> {
         ),
     )?;
     assert_eq!(p.name, "Warm & soft");
-    let r = p.apply(&Recipe::default(), &Metadata::default(), &[], None)?;
+    let r = p.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.curve, ToneCurve::default());
     assert_eq!(r.effects.channels[0].points.len(), 2);
     assert_eq!(r.effects.channels[0].points[0], [1. / 255., 12. / 255.]);
@@ -541,7 +1017,13 @@ fn child_scalar_values_and_multiple_descriptions() -> Result<()> {
         r#"<r:RDF xmlns:r="{RDF}" xmlns:c="{CRS}" xmlns:d="urn:other"><r:Description><d:Exposure2012>99</d:Exposure2012></r:Description><r:Description><c:Exposure2012>+0.5</c:Exposure2012><c:Clarity2012>-20</c:Clarity2012></r:Description></r:RDF>"#
     );
     let p = parse(Path::new("p.xmp"), &text)?;
-    let r = p.apply(&Recipe::default(), &Metadata::default(), &[], None)?;
+    let r = p.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.exposure, 0.5);
     assert!((r.effects.clarity + 0.2).abs() < 1e-6);
     Ok(())
@@ -557,7 +1039,16 @@ fn missing_profiles_unknown_settings_and_looks_never_partially_apply() -> Result
         r#"c:Exposure2012="2" c:ImaginaryControl="0""#,
     ] {
         let p = parse(Path::new("p.xmp"), &xml(attrs, ""))?;
-        assert!(p.apply(&base, &Metadata::default(), &[], None).is_err());
+        assert!(
+            p.apply(
+                &base,
+                &Metadata::default(),
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
+            .is_err()
+        );
         assert_eq!(base.exposure, 1.);
     }
     let p = parse(
@@ -568,7 +1059,16 @@ fn missing_profiles_unknown_settings_and_looks_never_partially_apply() -> Result
         ),
     )?;
     assert_eq!(p.settings["Exposure2012"], "2");
-    assert!(p.apply(&base, &Metadata::default(), &[], None).is_err());
+    assert!(
+        p.apply(
+            &base,
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none()
+        )
+        .is_err()
+    );
     Ok(())
 }
 #[test]
@@ -605,11 +1105,23 @@ fn profile_amount_applies_to_looks_that_have_one() -> Result<()> {
     let p = preset("Test Creative", "0.5")?;
     assert!(p.blockers.is_empty(), "{:?}", p.blockers);
     assert!(p.look_available(&m, &profiles));
-    let r = p.apply(&base, &m, &profiles, None)?;
+    let r = p.apply(
+        &base,
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.profile.as_ref().unwrap().name, "Test Creative");
     assert_eq!((r.profile_amount, r.exposure), (0.5, 2.));
     // 0% keeps the look, at no strength.
-    let r = preset("Test Creative", "0")?.apply(&base, &m, &profiles, None)?;
+    let r = preset("Test Creative", "0")?.apply(
+        &base,
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.profile.as_ref().unwrap().name, "Test Creative");
     assert_eq!(r.profile_amount, 0.);
     // Camera Raw's photo sidecars use resource children instead of attributes.
@@ -626,7 +1138,13 @@ fn profile_amount_applies_to_looks_that_have_one() -> Result<()> {
     };
     for amount in [0., 0.5, 2.] {
         let p = resource(&amount.to_string(), "")?;
-        let r = p.apply(&base, &m, &profiles, None)?;
+        let r = p.apply(
+            &base,
+            &m,
+            &profiles,
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         assert_eq!(r.profile_amount, amount);
     }
     for invalid in ["-1", "2.5", "NaN", ""] {
@@ -654,12 +1172,148 @@ fn profile_amount_applies_to_looks_that_have_one() -> Result<()> {
             ),
         ),
     )?
-    .apply(&earlier, &m, &profiles, None)?;
+    .apply(
+        &earlier,
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.profile.as_ref().unwrap().name, open::COLOR);
     assert_eq!(r.profile_amount, 1.);
     // An amount Lightroom cannot store is malformed.
     assert!(preset("Test Creative", "-1").is_err());
     assert!(preset("Test Creative", "2.5").is_err());
+    Ok(())
+}
+/// A look renamed in the profile library (Manage Profiles) is still found by the
+/// presets and sidecars that name it by its old name, through the UUID they carry,
+/// and is not reported as standing in for another. Without a UUID, or with another
+/// look's, the old name finds nothing.
+#[test]
+fn a_renamed_look_is_found_by_its_uuid() -> Result<()> {
+    use crate::camera_profiles::{CameraProfile, open};
+    let m = Metadata {
+        make: "Test".into(),
+        model: "Camera".into(),
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+        ..Default::default()
+    };
+    let mut renamed = CameraProfile::creative_for_test(&m);
+    renamed.name = "Renamed Creative".into();
+    // Its own UUID: the creative test look shares RAWmakase Color's.
+    let uuid = "00112233445566778899AABBCCDDEEFF".to_string();
+    renamed.enhanced.as_mut().unwrap().uuid = uuid.clone();
+    let profiles: Vec<_> = [open::standard(&m), open::color(&m), Some(renamed)]
+        .into_iter()
+        .flatten()
+        .map(std::sync::Arc::new)
+        .collect();
+    let base = Recipe::with_profiles(&m, &profiles);
+    let preset = |uuid: &str| {
+        parse(
+            Path::new("photo.xmp"),
+            &xml(
+                r#"c:Exposure2012="0""#,
+                &format!(
+                    r#"<c:Look r:parseType="Resource"><c:Name>Test Creative</c:Name><c:Amount>0.5</c:Amount>{uuid}</c:Look>"#
+                ),
+            ),
+        )
+    };
+    let p = preset(&format!("<c:UUID>{uuid}</c:UUID>"))?;
+    assert!(p.look_available(&m, &profiles));
+    assert!(p.profile_substitute(&m, &profiles).is_none());
+    let r = p.apply(
+        &base,
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!(r.profile.as_ref().unwrap().name, "Renamed Creative");
+    assert_eq!(r.profile_amount, 0.5);
+    for other in ["", "<c:UUID>0123456789ABCDEF0123456789ABCDEF</c:UUID>"] {
+        assert!(!preset(other)?.look_available(&m, &profiles), "{other}");
+    }
+    Ok(())
+}
+/// Camera Raw 18.7 takes the Treatment from the settings a look carries, not from the
+/// photo's `ConvertToGrayscale` (#666): measured on the synthetic chart, a color look
+/// over a photo set to black & white renders in color, a black & white look over a
+/// photo set to color in black & white, and a look whose settings leave the flag out
+/// in color. A look named without its settings leaves the photo's flag.
+#[test]
+fn a_looks_own_grayscale_flag_sets_the_treatment() -> Result<()> {
+    use crate::camera_profiles::CameraProfile;
+    let m = Metadata {
+        make: "Test".into(),
+        model: "Camera".into(),
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+        ..Default::default()
+    };
+    let profiles: Vec<_> = [CameraProfile::creative_for_test(&m)]
+        .into_iter()
+        .map(std::sync::Arc::new)
+        .collect();
+    let base = Recipe::with_profiles(&m, &[]);
+    let treatment = |photo: &str, parameters: &str| -> Result<bool> {
+        let r = parse(
+            Path::new("photo.xmp"),
+            &xml(
+                &format!(r#"c:ConvertToGrayscale="{photo}""#),
+                &format!(
+                    r#"<c:Look><r:Description c:Name="Test Creative" c:Amount="1">{parameters}</r:Description></c:Look>"#
+                ),
+            ),
+        )?
+        .apply(&base, &m, &profiles, None, &crate::lens::lensfun::installed::Handle::none())?;
+        assert_eq!(r.profile.as_ref().unwrap().name, "Test Creative");
+        Ok(r.effects.monochrome)
+    };
+    let parameters = |attrs: &str| {
+        format!(r#"<c:Parameters><r:Description c:ProcessVersion="15.4" {attrs}/></c:Parameters>"#)
+    };
+    let colour = parameters(r#"c:ConvertToGrayscale="False""#);
+    let black_white = parameters(r#"c:ConvertToGrayscale="True""#);
+    let unset = parameters("");
+    assert!(!treatment("True", &colour)?);
+    assert!(!treatment("True", &unset)?);
+    assert!(treatment("False", &black_white)?);
+    assert!(treatment("True", &black_white)?);
+    assert!(!treatment("False", &colour)?);
+    // Without the look's settings, the photo's own flag decides.
+    assert!(treatment("True", "")?);
+    assert!(!treatment("False", "")?);
+    // Camera Raw's resource form of the same.
+    let r = parse(
+        Path::new("photo.xmp"),
+        &xml(
+            r#"c:ConvertToGrayscale="True""#,
+            r#"<c:Look r:parseType="Resource"><c:Name>Test Creative</c:Name><c:Parameters r:parseType="Resource"><c:ConvertToGrayscale>False</c:ConvertToGrayscale></c:Parameters></c:Look>"#,
+        ),
+    )?
+    .apply(&base, &m, &profiles, None, &crate::lens::lensfun::installed::Handle::none())?;
+    assert!(!r.effects.monochrome);
+    // A look that isn't available leaves the photo's flag, with the rest of the edit.
+    let (r, skipped) = parse(
+        Path::new("photo.xmp"),
+        &xml(
+            r#"c:ConvertToGrayscale="True""#,
+            &format!(
+                r#"<c:Look><r:Description c:Name="Missing Look">{colour}</r:Description></c:Look>"#
+            ),
+        ),
+    )?
+    .apply_lenient(
+        &base,
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(!skipped.is_empty());
+    assert!(r.effects.monochrome);
     Ok(())
 }
 #[test]
@@ -676,13 +1330,20 @@ fn every_lightroom_vignette_style_imports() -> Result<()> {
             &Metadata::default(),
             &[],
             None,
+            &crate::lens::lensfun::installed::Handle::none(),
         )?;
         assert_eq!(r.effects.vignette_style, style);
     }
     let attrs = r#"c:PostCropVignetteAmount="-40" c:PostCropVignetteStyle="4""#;
     assert!(
         parse(Path::new("p.xmp"), &xml(attrs, ""))?
-            .apply(&Recipe::default(), &Metadata::default(), &[], None)
+            .apply(
+                &Recipe::default(),
+                &Metadata::default(),
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
     Ok(())
@@ -694,7 +1355,13 @@ fn refine_saturation_imports_and_out_of_range_values_are_rejected() -> Result<()
             Path::new("p.xmp"),
             &xml(&format!("c:CurveRefineSaturation=\"{value}\""), ""),
         )?
-        .apply(&Recipe::default(), &Metadata::default(), &[], None)
+        .apply(
+            &Recipe::default(),
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     assert_eq!(apply("0")?.curve_saturation, 0.);
     assert_eq!(apply("50")?.curve_saturation, 0.5);
@@ -710,6 +1377,7 @@ fn refine_saturation_imports_and_out_of_range_values_are_rejected() -> Result<()
         &Metadata::default(),
         &[],
         None,
+        &crate::lens::lensfun::installed::Handle::none(),
     )?;
     assert_eq!(r.curve_saturation, 0.3);
     Ok(())
@@ -722,8 +1390,14 @@ fn malformed_numbers_rejected() -> Result<()> {
             &xml(&format!("c:Exposure2012=\"{value}\""), ""),
         )?;
         assert!(
-            p.apply(&Recipe::default(), &Metadata::default(), &[], None)
-                .is_err()
+            p.apply(
+                &Recipe::default(),
+                &Metadata::default(),
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
+            .is_err()
         );
     }
     Ok(())
@@ -752,7 +1426,13 @@ fn lenient_apply_keeps_supported_settings_and_reports_the_rest() -> Result<()> {
         Path::new("p.xmp"),
         &xml(r#"c:Exposure2012="2" c:CameraProfile="Missing""#, ""),
     )?;
-    let (recipe, skipped) = p.apply_lenient(&base, &Metadata::default(), &[], None)?;
+    let (recipe, skipped) = p.apply_lenient(
+        &base,
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(recipe.exposure, 2.);
     assert_eq!(recipe.profile, base.profile);
     assert!(skipped.iter().any(|s| s.contains("Missing camera profile")));
@@ -767,7 +1447,13 @@ fn empty_flags_are_unset_and_curves_still_apply() -> Result<()> {
             r#"<c:ToneCurvePV2012><r:Seq><r:li>0, 50</r:li><r:li>255, 255</r:li></r:Seq></c:ToneCurvePV2012>"#,
         ),
     )?;
-    let r = p.apply(&Recipe::default(), &Metadata::default(), &[], None)?;
+    let r = p.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(!r.effects.monochrome);
     assert_eq!(r.curve.points[0], [0., 50. / 255.]);
     Ok(())
@@ -822,10 +1508,22 @@ fn lightroom_spots_and_masks_convert_to_image_space() -> Result<()> {
     // Strict application reports the AI mask; lenient application imports the rest.
     assert!(
         preset
-            .apply(&Recipe::default(), &landscape, &[], None)
+            .apply(
+                &Recipe::default(),
+                &landscape,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
-    let (r, skipped) = preset.apply_lenient(&Recipe::default(), &landscape, &[], None)?;
+    let (r, skipped) = preset.apply_lenient(
+        &Recipe::default(),
+        &landscape,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(skipped.len(), 1, "{skipped:?}");
     assert!(skipped[0].contains("Select Subject"));
     assert_eq!(r.exposure, 0.2);
@@ -873,7 +1571,13 @@ fn lightroom_spots_and_masks_convert_to_image_space() -> Result<()> {
         flip: 6,
         ..landscape
     };
-    let (r, _) = preset.apply_lenient(&Recipe::default(), &portrait, &[], None)?;
+    let (r, _) = preset.apply_lenient(
+        &Recipe::default(),
+        &portrait,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(
         matches!(r.retouch[0].shape, RetouchShape::Spot { center, radius } if near(center, [0.7, 0.3]) && radius == 0.05)
     );
@@ -919,6 +1623,7 @@ fn upright_imports_lightroom_stored_corrections() -> Result<()> {
         &Metadata::default(),
         &[],
         None,
+        &crate::lens::lensfun::installed::Handle::none(),
     )?;
     let u = &r.upright;
     assert_eq!(u.mode, crate::model::transform::UprightMode::Vertical);
@@ -931,7 +1636,13 @@ fn upright_imports_lightroom_stored_corrections() -> Result<()> {
         Path::new("preset.xmp"),
         &xml(r#"c:Exposure2012="0.5" c:PerspectiveUpright="3""#, ""),
     )?;
-    let r = preset.apply(&Recipe::default(), &Metadata::default(), &[], None)?;
+    let r = preset.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.exposure, 0.5);
     assert_eq!(r.upright.mode, crate::model::transform::UprightMode::Level);
     assert!(r.upright.corrections.is_empty());
@@ -943,8 +1654,13 @@ fn upright_imports_lightroom_stored_corrections() -> Result<()> {
             "",
         ),
     )?;
-    let (r, warnings) =
-        sidecar.apply_lenient(&Recipe::default(), &Metadata::default(), &[], None)?;
+    let (r, warnings) = sidecar.apply_lenient(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.exposure, 0.5);
     assert!(r.upright.is_default());
     assert!(warnings.iter().any(|w| w.contains("PerspectiveUpright")));
@@ -963,14 +1679,26 @@ fn upright_modes_without_a_stored_correction_stay_unanalysed() {
     )
     .unwrap();
     let r = preset
-        .apply(&Recipe::default(), &Metadata::default(), &[], None)
+        .apply(
+            &Recipe::default(),
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
         .unwrap();
     assert!(r.upright.corrections.is_empty());
 }
 #[test]
 fn remove_chromatic_aberration_imports_and_presets_leave_it_when_omitted() -> Result<()> {
     let apply = |attrs: &str, r: &Recipe| {
-        parse(Path::new("ca.xmp"), &xml(attrs, ""))?.apply(r, &Metadata::default(), &[], None)
+        parse(Path::new("ca.xmp"), &xml(attrs, ""))?.apply(
+            r,
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let on = apply(r#"c:AutoLateralCA="1""#, &Recipe::default())?;
     assert!(on.lens_ca);
@@ -981,7 +1709,13 @@ fn remove_chromatic_aberration_imports_and_presets_leave_it_when_omitted() -> Re
 #[test]
 fn manual_distortion_imports() -> Result<()> {
     let apply = |attrs: &str, r: &Recipe| {
-        parse(Path::new("d.xmp"), &xml(attrs, ""))?.apply(r, &Metadata::default(), &[], None)
+        parse(Path::new("d.xmp"), &xml(attrs, ""))?.apply(
+            r,
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let r = apply(r#"c:LensManualDistortionAmount="-35""#, &Recipe::default())?;
     assert!((r.lens_manual_distortion + 0.35).abs() < 1e-6);
@@ -1002,7 +1736,13 @@ fn new_lens_settings_drop_an_upright_analysis_made_through_the_old_ones() -> Res
     base.upright.mode = UprightMode::Level;
     base.upright.corrections = vec![[1., 0., 0., 0., 1., 0., 0., 0., 1.]; 4];
     let apply = |attrs: &str, r: &Recipe| {
-        parse(Path::new("d.xmp"), &xml(attrs, ""))?.apply(r, &Metadata::default(), &[], None)
+        parse(Path::new("d.xmp"), &xml(attrs, ""))?.apply(
+            r,
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let r = apply(r#"c:LensManualDistortionAmount="30""#, &base)?;
     assert!(r.upright.corrections.is_empty());
@@ -1027,6 +1767,7 @@ fn new_lens_settings_drop_an_upright_analysis_made_through_the_old_ones() -> Res
         &Metadata::default(),
         &[],
         None,
+        &crate::lens::lensfun::installed::Handle::none(),
     )?;
     assert!(r.upright.corrections.is_empty());
     Ok(())
@@ -1044,17 +1785,29 @@ fn auto_grayscale_mix_uses_stored_mixer_or_estimates_it() -> Result<()> {
             "",
         ),
     )?;
-    let r = resolved.apply(&Recipe::default(), &m, &[], None)?;
+    let r = resolved.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(r.effects.monochrome);
     assert_eq!(r.effects.gray_mix[0], -12. * 0.01);
     assert_eq!(r.effects.gray_mix[5], 30. * 0.01);
-    // Off, or on for a colour photo, Auto changes nothing.
+    // Off, or on for a color photo, Auto changes nothing.
     for attrs in [
         r#"c:ConvertToGrayscale="True" c:AutoGrayscaleMix="False""#,
         r#"c:ConvertToGrayscale="False" c:AutoGrayscaleMix="True""#,
     ] {
         let p = parse(Path::new("p.xmp"), &xml(attrs, ""))?;
-        p.apply(&Recipe::default(), &m, &[], None)?;
+        p.apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
     }
     let invalid = parse(
         Path::new("p.xmp"),
@@ -1063,7 +1816,17 @@ fn auto_grayscale_mix_uses_stored_mixer_or_estimates_it() -> Result<()> {
             "",
         ),
     )?;
-    assert!(invalid.apply(&Recipe::default(), &m, &[], None).is_err());
+    assert!(
+        invalid
+            .apply(
+                &Recipe::default(),
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
+            .is_err()
+    );
     let mut base = Recipe::default();
     base.effects.gray_mix[2] = 0.4;
     let auto = parse(
@@ -1075,7 +1838,13 @@ fn auto_grayscale_mix_uses_stored_mixer_or_estimates_it() -> Result<()> {
     )?;
     // Without the photo (listing which presets fit it), the current mix stays, as
     // Auto white balance leaves white balance.
-    let r = auto.apply(&base, &m, &[], None)?;
+    let r = auto.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(r.effects.monochrome);
     assert_eq!(r.exposure, 0.5);
     assert_eq!(r.effects.gray_mix, base.effects.gray_mix);
@@ -1086,7 +1855,13 @@ fn auto_grayscale_mix_uses_stored_mixer_or_estimates_it() -> Result<()> {
         ..Default::default()
     };
     let photo = FakeMeasures::default();
-    let r = auto.apply(&base, &photo_metadata, &[], Some(&photo))?;
+    let r = auto.apply(
+        &base,
+        &photo_metadata,
+        &[],
+        Some(&photo),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(r.effects.monochrome);
     assert_eq!(r.effects.gray_mix, FakeMeasures::MIX);
     assert_eq!(photo.gray_mix_widths.borrow().as_slice(), [16]);
@@ -1107,7 +1882,18 @@ fn auto_grayscale_mix_uses_stored_mixer_or_estimates_it() -> Result<()> {
         Path::new("auto.xmp"),
         &xml(r#"c:AutoGrayscaleMix="True""#, ""),
     )?;
-    assert_eq!(auto.apply(&base, &m, &[], None)?.effects.gray_mix, [0.; 8]);
+    assert_eq!(
+        auto.apply(
+            &base,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none()
+        )?
+        .effects
+        .gray_mix,
+        [0.; 8]
+    );
     Ok(())
 }
 /// Camera Raw reads the Red, Green and Blue point curves only as the full set
@@ -1132,13 +1918,14 @@ fn channel_curves_apply_only_as_a_full_set() -> Result<()> {
         &Metadata::default(),
         &[],
         None,
+        &crate::lens::lensfun::installed::Handle::none(),
     )?;
     assert_eq!(r.effects.channels[0].points[1], [128. / 255., 150. / 255.]);
     for partial in [
         red.clone(),
         [seq("ToneCurvePV2012", &linear), red.clone()].concat(),
         [
-            red.clone(),
+            red,
             seq("ToneCurvePV2012Green", &linear),
             seq("ToneCurvePV2012Blue", &linear),
         ]
@@ -1149,6 +1936,7 @@ fn channel_curves_apply_only_as_a_full_set() -> Result<()> {
             &Metadata::default(),
             &[],
             None,
+            &crate::lens::lensfun::installed::Handle::none(),
         )?;
         assert_eq!(r.effects.channels, Recipe::default().effects.channels);
     }
@@ -1159,7 +1947,13 @@ fn channel_curves_apply_only_as_a_full_set() -> Result<()> {
 #[test]
 fn constrain_crop_imports() -> Result<()> {
     let apply = |attrs: &str, r: &Recipe| {
-        parse(Path::new("c.xmp"), &xml(attrs, ""))?.apply(r, &Metadata::default(), &[], None)
+        parse(Path::new("c.xmp"), &xml(attrs, ""))?.apply(
+            r,
+            &Metadata::default(),
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let on = apply(r#"c:CropConstrainToWarp="1""#, &Recipe::default())?;
     assert!(on.constrain_crop);
@@ -1194,6 +1988,7 @@ fn guided_upright_guides_round_trip_as_camera_raw_writes_them() -> Result<()> {
         &m,
         &[],
         None,
+        &crate::lens::lensfun::installed::Handle::none(),
     )?;
     let u = &r.upright;
     assert_eq!(u.mode, UprightMode::Guided);
@@ -1233,21 +2028,39 @@ fn guided_upright_guides_round_trip_as_camera_raw_writes_them() -> Result<()> {
     assert!(packet.contains(
         r#"crs:UprightFourSegments_1="0.700000000,0.100000000,0.750000000,0.900000000""#
     ));
-    let back = parse(Path::new("export.xmp"), &packet)?.apply(&Recipe::default(), &m, &[], None)?;
+    let back = parse(Path::new("export.xmp"), &packet)?.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(back.upright, r.upright);
     // Guides without a stored correction are still reported: renders outside the
     // editor (the command line, Library previews) have no analysis to solve them beside.
     let attrs = r#"xmlns:ps="http://ns.adobe.com/photoshop/1.0/" ps:SidecarForExtension="ARW" c:PerspectiveUpright="5" c:UprightFourSegmentsCount="2" c:UprightFourSegments_0="0.3,0.1,0.25,0.9" c:UprightFourSegments_1="0.7,0.1,0.75,0.9""#;
     assert!(
         parse(Path::new("photo.xmp"), &xml(attrs, ""))?
-            .apply(&Recipe::default(), &m, &[], None)
+            .apply(
+                &Recipe::default(),
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
     // A broken guide is refused, not guessed at.
     let attrs = r#"c:PerspectiveUpright="5" c:UprightFourSegmentsCount="1" c:UprightFourSegments_0="0.3 0.1 0.25 0.9""#;
     assert!(
         parse(Path::new("p.xmp"), &xml(attrs, ""))?
-            .apply(&Recipe::default(), &m, &[], None)
+            .apply(
+                &Recipe::default(),
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
     Ok(())
@@ -1268,7 +2081,13 @@ fn red_eye_corrections_import_from_camera_raw_and_catalogs() -> Result<()> {
         height: 1024,
         ..Default::default()
     };
-    let (r, warnings) = preset.apply_lenient(&Recipe::default(), &landscape, &[], None)?;
+    let (r, warnings) = preset.apply_lenient(
+        &Recipe::default(),
+        &landscape,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(r.red_eye.len(), 2);
     // Pet Eye, with Lightroom's default catchlight: 0.5 is the centre and 0 or 1 a
@@ -1296,7 +2115,13 @@ fn red_eye_corrections_import_from_camera_raw_and_catalogs() -> Result<()> {
         flip: 6,
         ..landscape.clone()
     };
-    let (r, _) = preset.apply_lenient(&Recipe::default(), &portrait, &[], None)?;
+    let (r, _) = preset.apply_lenient(
+        &Recipe::default(),
+        &portrait,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     let eye = &r.red_eye[0];
     assert!(near(eye.center[0], 1. - 0.341797) && near(eye.center[1], 0.520833));
     assert!(near(eye.correlation, -0.2));
@@ -1324,7 +2149,13 @@ fn red_eye_corrections_import_from_camera_raw_and_catalogs() -> Result<()> {
             Path::new("photo.xmp"),
             &xml(r#"c:EnableRedEye="True""#, &body),
         )?;
-        let (r, _) = preset.apply_lenient(&Recipe::default(), &landscape, &[], None)?;
+        let (r, _) = preset.apply_lenient(
+            &Recipe::default(),
+            &landscape,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         assert_eq!(r.red_eye[0].kind, EyeKind::Pet { catchlight: None });
     }
     // The switch turned off keeps the corrections but renders without them.
@@ -1332,7 +2163,13 @@ fn red_eye_corrections_import_from_camera_raw_and_catalogs() -> Result<()> {
         Path::new("photo.xmp"),
         &xml(r#"c:EnableRedEye="False""#, &body),
     )?;
-    let (r, _) = off.apply_lenient(&Recipe::default(), &landscape, &[], None)?;
+    let (r, _) = off.apply_lenient(
+        &Recipe::default(),
+        &landscape,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.red_eye.len(), 2);
     assert!(r.as_rendered().red_eye.is_empty());
     Ok(())
@@ -1403,7 +2240,13 @@ fn lens_profile_identity_round_trips() -> Result<()> {
     m.daylight_wb = [1.; 3];
     m.matrix = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
     let apply = |attrs: &str, r: &Recipe| {
-        parse(Path::new("lens.xmp"), &xml(attrs, ""))?.apply(r, &m, &[], None)
+        parse(Path::new("lens.xmp"), &xml(attrs, ""))?.apply(
+            r,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
     };
     let named = r#"c:LensProfileEnable="1" c:LensProfileSetup="Custom" c:LensProfileName="Adobe (Gone 24mm)" c:LensProfileFilename="Gone (24mm) - RAW.lcp" c:LensProfileDigest="0123456789ABCDEF0123456789ABCDEF" c:LensProfileIsEmbedded="False""#;
     let r = apply(named, &Recipe::default())?;
@@ -1441,7 +2284,13 @@ fn lens_profile_identity_round_trips() -> Result<()> {
     ] {
         assert!(packet.contains(key), "{key} {packet}");
     }
-    let back = parse(Path::new("export.xmp"), &packet)?.apply(&Recipe::default(), &m, &[], None)?;
+    let back = parse(Path::new("export.xmp"), &packet)?.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(back.lens_profile_choice, r.lens_profile_choice);
     // Lightroom's names for the setups.
     let auto = apply(r#"c:LensProfileSetup="Auto""#, &r)?;
@@ -1550,13 +2399,132 @@ fn lens_profile_identity_round_trips() -> Result<()> {
     );
     Ok(())
 }
+/// The file's own lens correction switched off goes into XMP as RAWmakase's own
+/// setting, never a `crs:` key, written only while off so every other edit's
+/// settings stay as they were; reading settings without it keeps the photo's.
+/// Presets of the lens profile group carry it either way, so applying one sets it
+/// as the preset's source had it (#1289).
+#[test]
+fn the_files_own_lens_correction_travels_as_rawmakases_setting() -> Result<()> {
+    use crate::model::settings_groups::{GroupInclusion, GroupSelection, SettingGroup};
+    let m = Metadata {
+        width: 3000,
+        height: 2000,
+        wb: [2., 1., 1.5],
+        daylight_wb: [2., 1., 1.5],
+        lens: Some(crate::optics::LensCorrection {
+            source: crate::optics::LensCorrection::DNG_OPCODES.into(),
+            default_on: true,
+            distortion: crate::optics::Radial::new(vec![0., 1.], vec![1., 1.02]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let photo = crate::xmp::write::Photo {
+        raw_name: "IMG.DNG".into(),
+        settings: true,
+        format: "image/jpeg".into(),
+        ..Default::default()
+    };
+    let on = Recipe::with_profiles(&m, &[]);
+    assert!(on.lens_file_correction);
+    let packet = write::packet(&on, &m, &photo);
+    assert!(!packet.contains("FileLensCorrection"), "{packet}");
+    let off = Recipe {
+        lens_file_correction: false,
+        ..on.clone()
+    };
+    let packet = write::packet(&off, &m, &photo);
+    assert!(
+        packet.contains(r#"rawmakase:FileLensCorrection="0""#),
+        "{packet}"
+    );
+    assert!(packet.contains(r#"xmlns:rawmakase=""#), "{packet}");
+    // The `crs:` lens keys say what they said before.
+    assert!(packet.contains(r#"crs:LensProfileEnable="0""#), "{packet}");
+    let read = parse(Path::new("IMG.xmp"), &packet)?.apply(
+        &on,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(!read.lens_file_correction);
+    assert!(read.lens_correction(&m).is_none());
+    // Settings without the key leave the photo's as it was.
+    let plain = write::packet(&on, &m, &photo);
+    let kept = parse(Path::new("IMG.xmp"), &plain)?.apply(
+        &off,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(!kept.lens_file_correction);
+    // Presets of the group carry it on and off; of other groups, not at all.
+    let info = crate::xmp::preset_write::PresetInfo::new("Lens", "Mine");
+    let lens_group = {
+        let mut g = GroupSelection::none();
+        g.set(
+            SettingGroup::LensProfileCorrections,
+            GroupInclusion::Included,
+        );
+        g
+    };
+    let preset_on = crate::xmp::preset_write::preset(&on, &m, &info, &lens_group);
+    assert!(
+        preset_on.contains(r#"rawmakase:FileLensCorrection="1""#),
+        "{preset_on}"
+    );
+    let back = parse(Path::new("lens.xmp"), &preset_on)?.apply(
+        &off,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(back.lens_file_correction);
+    let preset_off = crate::xmp::preset_write::preset(&off, &m, &info, &lens_group);
+    let back = parse(Path::new("lens.xmp"), &preset_off)?.apply(
+        &on,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(!back.lens_file_correction);
+    let mut others = GroupSelection::all();
+    others.set(
+        SettingGroup::LensProfileCorrections,
+        GroupInclusion::Excluded,
+    );
+    let preset = crate::xmp::preset_write::preset(&off, &m, &info, &others);
+    assert!(!preset.contains("FileLensCorrection"), "{preset}");
+    // A value that isn't a flag is refused, as other flags are.
+    let bad = packet.replace(
+        r#"rawmakase:FileLensCorrection="0""#,
+        r#"rawmakase:FileLensCorrection="maybe""#,
+    );
+    assert!(
+        parse(Path::new("IMG.xmp"), &bad)?
+            .apply(
+                &on,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
+            .is_err()
+    );
+    Ok(())
+}
 /// A Lensfun lens goes into XMP (sidecars, exports, presets) by its identity in
 /// RAWmakase's namespace, with Lightroom's Setup at Auto and no Adobe profile, never
 /// its calibration; reading it back resolves it against the installed database,
 /// else keeps it named and unresolved, never Auto and never an Adobe profile.
 #[test]
 fn lensfun_lenses_travel_by_identity() -> Result<()> {
-    use crate::lens::lensfun::fixture;
+    use crate::lens::lensfun::{fixture, installed::Handle};
     let mut m = fixture::photo();
     m.wb = [1.; 3];
     m.daylight_wb = [1.; 3];
@@ -1606,10 +2574,10 @@ fn lensfun_lenses_travel_by_identity() -> Result<()> {
     );
     m.lens_profiles =
         crate::lens::lcp::Library::from_texts([("a.lcp", adobe.as_str())]).for_photo(&m);
-    let read = |m: &Metadata| {
-        parse(Path::new("IMG.xmp"), &packet)?.apply(&Recipe::default(), m, &[], None)
+    let read = |m: &Metadata, lensfun: &Handle| {
+        parse(Path::new("IMG.xmp"), &packet)?.apply(&Recipe::default(), m, &[], None, lensfun)
     };
-    let unresolved = read(&m)?;
+    let unresolved = read(&m, &fixture::none())?;
     let choice = unresolved.lens_profile_choice.lensfun().unwrap();
     assert!(!choice.is_resolved());
     assert_eq!(choice.lens, fixture::choice().lens);
@@ -1630,14 +2598,14 @@ fn lensfun_lenses_travel_by_identity() -> Result<()> {
     assert!(again.contains(r#"rawmakase:LensfunModel="Canon EF 70-200mm f/2.8L IS II USM""#));
     // With the database: resolved now, from the version installed, which may be newer
     // than the one the edit was written with.
-    m.lensfun = fixture::installed(-0.05, 1_900_000_000);
-    let resolved = read(&m)?;
+    let installed = fixture::installed(-0.05, 1_900_000_000);
+    let resolved = read(&m, &installed)?;
     let choice = resolved.lens_profile_choice.lensfun().unwrap();
     assert!(choice.is_resolved());
     assert_eq!(choice.provenance.database, 1_900_000_000);
     assert_eq!(
         choice.calibration.as_deref(),
-        Some(&m.lensfun.get().unwrap().db.lenses[0].calibration)
+        Some(&installed.get().unwrap().db.lenses[0].calibration)
     );
     assert!(
         resolved
@@ -1652,8 +2620,13 @@ fn lensfun_lenses_travel_by_identity() -> Result<()> {
         crate::xml::ns::RDF,
         crate::xml::ns::CRS
     );
-    let from_elements =
-        parse(Path::new("e.xmp"), &elements)?.apply(&Recipe::default(), &m, &[], None)?;
+    let from_elements = parse(Path::new("e.xmp"), &elements)?.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &installed,
+    )?;
     assert!(
         from_elements
             .lens_profile_choice
@@ -1668,7 +2641,8 @@ fn lensfun_lenses_travel_by_identity() -> Result<()> {
         crate::xml::ns::RDF,
         crate::xml::ns::CRS
     );
-    let from_split = parse(Path::new("s.xmp"), &split)?.apply(&Recipe::default(), &m, &[], None)?;
+    let from_split =
+        parse(Path::new("s.xmp"), &split)?.apply(&Recipe::default(), &m, &[], None, &installed)?;
     assert!(
         from_split
             .lens_profile_choice
@@ -1679,10 +2653,8 @@ fn lensfun_lenses_travel_by_identity() -> Result<()> {
     assert!(from_split.lens_profile_in_use(&m).used.is_none());
     // The database is the one installed when the XMP is applied: removed since, the
     // lens stays named.
-    let mut removed = m.clone();
-    removed.lensfun = crate::lens::lensfun::installed::Handle::Given(None);
     assert!(
-        !read(&removed)?
+        !read(&m, &fixture::none())?
             .lens_profile_choice
             .lensfun()
             .unwrap()
@@ -1705,8 +2677,13 @@ fn lensfun_lenses_travel_by_identity() -> Result<()> {
         "{preset}"
     );
     assert!(preset.contains("rawmakase:LensfunModel="), "{preset}");
-    let applied =
-        parse(Path::new("Lens.xmp"), &preset)?.apply(&Recipe::default(), &m, &[], None)?;
+    let applied = parse(Path::new("Lens.xmp"), &preset)?.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &installed,
+    )?;
     assert!(applied.lens_profile_choice.lensfun().unwrap().is_resolved());
     // A preset of other groups doesn't.
     let mut other = crate::model::settings_groups::GroupSelection::none();
@@ -1731,6 +2708,7 @@ fn lightroom_manual_vignetting_imports() -> Result<()> {
             &Metadata::default(),
             &[],
             None,
+            &crate::lens::lensfun::installed::Handle::none(),
         )
     };
     let r = apply(r#"c:VignetteAmount="-50" c:VignetteMidpoint="20""#)?;
@@ -1783,7 +2761,13 @@ fn adobe_standard_resolves_to_the_phone_module_that_took_the_photo() -> Result<(
         Path::new("p.xmp"),
         &xml(r#"c:CameraProfile="Adobe Standard""#, ""),
     )?;
-    let recipe = p.apply(&Recipe::default(), &m, &profiles, None)?;
+    let recipe = p.apply(
+        &Recipe::default(),
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(
         recipe.profile.unwrap().camera,
         "Google Pixel 7 Pro Telephoto Camera"
@@ -1794,9 +2778,19 @@ fn adobe_standard_resolves_to_the_phone_module_that_took_the_photo() -> Result<(
         ..m
     };
     let e = p
-        .apply(&Recipe::default(), &unknown, &profiles, None)
+        .apply(
+            &Recipe::default(),
+            &unknown,
+            &profiles,
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
         .unwrap_err();
     assert!(format!("{e:#}").contains("Missing camera profile ‘Adobe Standard’"));
+    assert!(
+        e.chain()
+            .any(|c| c.is::<rawmakase_model::error::MissingProfile>())
+    );
     Ok(())
 }
 
@@ -1810,10 +2804,18 @@ fn rendered() -> Metadata {
 #[test]
 fn xmp_reads_and_writes_relative_white_balance_for_a_jpeg() -> Result<()> {
     let m = rendered();
-    let profiles = crate::camera_profiles::installed(&m).0;
+    let profiles = crate::camera_profiles::ProfileLibrary::none()
+        .installed(&m)
+        .0;
     let attrs = r#"c:IncrementalTemperature="+25" c:IncrementalTint="-10" c:WhiteBalance="Custom" c:CameraProfile="Embedded""#;
     let sidecar = parse(Path::new("photo.xmp"), &xml(attrs, ""))?;
-    let r = sidecar.apply(&Recipe::for_rendered(&m), &m, &profiles, None)?;
+    let r = sidecar.apply(
+        &Recipe::for_rendered(&m),
+        &m,
+        &profiles,
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!((r.incremental_temperature, r.incremental_tint), (25., -10.));
     assert_eq!(r.wb, [1.; 3]);
     assert!(r.profile.as_ref().is_some_and(|p| p.is_embedded()));
@@ -1856,13 +2858,27 @@ fn a_raw_xmp_with_relative_white_balance_is_still_refused() -> Result<()> {
         Path::new("photo.xmp"),
         &xml(r#"c:IncrementalTemperature="+25" c:Exposure2012="0.5""#, ""),
     )?;
-    let error = preset.apply(&Recipe::default(), &m, &[], None).unwrap_err();
+    let error = preset
+        .apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap_err();
     assert!(
         format!("{error:#}").contains("Active IncrementalTemperature"),
         "{error:#}"
     );
     // Lenient application keeps the RAW's white balance and the rest of the edit.
-    let (r, warnings) = preset.apply_lenient(&Recipe::default(), &m, &[], None)?;
+    let (r, warnings) = preset.apply_lenient(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.exposure, 0.5);
     assert_eq!(
         (r.incremental_temperature, r.wb),
@@ -1879,7 +2895,13 @@ fn a_raw_xmp_with_relative_white_balance_is_still_refused() -> Result<()> {
         Path::new("photo.xmp"),
         &xml(r#"c:IncrementalTemperature="0" c:IncrementalTint="0""#, ""),
     )?;
-    zero.apply(&Recipe::default(), &m, &[], None)?;
+    zero.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     Ok(())
 }
 
@@ -1896,13 +2918,25 @@ fn kelvin_white_balance_is_ignored_on_a_rendered_photo() -> Result<()> {
             "",
         ),
     )?;
-    let r = preset.apply(&base, &m, &[], None)?;
+    let r = preset.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.exposure, 0.5);
     assert_eq!(
         (r.temperature, r.tint, r.incremental_temperature, r.wb),
         (base.temperature, base.tint, 12., base.wb)
     );
-    let (r, warnings) = preset.apply_lenient(&base, &m, &[], None)?;
+    let (r, warnings) = preset.apply_lenient(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!((r.exposure, r.wb), (0.5, base.wb));
     assert_eq!(
         warnings,
@@ -1927,14 +2961,26 @@ fn an_auto_tone_preset_sets_what_auto_settings_sets() -> Result<()> {
         &xml(r#"c:AutoTone="True" c:Sharpness="50""#, ""),
     )?;
     let photo = FakeMeasures::default();
-    let r = preset.apply(&base, &m, &[], Some(&photo))?;
+    let r = preset.apply(
+        &base,
+        &m,
+        &[],
+        Some(&photo),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(FakeMeasures::tone(&r), FakeMeasures::TONE);
     assert_eq!((r.effects.clarity, r.temperature), (0.3, 5200.));
     // Measured on the photo as the preset's other settings leave it.
     let sharpening = photo.tone_bases.borrow()[0].sharpening;
     assert!((sharpening - 50. / 150.).abs() < 1e-6);
     // Lenient application measures the same way.
-    let (lenient, warnings) = preset.apply_lenient(&base, &m, &[], Some(&photo))?;
+    let (lenient, warnings) = preset.apply_lenient(
+        &base,
+        &m,
+        &[],
+        Some(&photo),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(warnings.is_empty(), "{warnings:?}");
     assert_eq!(FakeMeasures::tone(&lenient), FakeMeasures::TONE);
     Ok(())
@@ -1951,7 +2997,13 @@ fn auto_tone_wins_over_tone_values_saved_with_it() -> Result<()> {
             "",
         ),
     )?;
-    let r = preset.apply(&Recipe::default(), &m, &[], Some(&FakeMeasures::default()))?;
+    let r = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        Some(&FakeMeasures::default()),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(FakeMeasures::tone(&r), FakeMeasures::TONE);
     Ok(())
 }
@@ -1970,7 +3022,13 @@ fn a_resolved_auto_tone_keeps_its_values() -> Result<()> {
         ),
     )?;
     let photo = FakeMeasures::default();
-    let r = preset.apply(&Recipe::default(), &m, &[], Some(&photo))?;
+    let r = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        Some(&photo),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(photo.asked(), 0);
     assert_eq!((r.exposure, r.contrast, r.highlights), (0.4, 0.06, -0.55));
     Ok(())
@@ -1998,7 +3056,13 @@ fn lightroom_unresolved_auto_placeholders_are_measured() -> Result<()> {
         Path::new("unresolved.xmp"),
         &xml(&format!(r#"c:AutoTone="True" {unresolved}"#), ""),
     )?;
-    let r = preset.apply(&Recipe::default(), &m, &[], Some(&FakeMeasures::default()))?;
+    let r = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        Some(&FakeMeasures::default()),
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(FakeMeasures::tone(&r), FakeMeasures::TONE);
     // Without the photo to measure (raw defaults, a catalog record read before it
     // opens) the sliders stay as they were.
@@ -2006,13 +3070,34 @@ fn lightroom_unresolved_auto_placeholders_are_measured() -> Result<()> {
         exposure: 0.3,
         ..Recipe::default()
     };
-    assert_eq!(preset.apply(&base, &m, &[], None)?.exposure, 0.3);
+    assert_eq!(
+        preset
+            .apply(
+                &base,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )?
+            .exposure,
+        0.3
+    );
     // Without AutoTone, the placeholder is just a value out of range.
     let plain = parse(
         Path::new("plain.xmp"),
         &xml(r#"c:Exposure2012="-999999""#, ""),
     )?;
-    assert!(plain.apply(&base, &m, &[], None).is_err());
+    assert!(
+        plain
+            .apply(
+                &base,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
+            .is_err()
+    );
     // And with it, other values out of range are not taken for Auto.
     let wrong = parse(
         Path::new("wrong.xmp"),
@@ -2020,7 +3105,13 @@ fn lightroom_unresolved_auto_placeholders_are_measured() -> Result<()> {
     )?;
     assert!(
         wrong
-            .apply(&base, &m, &[], Some(&FakeMeasures::default()))
+            .apply(
+                &base,
+                &m,
+                &[],
+                Some(&FakeMeasures::default()),
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
     // A Lightroom catalog record converts the same way.
@@ -2029,6 +3120,180 @@ fn lightroom_unresolved_auto_placeholders_are_measured() -> Result<()> {
     let (r, warnings) = crate::lr_develop::convert_develop(text, &m, &[], None)?;
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!((r.sharpening - 40. / 150.).abs() < 1e-6);
+    Ok(())
+}
+/// A Lightroom catalog leaves crop corners at their defaults out of the record (Lightroom
+/// 5 writes no CropLeft or CropRight for a crop that keeps the full width), so its angle
+/// still turns the crop.
+#[test]
+fn lightroom_catalog_crops_without_default_corners_still_turn() -> Result<()> {
+    use crate::model::image_frame::straighten_zoom;
+    let m = Metadata {
+        width: 5472,
+        height: 3648,
+        ..Default::default()
+    };
+    let convert = |text: &str| -> Result<Recipe> {
+        let (r, warnings) = crate::lr_develop::convert_develop(text, &m, &[], None)?;
+        assert!(warnings.is_empty(), "{warnings:?}");
+        Ok(r)
+    };
+    // Lightroom renders this record at 5320×2264 (#1059). The full-width strip reaches past
+    // what the straighten zoom fills, so it is fitted about its centre at the same aspect.
+    let r = convert(
+        "s = { HasCrop = true, CropTop = 0.12944, CropBottom = 0.641451, CropAngle = -4.20443 }",
+    )?;
+    assert_eq!(r.straighten, 4.20443);
+    let zoom = straighten_zoom(r.straighten, [5472., 3648.]);
+    let got = [
+        (r.crop[2] - r.crop[0]) * 5472. / zoom,
+        (r.crop[3] - r.crop[1]) * 3648. / zoom,
+    ];
+    assert!(got[0] <= 5321. && got[1] <= 2265., "{got:?}");
+    assert!(
+        (got[0] / got[1] / (5320. / 2264.) - 1.).abs() < 1e-3,
+        "{got:?}"
+    );
+    // Missing corners read as the defaults written out.
+    for (short, full) in [
+        (
+            "CropAngle = 5",
+            "CropLeft = 0, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = 5",
+        ),
+        (
+            "CropLeft = 0.2, CropAngle = -2",
+            "CropLeft = 0.2, CropTop = 0, CropRight = 1, CropBottom = 1, CropAngle = -2",
+        ),
+    ] {
+        let a = convert(&format!("s = {{ HasCrop = true, {short} }}"))?;
+        let b = convert(&format!("s = {{ HasCrop = true, {full} }}"))?;
+        assert_ne!(a.straighten, 0.);
+        assert_eq!((a.crop, a.straighten), (b.crop, b.straighten), "{short}");
+    }
+    Ok(())
+}
+
+/// A Lightroom 5 record before process version 2012 carries the 2012 tone keys at 0, which
+/// Lightroom ignores (#1060). Its basic controls convert as Lightroom's process update
+/// writes them.
+#[test]
+fn lightroom_5_legacy_records_convert_over_zeroed_2012_keys() -> Result<()> {
+    let text = r#"s = { ProcessVersion = "5.0", Exposure = 1.7, Exposure2012 = 0, Contrast = 17, Contrast2012 = 0, Brightness = 3, FillLight = 100, Shadows = 0, HighlightRecovery = 20, Clarity = 100, Clarity2012 = 0 }"#;
+    let (r, warnings) = crate::lr_develop::convert_develop(text, &Metadata::default(), &[], None)?;
+    let got = [
+        r.exposure,
+        r.contrast,
+        r.highlights,
+        r.shadows,
+        r.whites,
+        r.blacks,
+        r.effects.clarity,
+    ];
+    let want = [1.76, -0.11, -0.5, 0.5, -0.2, 0.25, 0.2];
+    assert!(
+        got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6),
+        "{got:?}"
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    Ok(())
+}
+
+/// Older records may quote their numbers. An explicit Exposure, even 0, means Auto Tone was
+/// already applied, while Lightroom's placeholder or a missing Exposure leaves it to be measured.
+#[test]
+fn lightroom_legacy_records_read_quoted_numbers_and_keep_auto_tone_state() -> Result<()> {
+    let convert = |text: &str| {
+        let photo = FakeMeasures::default();
+        crate::lr_develop::convert_develop(text, &Metadata::default(), &[], Some(&photo))
+    };
+    let (r, w) =
+        convert(r#"s = { ProcessVersion = "5.7", Exposure = "0.75", Brightness = "100" }"#)?;
+    assert_eq!(r.exposure, 1.75);
+    assert!(w.is_empty(), "{w:?}");
+    let (r, _) =
+        convert(r#"s = { ProcessVersion = "5.0", AutoTone = true, Exposure = 0, Contrast = 40 }"#)?;
+    assert_eq!(r.exposure, 0.);
+    assert!((r.contrast - 0.2).abs() < 1e-6, "{}", r.contrast);
+    let auto = [
+        r#"s = { ProcessVersion = "5.0", AutoTone = true, Exposure = -999999, Contrast = -999999, Clarity = 100 }"#,
+        r#"s = { ProcessVersion = "5.0", AutoTone = true, Clarity = 100 }"#,
+        r#"s = { ProcessVersion = "5.0", AutoTone = true, Brightness = 100, FillLight = 25, Clarity = 100 }"#,
+        r#"s = { ProcessVersion = "5.0", AutoTone = "1", Brightness = 100, Clarity = 100 }"#,
+    ];
+    // A placeholder on Contrast alone leaves a measured Exposure in place.
+    let (r, _) = convert(
+        r#"s = { ProcessVersion = "5.0", AutoTone = true, Exposure = 0.5, Contrast = -999999 }"#,
+    )?;
+    assert_eq!((r.exposure, r.contrast), (0.5, 0.));
+    for text in auto {
+        let (r, _) = convert(text)?;
+        assert_eq!(
+            (r.exposure, r.contrast),
+            (FakeMeasures::TONE[0], FakeMeasures::TONE[1])
+        );
+        assert!(
+            (r.effects.clarity - 0.2).abs() < 1e-6,
+            "{}",
+            r.effects.clarity
+        );
+    }
+    // PV2010 keeps its old Clarity conversion.
+    let (r, _) = convert(r#"s = { ProcessVersion = "5.7", Clarity = 100 }"#)?;
+    assert!(
+        (r.effects.clarity - 0.5).abs() < 1e-6,
+        "{}",
+        r.effects.clarity
+    );
+    Ok(())
+}
+
+/// A Lightroom 5 record before process version 2012 carries both tone curves, the 2012
+/// one linear. Lightroom renders its `ToneCurve` set, here Medium Contrast (#1079).
+#[test]
+fn lightroom_5_legacy_records_keep_their_tone_curve_over_the_2012_one() -> Result<()> {
+    let text = r#"s = { ProcessVersion = "5.0", ToneCurveName = "Medium Contrast", ToneCurve = { 0, 0, 32, 22, 64, 56, 128, 128, 192, 196, 255, 255 }, ToneCurveRed = { 0, 0, 128, 150, 255, 255 }, ToneCurveGreen = { 0, 0, 255, 255 }, ToneCurveBlue = { 0, 0, 255, 255 }, ToneCurveName2012 = "Linear", ToneCurvePV2012 = { 0, 0, 255, 255 }, ToneCurvePV2012Red = { 0, 0, 255, 255 }, ToneCurvePV2012Green = { 0, 0, 255, 255 }, ToneCurvePV2012Blue = { 0, 0, 255, 255 } }"#;
+    let (r, _) = crate::lr_develop::convert_develop(text, &Metadata::default(), &[], None)?;
+    assert_eq!(
+        r.curve,
+        crate::presets::curves::BuiltinCurve::MediumContrast.curve()
+    );
+    assert_eq!(r.effects.channels[0].points[1], [128. / 255., 150. / 255.]);
+    // From process version 2012 on, the 2012 curves are the ones Lightroom renders.
+    let current = text.replace(r#""5.0""#, r#""6.7""#);
+    let (r, _) = crate::lr_develop::convert_develop(&current, &Metadata::default(), &[], None)?;
+    assert_eq!(r.curve, ToneCurve::default());
+    assert_eq!(r.effects.channels, Recipe::default().effects.channels);
+    Ok(())
+}
+
+/// The same rule for a sidecar Camera Raw wrote with process version 2010 (#1079).
+#[test]
+fn legacy_sidecars_keep_their_tone_curve_over_the_2012_one() -> Result<()> {
+    let seq = |name: &str, points: &[&str]| {
+        let items: String = points.iter().map(|p| format!("<r:li>{p}</r:li>")).collect();
+        format!("<c:{name}><r:Seq>{items}</r:Seq></c:{name}>")
+    };
+    let body = [
+        seq("ToneCurve", &["0, 0", "128, 100", "255, 255"]),
+        seq("ToneCurvePV2012", &["0, 0", "255, 255"]),
+    ]
+    .concat();
+    let curve = |version: &str| -> Result<ToneCurve> {
+        let attrs = format!(r#"c:ProcessVersion="{version}""#);
+        let preset = parse(Path::new("legacy.xmp"), &xml(&attrs, &body))?;
+        Ok(preset
+            .apply(
+                &Recipe::default(),
+                &Metadata::default(),
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )?
+            .curve)
+    };
+    assert_eq!(curve("5.7")?.points[1], [128. / 255., 100. / 255.]);
+    assert_eq!(curve("6.7")?, ToneCurve::default());
+    assert_eq!(curve("11.0")?, ToneCurve::default());
     Ok(())
 }
 
@@ -2045,7 +3310,13 @@ fn auto_tone_without_the_photo_leaves_the_sliders() -> Result<()> {
         exposure: 0.25,
         ..Recipe::default()
     };
-    let r = preset.apply(&base, &m, &[], None)?;
+    let r = preset.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(r.exposure, 0.25);
     assert!((r.contrast - 0.3).abs() < 1e-6);
     Ok(())
@@ -2069,7 +3340,13 @@ fn a_preset_says_whether_it_measures_the_photo() -> Result<()> {
         let preset = parse(Path::new("p.xmp"), &xml(attrs, ""))?;
         assert_eq!(preset.measures_photo(), measures, "{attrs}");
         let photo = FakeMeasures::default();
-        preset.apply_lenient(&Recipe::default(), &m, &[], Some(&photo))?;
+        preset.apply_lenient(
+            &Recipe::default(),
+            &m,
+            &[],
+            Some(&photo),
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         if !measures {
             assert_eq!(photo.asked(), 0, "{attrs}");
         }
@@ -2115,7 +3392,13 @@ fn a_fitted_look_round_trips_whole() -> Result<()> {
         crate::camera_profiles::open::STANDARD
     )));
     let base = Recipe::with_profiles(&m, &[]);
-    let back = parse(Path::new("photo.xmp"), &packet)?.apply(&base, &m, &[], None)?;
+    let back = parse(Path::new("photo.xmp"), &packet)?.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(back.profile.as_deref(), Some(&profile));
     assert_eq!(back.profile_amount, 1.5);
     // A preset of Treatment & Profile carries it too.
@@ -2124,7 +3407,13 @@ fn a_fitted_look_round_trips_whole() -> Result<()> {
     groups.set(SettingGroup::TreatmentAndProfile, GroupInclusion::Included);
     let info = crate::xmp::preset_write::PresetInfo::new("Fitted", "User Presets");
     let preset = crate::xmp::preset_write::preset(&r, &m, &info, &groups);
-    let back = parse(Path::new("fitted.xmp"), &preset)?.apply(&base, &m, &[], None)?;
+    let back = parse(Path::new("fitted.xmp"), &preset)?.apply(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(back.profile.as_deref(), Some(&profile));
     // Another camera, a damaged profile, or none: refused.
     let other = Metadata {
@@ -2133,7 +3422,13 @@ fn a_fitted_look_round_trips_whole() -> Result<()> {
     };
     assert!(
         parse(Path::new("p.xmp"), &packet)?
-            .apply(&base, &other, &[], None)
+            .apply(
+                &base,
+                &other,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
     let start = packet.find("rawmakase:FittedProfile=\"v1:").unwrap() + 30;
@@ -2141,7 +3436,13 @@ fn a_fitted_look_round_trips_whole() -> Result<()> {
     damaged.replace_range(start..start + 20, "00000000000000000000");
     assert!(
         parse(Path::new("p.xmp"), &damaged)?
-            .apply(&base, &m, &[], None)
+            .apply(
+                &base,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
     let end = packet[start..].find('"').unwrap() + start;
@@ -2149,11 +3450,22 @@ fn a_fitted_look_round_trips_whole() -> Result<()> {
     missing.replace_range(packet.find("rawmakase:FittedProfile").unwrap()..end + 1, "");
     assert!(
         parse(Path::new("p.xmp"), &missing)?
-            .apply(&base, &m, &[], None)
+            .apply(
+                &base,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
             .is_err()
     );
-    let (lenient, warnings) =
-        parse(Path::new("p.xmp"), &missing)?.apply_lenient(&base, &m, &[], None)?;
+    let (lenient, warnings) = parse(Path::new("p.xmp"), &missing)?.apply_lenient(
+        &base,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(lenient.profile, base.profile, "the photo keeps its profile");
     assert!(
         warnings.iter().any(|w| w.contains("fitted")),
@@ -2161,7 +3473,7 @@ fn a_fitted_look_round_trips_whole() -> Result<()> {
     );
     Ok(())
 }
-/// Under a fitted matrix base (a camera without colour data) Temp and Tint are
+/// Under a fitted matrix base (a camera without color data) Temp and Tint are
 /// relative to the white as shot; written to XMP and read back they give the same
 /// multipliers, with a DNG's CameraCalibration in them too.
 #[test]
@@ -2210,10 +3522,729 @@ fn white_balance_round_trips_under_a_fitted_matrix_base() -> Result<()> {
         &m,
         &[],
         None,
+        &crate::lens::lensfun::installed::Handle::none(),
     )?;
     for (a, b) in back.wb.iter().zip(r.wb) {
         assert!((a - b).abs() < 2e-3, "{:?} {:?}", back.wb, r.wb);
     }
+    Ok(())
+}
+/// The `Table_<id>` payloads of a Camera Raw 18.2.1 Enhance filter (issue 789): Raw
+/// Details, Super Resolution and Denoise all off, and the same with Denoise on.
+const ENHANCE_OFF: (&str, &str) = (
+    "6938C31B6948CF8FBEB3F417D97F053B",
+    r##"[4000pY/cq)4eJaQTr3XG{'wUn]']f%V{X/jML2JRIdCDSxe1T*Px:)o}OApp{hDlljP@}'y!d=Go)uO!U%wN8YKO^')kAu#.2Ls@84|[ypS*Zx}sLUrqjl14lX$Pl6)lDrL[iJ52:qM$b(Q3?WXyjkq0Wh0aUr}l6T/}2oCvy}Jr2.9F{gQ3%8b{mFwrM%mDm3u0N?}*#F9mNZ^yARSBg/JKZ:OJ7+}`oY.{v4DZ4sqMCaMyrMWNt{3@=%{VGa6qjYnq}xEAAJ@B1XY^M)p#SA]}Q[1UN37AK'%57('6Y'-zd@Nf?Nv.@oHf/MgyDog3T81EO7(bdE)psLHMr!Pu2U/E94:k"##,
+);
+const DENOISE_ON: (&str, &str) = (
+    "0DA5471E2D7C6364EFB8266EED12326C",
+    r##")4000pY/cqwUdVfb`J.ekU3+(CNW`vPJQvV]hYxQxC'=hc#.S//]%oVA23|4QN|53W:I^YeRfyL$9pCS]g!izp[%Q?s^yxwOKvGq`}o-xTx%3v2i{5IHAPTqAS5UYW'c)3c|(Q!d%D8Aa`CGn=BRVGhtA6c3xHiz{vv1qMn16^XDTqJJBC@`hwh7P0|OUvh8/Bs]?%Dlid7F)`3E'.^CZq^JTf1Q5kvQ9P{gN]j?e9|QTXluQVQbj|(:+Cw.ds*g3)@=OiR?vtAJQ1s1TY(cCk8qf-!*XgHd1e]jfIcY+:Uz%*/k7i^%niuvII]qwSJk[zW`Y'#*eqXvDWa6Y9Hr$?{}TxvFVZ(jZ6C"##,
+);
+/// A preset as Camera Raw 18.2.1 exports it with one filter, its settings in `table`
+/// (or none) and `compressed` naming them.
+fn filter_preset(table: Option<(&str, &str)>, compressed: &str) -> String {
+    let table = table
+        .map(|(id, text)| format!(r#"c:Table_{id}="{text}""#))
+        .unwrap_or_default();
+    xml(
+        &format!(r#"c:PresetType="Normal" c:GrainAmount="45" c:AllowFilters="1" {table}"#),
+        &format!(
+            r#"<c:FilterList r:parseType="Resource"><c:Filters><r:Seq><r:li c:Name="" c:FilterID="1" c:OrderIndexN="100000" c:IsSignalForDelete="true" c:CompressedSettings="{compressed}"/></r:Seq></c:Filters></c:FilterList>"#
+        ),
+    )
+}
+/// Issue 789: a Lightroom Enhance filter with everything off renders nothing, so a
+/// preset that carries one applies in full, and so does a photo's own edit.
+#[test]
+fn inactive_enhance_filter_is_neutral() -> Result<()> {
+    let text = filter_preset(Some(ENHANCE_OFF), ENHANCE_OFF.0);
+    let preset = parse(Path::new("filterlist-enhance-off.xmp"), &text)?;
+    assert!(preset.blockers.is_empty(), "{:?}", preset.blockers);
+    let r = preset.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!((r.effects.grain - 0.45).abs() < 1e-6, "{}", r.effects.grain);
+    // Lightroom keeps a photo's Enhance filter in its sidecar the same way.
+    let sidecar = text.replace("<r:Description ", r#"<r:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:SidecarForExtension="CR3" "#);
+    let photo = parse(Path::new("IMG.xmp"), &sidecar)?;
+    assert!(photo.photo_settings);
+    photo.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    // An empty filter list is neutral too.
+    let empty = xml(
+        r#"c:GrainAmount="45" c:AllowFilters="1""#,
+        r#"<c:FilterList r:parseType="Resource"><c:Filters><r:Seq/></c:Filters></c:FilterList>"#,
+    );
+    parse(Path::new("empty.xmp"), &empty)?.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    Ok(())
+}
+/// A preset with Lightroom's Denoise isn't applied whole: presets do not carry AI
+/// Denoise, so it names that, and best-effort apply still takes the rest.
+#[test]
+fn active_enhance_filter_is_named() -> Result<()> {
+    const NOT_IN_PRESETS: &str = "Enhance (Denoise) is not carried by presets";
+    let text = filter_preset(Some(DENOISE_ON), DENOISE_ON.0);
+    let preset = parse(Path::new("filterlist-denoise-on.xmp"), &text)?;
+    assert_eq!(preset.blockers, [NOT_IN_PRESETS]);
+    let m = Metadata::default();
+    assert!(
+        preset
+            .apply(
+                &Recipe::default(),
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none()
+            )
+            .is_err()
+    );
+    let (r, skipped) = preset.apply_lenient(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!((r.effects.grain - 0.45).abs() < 1e-6, "{}", r.effects.grain);
+    assert!(!r.ai_denoise.enabled);
+    assert_eq!(skipped, [NOT_IN_PRESETS]);
+    // Filters sharing settings are read, and reported, once.
+    let shared = text.replace(
+        "</r:Seq>",
+        &format!(r#"<r:li c:CompressedSettings="{}"/></r:Seq>"#, DENOISE_ON.0),
+    );
+    let preset = parse(Path::new("shared.xmp"), &shared)?;
+    assert_eq!(preset.blockers, [NOT_IN_PRESETS]);
+    Ok(())
+}
+/// A photo sidecar as Camera Raw 18.7 writes it with Denoise at 50: the filter's
+/// settings named on the description nested in its list item, the table among the
+/// photo's own settings (trimmed to what the import reads). It imports as AI Denoise 50.
+#[test]
+fn camera_raws_own_denoise_sidecar_imports_as_ai_denoise() -> Result<()> {
+    const TABLE: &str = "n5000pY/cquVcVffup(T[k}as/H+T2Yttj4-p(NGE{9TVjT]|osF/bt%r%UblZt.U[G3wO:M|ePG#z7'`-7|/`1y`goF:3ufXr8G$ROCv|ed]3z2@V@b`/Moy`c#m3O)kVyC[IqrR'ir=AdrQSzz.LrD%L6ag4+^t79$R*a{37VKHvDy%-(t6I:Or@=@hV*TGSApKx!2U(%jJfygtB{{m89ZVNNr(Uuxv:GeD*:SD|bLsTYMlJKVluiW2tRyNX^^ij=SzPFks8D`jc^HG-pa{K`S{E+`Sl7umBWxkvl-W%X}ozm1)V]bRIq.O$T.CC{}peAZWo'wIY+K0FW(*{$|vhfB(:(RtHMv}@`Ogj36gKA0c5vA/G+0";
+    let text = format!(
+        r#"<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   photoshop:SidecarForExtension="ARW"
+   crs:Version="18.7"
+   crs:ProcessVersion="15.4"
+   crs:LuminanceSmoothing="0"
+   crs:ColorNoiseReduction="0"
+   crs:CompatibleVersion="285212672"
+   crs:AllowFilters="1"
+   crs:Table_BACB028467919733C28B990B0C544192="{TABLE}">
+   <crs:FilterList rdf:parseType="Resource">
+    <crs:Filters>
+     <rdf:Seq>
+      <rdf:li>
+       <rdf:Description
+        crs:Name="Enhance"
+        crs:Title="$$$/CRaw/Filter/Title/Denoise=Denoise"
+        crs:FilterID="1"
+        crs:CompressedSettings="BACB028467919733C28B990B0C544192"/>
+      </rdf:li>
+     </rdf:Seq>
+    </crs:Filters>
+   </crs:FilterList>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>"#
+    );
+    let photo = parse(Path::new("DSC00001.xmp"), &text)?;
+    assert!(photo.photo_settings);
+    assert!(photo.blockers.is_empty(), "{:?}", photo.blockers);
+    let r = photo.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(r.ai_denoise.enabled);
+    assert_eq!(r.ai_denoise.amount, 0.5);
+    assert_eq!((r.noise_luma, r.noise_chroma), (0., 0.));
+    Ok(())
+}
+/// A photo whose Lightroom edit has Denoise imports with AI Denoise on at its Amount.
+#[test]
+fn a_photos_lightroom_denoise_imports_as_ai_denoise() -> Result<()> {
+    let text = filter_preset(Some(DENOISE_ON), DENOISE_ON.0);
+    let sidecar = text.replace("<r:Description ", r#"<r:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:SidecarForExtension="CR3" "#);
+    let photo = parse(Path::new("IMG.xmp"), &sidecar)?;
+    assert!(photo.photo_settings);
+    assert!(photo.blockers.is_empty(), "{:?}", photo.blockers);
+    let r = photo.apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(r.ai_denoise.enabled);
+    assert!(
+        (0. ..=1.).contains(&r.ai_denoise.amount),
+        "{}",
+        r.ai_denoise.amount
+    );
+    Ok(())
+}
+/// A filter whose settings are missing or unreadable is refused by name, never
+/// taken as neutral.
+#[test]
+fn unreadable_filter_settings_are_refused() -> Result<()> {
+    let missing = parse(
+        Path::new("missing.xmp"),
+        &filter_preset(None, ENHANCE_OFF.0),
+    )?;
+    assert_eq!(
+        missing.blockers,
+        [format!(
+            "Lightroom filter settings Table_{} are missing",
+            ENHANCE_OFF.0
+        )]
+    );
+    let corrupt = parse(
+        Path::new("corrupt.xmp"),
+        &filter_preset(Some((ENHANCE_OFF.0, "[4000pY/cq")), ENHANCE_OFF.0),
+    )?;
+    assert_eq!(corrupt.blockers.len(), 1);
+    assert!(
+        corrupt.blockers[0].starts_with("Unreadable Lightroom filter settings"),
+        "{:?}",
+        corrupt.blockers
+    );
+    Ok(())
+}
+
+/// Camera Raw 18.7's HDR settings: kept while HDR is off and written back as Camera
+/// Raw writes them; a limit or SDR slider outside its range reads as Camera Raw
+/// renders it (the default limit, 0); HDR on applies strictly and leniently alike, and
+/// a preset of the High Dynamic Range group writes it and reads it back on.
+#[test]
+fn hdr_settings_are_kept_while_off_and_applied_on() {
+    use crate::model::settings_groups::{GroupInclusion, GroupSelection, SettingGroup};
+    let m = Metadata::default();
+    let attrs = "c:Exposure2012=\"0.5\" c:HDREditMode=\"0\" c:HDRMaxValue=\"+5.00\" c:SDRBrightness=\"+30\" c:SDRBlend=\"-50\" c:SDRClarity=\"150\"";
+    let p = parse(Path::new("photo.xmp"), &xml(attrs, "")).unwrap();
+    let r = p
+        .apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert!(!r.hdr.enabled);
+    assert_eq!(r.hdr.limit, 5.);
+    // Read as every slider is: Camera Raw's value times the key table's scale.
+    assert_eq!(r.hdr.sdr.brightness, 30. * 0.01);
+    assert_eq!(r.hdr.sdr.blend, -50. * 0.01);
+    // Outside -100..+100, read as Camera Raw renders it.
+    assert_eq!(r.hdr.sdr.clarity, 0.);
+    let out_of_range = xml("c:HDRMaxValue=\"10\"", "");
+    let limit = parse(Path::new("limit.xmp"), &out_of_range)
+        .unwrap()
+        .apply(
+            &r,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap()
+        .hdr
+        .limit;
+    assert_eq!(limit, crate::model::hdr::DEFAULT_LIMIT);
+
+    // A preset of the group carries them, as Camera Raw writes them, and reads back.
+    let mut groups = GroupSelection::none();
+    groups.set(SettingGroup::HighDynamicRange, GroupInclusion::Included);
+    let info = crate::xmp::preset_write::PresetInfo::new("HDR", "Tests");
+    let text = crate::xmp::preset_write::preset(&r, &m, &info, &groups);
+    for written in [
+        "crs:HDREditMode=\"0\"",
+        "crs:HDRMaxValue=\"+5.00\"",
+        "crs:SDRBrightness=\"+30\"",
+        "crs:SDRBlend=\"-50\"",
+        "crs:SupportsAmount=\"False\"",
+    ] {
+        assert!(text.contains(written), "{written}");
+    }
+    assert!(!text.contains("Exposure2012"));
+    let back = parse(Path::new("hdr.xmp"), &text)
+        .unwrap()
+        .apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert_eq!(back.hdr, r.hdr);
+    // The group at its defaults writes them too, so applying it resets HDR.
+    let defaults = crate::xmp::preset_write::preset(&Recipe::default(), &m, &info, &groups);
+    let reset = parse(Path::new("reset.xmp"), &defaults)
+        .unwrap()
+        .apply(
+            &r,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert!(reset.hdr.is_default());
+
+    // HDR on: applied strictly and leniently alike, with its values; the HDR master
+    // renders with the SDR rendition sliders set here, which never change it.
+    let on = xml(&attrs.replace("HDREditMode=\"0\"", "HDREditMode=\"1\""), "");
+    let p = parse(Path::new("on.xmp"), &on).unwrap();
+    let strict = p
+        .apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert!(strict.hdr.is_active());
+    let (lenient, _) = p
+        .apply_lenient(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert_eq!(lenient.hdr, strict.hdr);
+    crate::model::hdr::check_recipe(&strict).unwrap();
+    let text = crate::xmp::preset_write::preset(&strict, &m, &info, &groups);
+    assert!(text.contains("crs:HDREditMode=\"1\""), "{text}");
+    let back = parse(Path::new("on-preset.xmp"), &text)
+        .unwrap()
+        .apply(
+            &Recipe::default(),
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )
+        .unwrap();
+    assert_eq!(back.hdr, strict.hdr);
+}
+/// An edit's look is written as Lightroom Classic writes it, so Lightroom and Camera
+/// Raw render it (#666): its settings in `Parameters`, with the edit's Treatment as
+/// their `ConvertToGrayscale` (Camera Raw takes it from the look), and a user look's
+/// table beside the settings. RAWmakase reads both back as they were made.
+#[test]
+fn looks_are_written_with_their_lightroom_settings() -> Result<()> {
+    use crate::camera_profiles::{CameraProfile, look_source::testing};
+    use crate::model::settings_groups::GroupSelection;
+    let m = Metadata {
+        make: "Test".into(),
+        model: "Camera".into(),
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+        ..Default::default()
+    };
+    let base = CameraProfile::camera_matrix_default(&m).unwrap();
+    let uuid = "66600000000000000000000000000020";
+    let look = std::sync::Arc::new(testing::look_profile(
+        &testing::look_xmp("Written look", uuid, "Someone", "128, 140"),
+        &base,
+    ));
+    let profiles = vec![std::sync::Arc::new(base.clone()), look.clone()];
+    let mut r = Recipe {
+        profile: Some(look.clone()),
+        profile_amount: 0.5,
+        ..Recipe::default()
+    };
+    let info = crate::xmp::preset_write::PresetInfo::new("Look", "Mine");
+    let photo = crate::xmp::write::Photo {
+        raw_name: "IMG.ARW".into(),
+        settings: true,
+        format: "image/jpeg".into(),
+        ..Default::default()
+    };
+    for black_white in [false, true] {
+        r.effects.monochrome = black_white;
+        let flag = if black_white { "True" } else { "False" };
+        let preset = crate::xmp::preset_write::preset(&r, &m, &info, &GroupSelection::all());
+        let packet = crate::xmp::write::packet(&r, &m, &photo);
+        for text in [&preset, &packet] {
+            assert!(text.contains("<crs:Parameters>"), "{text}");
+            assert!(
+                text.contains(&format!(r#"crs:RGBTable="{uuid}""#)),
+                "{text}"
+            );
+            assert!(text.contains(&format!("crs:Table_{uuid}=")), "{text}");
+            assert!(text.contains(r#"crs:Amount="0.5""#), "{text}");
+            assert!(text.contains(r#"crs:SupportsMonochrome="true""#), "{text}");
+            assert!(text.contains("<rdf:li>128, 140</rdf:li>"), "{text}");
+            let parameters = &text[text.find("<crs:Parameters>").unwrap()..];
+            assert!(
+                parameters.contains(&format!(r#"crs:ConvertToGrayscale="{flag}""#)),
+                "{text}"
+            );
+            assert_eq!(text.matches("ConvertToGrayscale").count(), 2, "{text}");
+        }
+        // Read back by RAWmakase: the look, its Amount and the Treatment.
+        let base_recipe = Recipe::with_profiles(&m, &profiles);
+        let read = parse(Path::new("look.xmp"), &preset)?.apply(
+            &base_recipe,
+            &m,
+            &profiles,
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
+        assert!(std::sync::Arc::ptr_eq(
+            read.profile.as_ref().unwrap(),
+            &look
+        ));
+        assert_eq!(read.profile_amount, 0.5);
+        assert_eq!(read.effects.monochrome, black_white);
+    }
+    // Adobe's looks are written without their tables, as Lightroom does.
+    let adobe_uuid = "66600000000000000000000000000021";
+    let adobe = std::sync::Arc::new(testing::look_profile(
+        &testing::look_xmp(
+            "Adobe look",
+            adobe_uuid,
+            "© 2018 Adobe Systems, Inc.",
+            "128, 140",
+        ),
+        &base,
+    ));
+    let r = Recipe {
+        profile: Some(adobe),
+        ..Recipe::default()
+    };
+    let preset = crate::xmp::preset_write::preset(&r, &m, &info, &GroupSelection::all());
+    assert!(
+        preset.contains(&format!(r#"crs:RGBTable="{adobe_uuid}""#)),
+        "{preset}"
+    );
+    assert!(!preset.contains("Table_"), "{preset}");
+    // A look whose settings this process doesn't have is named only, as before.
+    let mut unknown = (*look).clone();
+    unknown.enhanced.as_mut().unwrap().uuid = "66600000000000000000000000000022".into();
+    let r = Recipe {
+        profile: Some(std::sync::Arc::new(unknown)),
+        ..Recipe::default()
+    };
+    let preset = crate::xmp::preset_write::preset(&r, &m, &info, &GroupSelection::all());
+    assert!(preset.contains("<crs:Look>"), "{preset}");
+    assert!(
+        !preset.contains("Parameters") && !preset.contains("Table_"),
+        "{preset}"
+    );
+    Ok(())
+}
+/// Lightroom writes a user look's table beside a photo's settings as `Table_<md5>`;
+/// reading the settings accepts it rather than refusing it as unsupported.
+#[test]
+fn a_user_looks_table_beside_the_settings_is_accepted() -> Result<()> {
+    let r = parse(
+        Path::new("photo.xmp"),
+        &xml(
+            r#"c:Exposure2012="0.5" c:Table_F4AC6B5A3A86FA0F70C12C90334518A7="abc""#,
+            "",
+        ),
+    )?
+    .apply(
+        &Recipe::default(),
+        &Metadata::default(),
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!(r.exposure, 0.5);
+    Ok(())
+}
+
+/// Issue 1188: written settings carry the process version RAWmakase renders, so Camera
+/// Raw renders them as RAWmakase does. Under 11.0 it renders Profile Amounts above 100%
+/// differently (1.8 mean ΔE00 on the chart's `amount-look-200`, 0.01 with 15.4).
+#[test]
+fn written_settings_carry_the_rendered_process_version() {
+    let pv = r#"ProcessVersion="15.4""#;
+    let photo = write::Photo {
+        settings: true,
+        ..Default::default()
+    };
+    let packet = write::packet(&Recipe::default(), &Metadata::default(), &photo);
+    let preset = crate::xmp::preset_write::preset(
+        &Recipe::default(),
+        &Metadata::default(),
+        &crate::xmp::preset_write::PresetInfo::new("Mine", "Mine"),
+        &crate::model::settings_groups::GroupSelection::all(),
+    );
+    let curve = crate::xmp::preset_write::point_curve(&Default::default(), &Default::default());
+    for text in [&packet, &preset, &curve] {
+        assert!(text.contains(pv), "{text}");
+        assert!(!text.contains(r#"ProcessVersion="11.0""#), "{text}");
+    }
+}
+
+/// A merged DNG's packet holds what Lightroom Classic 15.6's merges hold: the
+/// starting settings still to apply, IsMergedHDR, the reference frame as the
+/// preserved name and the DNG as the raw's; and it reads back as the same
+/// settings.
+#[test]
+fn a_merged_dngs_packet_is_its_starting_settings() -> Result<()> {
+    let m = Metadata {
+        make: "Test".into(),
+        model: "Camera".into(),
+        width: 6000,
+        height: 4000,
+        cam_xyz: [[0.8, -0.2, -0.1], [-0.3, 1.1, 0.2], [-0.05, 0.15, 0.6]],
+        ..Default::default()
+    };
+    let r = Recipe {
+        temperature: 4000.,
+        tint: 10.,
+        lens_profile: true,
+        crop: [0.01, 0.02, 0.99, 0.98],
+        ..Default::default()
+    };
+    let merged = write::MergedDng {
+        kind: write::MergeKind::Hdr,
+        creator_tool: "RAWmakase 0.0.0".into(),
+        name: "IMG_9814-HDR.dng".into(),
+        reference: "IMG_9815.CR3".into(),
+        captured: Some("2023:09:13 07:07:46".into()),
+        now: "2026-11-19T10:15:00Z".into(),
+    };
+    let packet = write::merged_dng_packet(&r, &m, &merged);
+    for attribute in [
+        r#"aux:IsMergedHDR="True""#,
+        r#"xmpMM:PreservedFileName="IMG_9815.CR3""#,
+        r#"crs:RawFileName="IMG_9814-HDR.dng""#,
+        r#"crs:AlreadyApplied="False""#,
+        r#"crs:HDREditMode="0""#,
+        r#"crs:LensProfileEnable="1""#,
+        r#"crs:CropLeft="0.010000""#,
+        r#"crs:HasCrop="True""#,
+        r#"dc:format="image/dng""#,
+        r#"xmp:CreateDate="2023-09-13T07:07:46""#,
+    ] {
+        assert!(packet.contains(attribute), "{attribute} in {packet}");
+    }
+    assert!(!packet.contains("HDRMaxValue"), "{packet}");
+    let back = parse(Path::new("merged.xmp"), &packet)?.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!((back.temperature, back.tint), (4000., 10.));
+    assert!(back.lens_profile);
+    assert!(!back.hdr.enabled);
+    assert!(
+        back.crop
+            .iter()
+            .zip(r.crop)
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "{:?}",
+        back.crop
+    );
+    // An export's packet is unchanged: its settings are applied, its RAW
+    // the preserved name.
+    let export = write::packet(
+        &r,
+        &m,
+        &write::Photo {
+            raw_name: "IMG_9814.CR3".into(),
+            settings: true,
+            ..Default::default()
+        },
+    );
+    assert!(export.contains(r#"crs:AlreadyApplied="True""#));
+    assert!(export.contains(r#"xmpMM:PreservedFileName="IMG_9814.CR3""#));
+    assert!(!export.contains("IsMergedHDR"));
+    // A panorama's says so instead, and that its distortion is corrected.
+    let panorama = write::merged_dng_packet(
+        &r,
+        &m,
+        &write::MergedDng {
+            kind: write::MergeKind::Panorama,
+            ..merged
+        },
+    );
+    assert!(panorama.contains(r#"aux:IsMergedPanorama="True""#));
+    assert!(panorama.contains(r#"aux:DistortionCorrectionAlreadyApplied="True""#));
+    assert!(!panorama.contains("IsMergedHDR"));
+    assert!(!panorama.contains("VignetteCorrectionAlreadyApplied"));
+    Ok(())
+}
+
+/// A film negative conversion is RAWmakase's own: an export's XMP and an XMP preset
+/// write nothing of it (the preset still offers an Amount), and applying XMP settings
+/// to a photo leaves its conversion as it was.
+#[test]
+fn a_negative_conversion_is_never_written_to_xmp_and_survives_applying_it() -> Result<()> {
+    use crate::model::negative::{FilmType, NegativeConversion};
+    use crate::model::settings_groups::{GroupInclusion, GroupSelection, SettingGroup};
+    let plain = Recipe {
+        exposure: 0.5,
+        ..Default::default()
+    };
+    let converted = Recipe {
+        negative: Some(NegativeConversion {
+            base: [0.8, 0.5, 0.3],
+            ..NegativeConversion::new(FilmType::Colour)
+        }),
+        ..plain.clone()
+    };
+    let photo = write::Photo {
+        settings: true,
+        ..Default::default()
+    };
+    let m = Metadata::default();
+    assert_eq!(
+        write::packet(&converted, &m, &photo),
+        write::packet(&plain, &m, &photo)
+    );
+    let info = preset_write::PresetInfo {
+        uuid: "0".repeat(32),
+        ..preset_write::PresetInfo::new("Roll", "User Presets")
+    };
+    let mut groups = GroupSelection::none();
+    for group in [SettingGroup::Exposure, SettingGroup::NegativeConversion] {
+        groups.set(group, GroupInclusion::Included);
+    }
+    let preset = preset_write::preset(&converted, &m, &info, &groups);
+    assert_eq!(preset, preset_write::preset(&plain, &m, &info, &groups));
+    assert!(preset.contains(r#"crs:SupportsAmount="True""#), "{preset}");
+    let parsed = parse(Path::new("Roll.xmp"), &preset)?;
+    let applied = parsed.apply(
+        &converted,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!(applied.negative, converted.negative);
+    Ok(())
+}
+
+/// Lightroom's correction names come in whole up to the longest a mask
+/// holds; a longer one is cut there, at a character's start, and its mask
+/// still comes in. A cut that ends on a space leaves none at the end.
+#[test]
+fn lightroom_mask_names_are_cut_only_past_the_longest_a_mask_holds() -> Result<()> {
+    use crate::model::masks::MAX_NAME_BYTES;
+    let hundred = "a".repeat(100);
+    // "é" is two bytes, across the limit.
+    let over = format!("{}é and more", "b".repeat(MAX_NAME_BYTES - 1));
+    let spaced = format!("{} c", "d".repeat(MAX_NAME_BYTES - 1));
+    let corrections: String = [&hundred, &over, &spaced]
+        .iter()
+        .map(|name| {
+            format!(
+                r#"<r:li><r:Description c:What="Correction" c:CorrectionName="{name}" c:LocalExposure2012="0.25">
+              <c:CorrectionMasks><r:Seq>
+                <r:li c:What="Mask/Gradient" c:MaskBlendMode="0" c:ZeroX="0.5" c:ZeroY="0.5" c:FullX="0.5" c:FullY="0.1"/>
+              </r:Seq></c:CorrectionMasks>
+            </r:Description></r:li>"#
+            )
+        })
+        .collect();
+    let body = format!(
+        "<c:MaskGroupBasedCorrections><r:Seq>{corrections}</r:Seq></c:MaskGroupBasedCorrections>"
+    );
+    let preset = parse(
+        Path::new("photo.xmp"),
+        &xml(r#"c:Exposure2012="0.2""#, &body),
+    )?;
+    let landscape = Metadata {
+        width: 6000,
+        height: 4000,
+        ..Default::default()
+    };
+    let (r, skipped) = preset.apply_lenient(
+        &Recipe::default(),
+        &landscape,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert!(skipped.is_empty(), "{skipped:?}");
+    let names: Vec<&str> = r.masks.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            hundred.as_str(),
+            &over[..MAX_NAME_BYTES - 1],
+            &spaced[..MAX_NAME_BYTES - 1]
+        ]
+    );
+    Ok(())
+}
+
+/// A photo holds up to `MAX_GROUPS` masks: Lightroom corrections past them
+/// are skipped by name, and the masks before them come in.
+#[test]
+fn lightroom_masks_past_the_limit_are_skipped() -> Result<()> {
+    use crate::model::masks::MAX_GROUPS;
+    let corrections: String = (1..=MAX_GROUPS + 1)
+        .map(|k| {
+            format!(
+                r#"<r:li><r:Description c:What="Correction" c:CorrectionName="M{k}" c:LocalExposure2012="0.25">
+              <c:CorrectionMasks><r:Seq>
+                <r:li c:What="Mask/Gradient" c:MaskBlendMode="0" c:ZeroX="0.5" c:ZeroY="0.5" c:FullX="0.5" c:FullY="0.1"/>
+              </r:Seq></c:CorrectionMasks>
+            </r:Description></r:li>"#
+            )
+        })
+        .collect();
+    let body = format!(
+        "<c:MaskGroupBasedCorrections><r:Seq>{corrections}</r:Seq></c:MaskGroupBasedCorrections>"
+    );
+    let preset = parse(
+        Path::new("photo.xmp"),
+        &xml(r#"c:Exposure2012="0.2""#, &body),
+    )?;
+    let landscape = Metadata {
+        width: 6000,
+        height: 4000,
+        ..Default::default()
+    };
+    let (r, skipped) = preset.apply_lenient(
+        &Recipe::default(),
+        &landscape,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
+    assert_eq!(r.masks.len(), MAX_GROUPS);
+    assert_eq!(r.masks[MAX_GROUPS - 1].name, format!("M{MAX_GROUPS}"));
+    assert_eq!(
+        skipped,
+        [format!("M{}: more than {MAX_GROUPS} masks", MAX_GROUPS + 1)]
+    );
     Ok(())
 }
 
@@ -2237,10 +4268,22 @@ fn native_film_effects_round_trip_without_using_adobe_glow() -> Result<()> {
     let packet = crate::xmp::write::packet(&r, &m, &photo);
     assert!(packet.contains("rawmakase:FilmEffects="));
     assert!(!packet.contains("crs:Glow="));
-    let back = parse(Path::new("film.xmp"), &packet)?.apply(&Recipe::default(), &m, &[], None)?;
+    let back = parse(Path::new("film.xmp"), &packet)?.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_eq!(back.effects.film, r.effects.film);
     let empty_packet = crate::xmp::write::packet(&Recipe::default(), &m, &photo);
-    let cleared = parse(Path::new("clear.xmp"), &empty_packet)?.apply(&r, &m, &[], None)?;
+    let cleared = parse(Path::new("clear.xmp"), &empty_packet)?.apply(
+        &r,
+        &m,
+        &[],
+        None,
+        &crate::lens::lensfun::installed::Handle::none(),
+    )?;
     assert!(!cleared.effects.film.active());
     assert!(cleared.effects.film.enabled);
     Ok(())
@@ -2299,8 +4342,13 @@ fn native_film_child_presets_leave_the_other_effect_unchanged() -> Result<()> {
         assert!(packet.contains(&format!("rawmakase:{own}=")));
         assert!(!packet.contains(&format!("rawmakase:{other}=")));
         assert!(!packet.contains("rawmakase:FilmDiffusion="));
-        let applied =
-            parse(Path::new("partial-film.xmp"), &packet)?.apply(&target, &m, &[], None)?;
+        let applied = parse(Path::new("partial-film.xmp"), &packet)?.apply(
+            &target,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         let f = applied.effects.film;
         let mut expected_film = target.effects.film;
         if group == SettingGroup::Halation {
@@ -2430,10 +4478,17 @@ mod expanded_film {
             &m,
             &[],
             None,
+            &crate::lens::lensfun::installed::Handle::none(),
         )?;
         assert_eq!(back.effects.film, source.effects.film);
         let clear = write::packet(&Recipe::default(), &m, &info);
-        let back = parse(Path::new("clear-film.xmp"), &clear)?.apply(&source, &m, &[], None)?;
+        let back = parse(Path::new("clear-film.xmp"), &clear)?.apply(
+            &source,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         assert_eq!(back.effects.film, FilmEffects::default());
         Ok(())
     }
@@ -2445,7 +4500,13 @@ mod expanded_film {
         target.effects.film = film();
         let legacy = r#"{"enabled":true,"halation_amount":0.24,"bloom_amount":0.37}"#.to_string();
         let text = packet(&[("FilmDiffusion", legacy.clone())]);
-        let applied = parse(Path::new("legacy-film.xmp"), &text)?.apply(&target, &m, &[], None)?;
+        let applied = parse(Path::new("legacy-film.xmp"), &text)?.apply(
+            &target,
+            &m,
+            &[],
+            None,
+            &crate::lens::lensfun::installed::Handle::none(),
+        )?;
         let mut expected = target.effects.film;
         expected.copy_diffusion_from(serde_json::from_str(&legacy)?);
         assert_eq!(applied.effects.film, expected);
@@ -2455,14 +4516,16 @@ mod expanded_film {
                 ("FilmEffects", complete.clone()),
                 ("FilmDiffusion", legacy.clone()),
             ],
-            vec![
-                ("FilmDiffusion", legacy.clone()),
-                ("FilmEffects", complete.clone()),
-            ],
+            vec![("FilmDiffusion", legacy), ("FilmEffects", complete)],
         ] {
             let text = packet(&entries);
-            let applied =
-                parse(Path::new("mixed-film.xmp"), &text)?.apply(&target, &m, &[], None)?;
+            let applied = parse(Path::new("mixed-film.xmp"), &text)?.apply(
+                &target,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )?;
             assert_eq!(applied.effects.film, FilmEffects::default());
         }
         Ok(())
@@ -2529,7 +4592,13 @@ mod expanded_film {
                     .keys()
                     .all(|k| k == "enabled" || k.starts_with(prefix))
             );
-            let full = preset.apply(&target, &m, &profiles, None)?;
+            let full = preset.apply(
+                &target,
+                &m,
+                &profiles,
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )?;
             let mut expected = target.effects.film;
             copy(group, &mut expected, source.effects.film);
             assert_eq!(full.effects.film, expected);
@@ -2550,7 +4619,6 @@ mod expanded_film {
                 );
                 r.effects.film = target.effects.film;
                 r.preset_name.clone_from(&target.preset_name);
-                r.preset_settings.clone_from(&target.preset_settings);
                 assert_eq!(r, target, "{group:?}: underlying look changed");
             }
         }
@@ -2571,7 +4639,13 @@ mod expanded_film {
             let text = packet(&[(key, value.into())]);
             assert!(
                 parse(Path::new("invalid-film.xmp"), &text)?
-                    .apply(&Recipe::default(), &m, &[], None)
+                    .apply(
+                        &Recipe::default(),
+                        &m,
+                        &[],
+                        None,
+                        &crate::lens::lensfun::installed::Handle::none()
+                    )
                     .is_err(),
                 "accepted {key}: {value}"
             );
@@ -2597,9 +4671,23 @@ mod expanded_film {
         ] {
             let text = packet(&[(key, payload.into())]);
             let preset = parse(Path::new("experimental.xmp"), &text)?;
-            let error = preset.apply(&base, &m, &[], None).unwrap_err();
+            let error = preset
+                .apply(
+                    &base,
+                    &m,
+                    &[],
+                    None,
+                    &crate::lens::lensfun::installed::Handle::none(),
+                )
+                .unwrap_err();
             assert!(format!("{error:#}").contains(expected));
-            let (applied, warnings) = preset.apply_lenient(&base, &m, &[], None)?;
+            let (applied, warnings) = preset.apply_lenient(
+                &base,
+                &m,
+                &[],
+                None,
+                &crate::lens::lensfun::installed::Handle::none(),
+            )?;
             assert_eq!(applied.effects.film, base.effects.film);
             assert!(warnings.iter().any(|message| message.contains(expected)));
         }

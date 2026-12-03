@@ -7,6 +7,36 @@ use crate::model::recipe::Recipe;
 use crate::xmp::look::LookAmount;
 use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
+/// A look's own `ConvertToGrayscale`, as [`crate::xmp::look::GRAYSCALE`] holds it, from
+/// the settings the catalog stores with the look (`Look = { Name = …, Parameters = { … } }`).
+/// `None` when the look carries no settings, or settings that can't be read: the
+/// photo's own flag then decides, as before the look's was read.
+fn look_grayscale(look: &std::collections::BTreeMap<String, String>) -> Option<&'static str> {
+    let parameters = develop_fields(&format!("s = {}", look.get("Parameters")?)).ok()?;
+    Some(crate::xmp::look::grayscale(
+        parameters.get("ConvertToGrayscale").map(String::as_str),
+    ))
+}
+
+/// Whether a Lightroom edit's Treatment is Black & White, from its parsed
+/// [`develop_fields`]: the look's own `ConvertToGrayscale` when a named look carries
+/// its settings (as Camera Raw takes it, #666), else the edit's. Without the photo's
+/// profiles at hand it can't tell whether the look is available, which
+/// [`convert_develop`] also checks.
+pub fn grayscale(fields: &std::collections::BTreeMap<String, String>) -> bool {
+    let look = fields
+        .get("Look")
+        .filter(|v| v.starts_with('{'))
+        .and_then(|v| develop_fields(&format!("s = {v}")).ok())
+        .filter(|look| look.contains_key("Name"));
+    match look.as_ref().and_then(look_grayscale) {
+        Some(flag) => flag == "True",
+        None => fields
+            .get("ConvertToGrayscale")
+            .is_some_and(|v| v.trim() == "true"),
+    }
+}
+
 /// Parse Lightroom's serialized Lua table as data only. No interpreter is used.
 pub fn develop_fields(text: &str) -> Result<std::collections::BTreeMap<String, String>> {
     ensure!(text.len() < 16_000_000, "Develop settings too large");
@@ -83,6 +113,9 @@ pub fn convert_develop(
     profiles: &[std::sync::Arc<crate::camera_profiles::CameraProfile>],
     image: Option<&dyn crate::xmp::PhotoMeasures>,
 ) -> Result<(Recipe, Vec<String>)> {
+    // Only RAWmakase's own settings name a Lensfun lens, and a Lightroom edit
+    // has none of them: it is converted against no database.
+    let none = crate::lens::lensfun::installed::Handle::none();
     let fields = develop_fields(text)?;
     let mut preset = crate::xmp::Preset {
         photo_settings: true,
@@ -99,12 +132,13 @@ pub fn convert_develop(
         builtin: false,
     };
     let mut warnings = Vec::new();
-    // A record from before process version 2012 (6.7) with no 2012 tone keys.
-    let legacy = fields
-        .get("ProcessVersion")
-        .and_then(|v| v.trim_matches('"').parse::<f32>().ok())
-        .is_some_and(|v| v < 6.7)
-        && !fields.keys().any(|k| k.ends_with("2012"));
+    // A record from before process version 2012 (6.7). Lightroom 5 stores the 2012 tone
+    // keys in these too, all 0, and ignores them (#1060).
+    let pv = fields.get("ProcessVersion").map(|v| v.trim_matches('"'));
+    let legacy = pv.is_some_and(crate::xmp::before_process_2012);
+    // Only real 2003 records (below 5.7); the Clarity scale was fitted on those.
+    let pv2003 = pv.is_some_and(|v| v.parse::<f32>().is_ok_and(|v| v < 5.7));
+    let mut old = std::collections::BTreeMap::new();
     for (key, value) in &fields {
         if value.starts_with('{') {
             if key == "Look" && !value[1..value.len() - 1].trim().is_empty() {
@@ -116,6 +150,11 @@ pub fn convert_develop(
                     preset
                         .settings
                         .insert("RAWmakaseLookUUID".into(), serde_json::from_str(uuid)?);
+                }
+                if let Some(flag) = look_grayscale(&look) {
+                    preset
+                        .settings
+                        .insert(crate::xmp::look::GRAYSCALE.into(), flag.into());
                 }
                 // An amount Lightroom can't store is reported, and the look renders
                 // at 100%.
@@ -185,8 +224,21 @@ pub fn convert_develop(
             };
             // Process version 2003/2010 basic controls. Newer records keep them next to
             // their 2012 counterparts; never apply both generations. Older records have
-            // only these: exposure converts directly, the rest cannot be converted
-            // faithfully and are reported instead of silently dropped.
+            // only these, and they convert after this loop.
+            if legacy
+                && matches!(
+                    key.as_str(),
+                    "Exposure2012"
+                        | "Contrast2012"
+                        | "Highlights2012"
+                        | "Shadows2012"
+                        | "Whites2012"
+                        | "Blacks2012"
+                        | "Clarity2012"
+                )
+            {
+                continue;
+            }
             if matches!(
                 key.as_str(),
                 "Exposure"
@@ -198,10 +250,9 @@ pub fn convert_develop(
                     | "HighlightRecovery"
             ) {
                 if legacy {
-                    if key == "Exposure" {
-                        preset.settings.insert("Exposure2012".into(), value);
-                    } else if value.parse::<f64>().is_ok_and(|v| v != legacy_default(key)) {
-                        warnings.push(format!("{key} (process version 2003/2010, not converted)"));
+                    match value.parse::<f64>() {
+                        Ok(v) => _ = old.insert(key.clone(), v),
+                        Err(_) => warnings.push(format!("{key}: {value} is not a number")),
                     }
                 }
                 continue;
@@ -218,6 +269,46 @@ pub fn convert_develop(
             preset.settings.insert(key.clone(), value);
         }
     }
+    if legacy {
+        // Any Exposure2012, even 0, means Auto Tone already ran, so without an Exposure in
+        // the record an Auto Tone record gets none.
+        let auto = crate::xmp::boolean(&preset.settings, "AutoTone")
+            .ok()
+            .flatten()
+            == Some(true);
+        for (key, value) in legacy_tone(&old, pv2003) {
+            let write = if key == "Exposure2012" {
+                old.contains_key("Exposure") || (!auto && value != 0.)
+            } else {
+                value != 0.
+            };
+            if write {
+                preset.settings.insert(key.into(), value.to_string());
+            }
+        }
+    }
+    // The catalog leaves out corners at their defaults (Lightroom 5 writes no CropLeft or
+    // CropRight for a crop that keeps the full width, #1059). The angle turns the crop only
+    // with all four corners, as in Camera Raw's sidecars, so the missing ones are written out.
+    const CORNERS: [(&str, &str); 4] = [
+        ("CropLeft", "0"),
+        ("CropTop", "0"),
+        ("CropRight", "1"),
+        ("CropBottom", "1"),
+    ];
+    if CORNERS
+        .iter()
+        .map(|(key, _)| *key)
+        .chain(["CropAngle"])
+        .any(|key| preset.settings.contains_key(key))
+    {
+        for (key, default) in CORNERS {
+            preset
+                .settings
+                .entry(key.into())
+                .or_insert_with(|| default.into());
+        }
+    }
     // A look that isn't available is reported on its own, so the base profile's
     // fallback and every other setting still apply.
     if !preset.look_available(m, profiles) {
@@ -228,6 +319,7 @@ pub fn convert_develop(
         preset.look.clear();
         preset.settings.remove("RAWmakaseLookUUID");
         preset.settings.remove(crate::xmp::look::SETTING);
+        preset.settings.remove(crate::xmp::look::GRAYSCALE);
     }
     // Spots and masks convert on their own and report what they skip.
     let local_settings = std::mem::take(&mut preset.local);
@@ -284,7 +376,13 @@ pub fn convert_develop(
         for k in &keys {
             grouped.insert(k.to_string());
         }
-        match p.apply(&Recipe::with_profiles(m, profiles), m, profiles, image) {
+        match p.apply(
+            &Recipe::with_profiles(m, profiles),
+            m,
+            profiles,
+            image,
+            &none,
+        ) {
             Ok(_) => accepted.settings.extend(p.settings),
             Err(e) => warnings.push(e.to_string()),
         }
@@ -302,7 +400,13 @@ pub fn convert_develop(
         {
             p.settings.insert("AutoTone".into(), auto.clone());
         }
-        match p.apply(&Recipe::with_profiles(m, profiles), m, profiles, image) {
+        match p.apply(
+            &Recipe::with_profiles(m, profiles),
+            m,
+            profiles,
+            image,
+            &none,
+        ) {
             Ok(_) => {
                 accepted.settings.insert(key.clone(), value.clone());
             }
@@ -310,7 +414,7 @@ pub fn convert_develop(
         }
     }
     let base = Recipe::with_profiles(m, profiles);
-    let mut recipe = accepted.apply(&base, m, profiles, image)?;
+    let mut recipe = accepted.apply(&base, m, profiles, image, &none)?;
     if let Some((asked, used)) = accepted.profile_substitute(m, profiles) {
         warnings.push(format!("{asked} isn't imported; rendered with {used}"));
     }
@@ -370,12 +474,65 @@ fn lua_list_items(value: &str) -> Result<Vec<String>> {
     Ok(items)
 }
 
-/// Lightroom's defaults for process version 2003/2010 basic controls.
-fn legacy_default(key: &str) -> f64 {
-    match key {
-        "Contrast" => 25.,
-        "Brightness" => 50.,
-        "Shadows" => 5.,
-        _ => 0.,
-    }
+/// Process version 2003/2010 basic controls in process version 2012, as Lightroom 5's
+/// "Update to Current Process (2012)" writes them. Every rule here reproduces at least
+/// 99% of 341 updated catalog records. Fill Light also adds exposure, 0.02 EV a step up
+/// to 25, 0.01 up to 50 and 0.005 above; the records stop at Fill Light 89.
+fn legacy_tone(
+    old: &std::collections::BTreeMap<String, f64>,
+    pv2003: bool,
+) -> Vec<(&'static str, f64)> {
+    // Lightroom's placeholder for an Auto Tone not yet measured. As in XMP, it on Exposure
+    // leaves Auto pending; on another control it counts as that control's default.
+    let auto = old.get("Exposure") == Some(&-999999.);
+    let get = |key: &str, default: f64| {
+        old.get(key)
+            .copied()
+            .filter(|&v| v != -999999.)
+            .unwrap_or(default)
+    };
+    let fill = get("FillLight", 0.);
+    let fill_ev =
+        0.02 * fill.min(25.) + 0.01 * (fill.clamp(25., 50.) - 25.) + 0.005 * (fill.max(50.) - 50.);
+    let exposure = get("Exposure", 0.) + (get("Brightness", 50.) - 50.) / 50. + fill_ev;
+    // The old Shadows slider set the black point; 5 was its default.
+    let black = get("Shadows", 5.);
+    let clarity = get("Clarity", 0.);
+    vec![
+        (
+            "Exposure2012",
+            if auto {
+                -999999.
+            } else {
+                ((exposure * 100.).round() / 100.).clamp(-5., 5.)
+            },
+        ),
+        (
+            "Contrast2012",
+            ((get("Contrast", 25.) - 25.) * 4. / 3.)
+                .round()
+                .clamp(-100., 100.),
+        ),
+        ("Highlights2012", -(fill * 0.5).trunc()),
+        ("Shadows2012", (fill * 0.5).clamp(0., 100.).trunc()),
+        ("Whites2012", -get("HighlightRecovery", 0.)),
+        (
+            "Blacks2012",
+            if black <= 5. {
+                5. * (5. - black)
+            } else {
+                ((5. - black) / 4.).round()
+            },
+        ),
+        // Lightroom 5 writes half of positive Clarity. On process version 2003 records a
+        // fifth comes closer to Camera Raw 19's own rendering of the old edit.
+        (
+            "Clarity2012",
+            if clarity > 0. {
+                (clarity * if pv2003 { 0.2 } else { 0.5 }).trunc()
+            } else {
+                clarity
+            },
+        ),
+    ]
 }

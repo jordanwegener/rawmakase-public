@@ -51,7 +51,9 @@ use super::super::value::row;
 use super::super::{FolderId, PhotoId};
 use super::companions::is_legacy_edit;
 use super::conflicts::Names;
-use super::copy::{self, Cx, Failed, Originals, Problem, copy_at, extras_differ, original_here};
+use super::copy::{
+    self, Cx, Failed, Originals, Problem, copy_at, extras_differ, name, original_here,
+};
 use super::disk::{Disk, Presence, gone, parent, presence, spelled};
 use super::journal::{self, Item, ItemState, Kind, Member, MemberState, NewTreeMember, Subject};
 use super::plan::occupied;
@@ -60,14 +62,14 @@ use super::proof::{self, Proof, Proofs};
 use super::recover::NOT_BACK;
 use super::tree::TreeMove;
 use super::{FileOpError, TrashError};
+use crate::fsops::{EntryKind, FileId, FsError, VolumeId};
 use crate::storage::Identity;
-use crate::storage::fsops::{EntryKind, FileId, FsError, VolumeId};
 use anyhow::{Context, Result};
+use rawmakase_cancel::Cancel;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a folder item copied to another volume journals of its layout: its
 /// first `directories` members are folders (the folder itself first), the
@@ -118,10 +120,10 @@ pub(super) struct TreeCopy {
 }
 
 impl TreeCopy {
-    pub fn files(&self) -> usize {
+    pub(super) fn files(&self) -> usize {
         self.entries.iter().filter(|e| e.identity.is_some()).count()
     }
-    pub fn directories(&self) -> usize {
+    pub(super) fn directories(&self) -> usize {
         self.entries.len() - self.files()
     }
 }
@@ -257,9 +259,9 @@ fn apple_double(
 }
 
 /// Plans copying folder `source` into folder `dir` of volume `volume` on
-/// `disk`, whose names compare by `rules`: refused unless both volumes'
-/// file ids are proven, every name below it can be copied, and `dir`'s
-/// volume has room for it.
+/// `disk`, whose names compare by `rules`: refused unless both volumes
+/// can prove which file a name is ([`proof::of`]), every name below it can
+/// be copied, and `dir`'s volume has room for it.
 pub(super) fn plan(
     disk: &dyn Disk,
     source: &Path,
@@ -399,7 +401,7 @@ pub(super) fn run(
     tree: &TreeMove,
     copy: &TreeCopy,
     busy: bool,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     // a. Checked again and journalled, in one transaction.
     let started = catalog.db.write_immediate(|w| {
@@ -498,7 +500,7 @@ fn build(
     id: journal::OperationId,
     tree: &TreeMove,
     copy: &TreeCopy,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> std::result::Result<(), Failed> {
     let disk = cx.disk;
     let problem = |e: FsError| match e {
@@ -510,7 +512,7 @@ fn build(
     let mut made: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut top = None;
     for (ordinal, e) in copy.entries.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if cancel.is_cancelled() {
             return Err(Problem::Stopped.into());
         }
         let ordinal = ordinal as i64;
@@ -609,13 +611,6 @@ fn build(
         .write(|w| named(w, id, &at))
         .map_err(Failed::Journal)?;
     Ok(())
-}
-
-fn name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
 }
 
 /// Journals item `id`'s hidden folder named `at`: each member's
@@ -823,9 +818,7 @@ fn commit(w: &mut Write<'_>, cx: &Cx<'_>, item: &Item, copy: &TreeCopy) -> Resul
         .file_name()
         .and_then(OsStr::to_str)
         .context("not a name the catalog keeps")?;
-    let mut up: Vec<&str> = names(&state.to).collect();
-    up.pop();
-    let to = join(&up.join("/"), top_name);
+    let to = state.to_after(top_name);
     // Each folder below the folder copied it was planned to be in, as the
     // disk spells that there, then its own names; one not planned (none
     // should be) by its logical path.
@@ -869,7 +862,7 @@ fn commit(w: &mut Write<'_>, cx: &Cx<'_>, item: &Item, copy: &TreeCopy) -> Resul
             &[filename, photo, photo],
         )?;
     }
-    super::tree::follow(w, state, &paths)?;
+    super::tree::follow(w, state, &paths, at)?;
     for (ordinal, now) in &copies {
         journal::set_copy_identity(w, item.id, *ordinal as i64, now)?;
     }
@@ -1267,27 +1260,7 @@ pub(super) fn undo(
     id: journal::OperationId,
     why: &str,
 ) -> Result<()> {
-    undo_as(cx, catalog, id, why, Originals::AsCopied)
-}
-
-fn undo_as(
-    cx: &Cx<'_>,
-    catalog: &mut Catalog,
-    id: journal::OperationId,
-    why: &str,
-    rule: Originals,
-) -> Result<()> {
-    catalog
-        .db
-        .write(|w| journal::set_state(w, id, ItemState::Restoring, Some(why)))?;
-    let item = journal::item(&catalog.db, id)?.context("the journalled item is gone")?;
-    let state = match discard(cx, catalog, &item, rule)? {
-        None => (ItemState::NoChange, None),
-        Some(left) => (ItemState::Restoring, Some(left)),
-    };
-    catalog
-        .db
-        .write(|w| journal::set_state(w, id, state.0, state.1))
+    copy::undo_as(cx, catalog, id, why, Originals::AsCopied, discard)
 }
 
 /// Where a folder item's copy is.
@@ -1665,5 +1638,5 @@ pub(super) fn decide(
         false => Originals::AsCopied,
     };
     let why = item.error.as_deref().unwrap_or("it was interrupted");
-    undo_as(cx, catalog, id, why, rule)
+    copy::undo_as(cx, catalog, id, why, rule, discard)
 }

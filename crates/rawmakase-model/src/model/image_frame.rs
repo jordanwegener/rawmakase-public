@@ -45,12 +45,12 @@ impl ImageFrame {
             width,
             height,
             inset: [
-                if m.crop_left.saturating_add(m.crop_width) <= m.width {
+                if m.width > 0 && m.crop_left.saturating_add(m.crop_width) <= m.width {
                     m.crop_left as f32 / m.width as f32
                 } else {
                     (1. - cw) / 2.
                 },
-                if m.crop_top.saturating_add(m.crop_height) <= m.height {
+                if m.height > 0 && m.crop_top.saturating_add(m.crop_height) <= m.height {
                     m.crop_top as f32 / m.height as f32
                 } else {
                     (1. - ch) / 2.
@@ -71,6 +71,11 @@ impl ImageFrame {
     pub fn aspect(&self) -> f32 {
         let [w, h] = self.size();
         w / h
+    }
+    /// The long-edge units of this frame, in which masks' and spots' sizes
+    /// and distances are measured.
+    pub fn long_edges(&self) -> LongEdge {
+        LongEdge::new(self.aspect())
     }
     /// Long edge in decoded pixels, the unit of image-space sizes.
     pub fn long_edge(&self) -> f32 {
@@ -111,6 +116,98 @@ impl ImageFrame {
         ]
     }
 }
+/// Image-space positions scaled to long-edge units. Both axes then share one unit, so a
+/// distance measures the same along x and y and a brush's circle stays round on a photo
+/// of any aspect.
+#[derive(Clone, Copy, Debug)]
+pub struct LongEdge {
+    aspect: f32,
+    scale: [f32; 2],
+}
+impl LongEdge {
+    /// The long-edge units of a photo `aspect` wide for each unit of height,
+    /// the image frame's as [`ImageFrame::aspect`] gives it
+    /// ([`ImageFrame::long_edges`]), never a cropped view's.
+    pub fn new(aspect: f32) -> Self {
+        Self {
+            aspect,
+            scale: if aspect >= 1. {
+                [1., 1. / aspect]
+            } else {
+                [aspect, 1.]
+            },
+        }
+    }
+    /// Long-edge units of image-space position `p`.
+    pub fn to(&self, p: [f32; 2]) -> [f32; 2] {
+        [p[0] * self.scale[0], p[1] * self.scale[1]]
+    }
+    /// The image-space position of `p` in long-edge units; the inverse of [`Self::to`].
+    pub fn from(&self, p: [f32; 2]) -> [f32; 2] {
+        [p[0] / self.scale[0], p[1] / self.scale[1]]
+    }
+    /// The factors [`Self::to`] multiplies x and y by.
+    pub fn scale(&self) -> [f32; 2] {
+        self.scale
+    }
+    /// A length of `r` long edges as image-space radii along x and y: a
+    /// circle's, as a spot, a red eye correction or a Generate region
+    /// measures it. Its own arithmetic, not [`Self::from`]'s: the two differ
+    /// in the last bit, and what is stored and found through it stays as it
+    /// was.
+    pub fn radii(&self, r: f32) -> (f32, f32) {
+        if self.aspect >= 1. {
+            (r, r * self.aspect)
+        } else {
+            (r / self.aspect, r)
+        }
+    }
+}
+/// How much Straighten enlarges a `width` by `height` photo turned by `degrees`, so
+/// that the photo fills its own frame with no white corners: the photo behind a crop
+/// of 0–1 is `width / zoom` by `height / zoom` of the turned photo. Only the ratio of
+/// `width` to `height` matters, and swapping them gives the same zoom.
+pub fn straighten_zoom(degrees: f32, [width, height]: [f32; 2]) -> f32 {
+    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = (s.abs(), c.abs());
+    (c + s * height / width).max(c + s * width / height)
+}
+/// The crop as rendered on a `size` photo Straighten turns by `degrees`: `crop` (0–1
+/// of the turned photo, enlarged by [`straighten_zoom`]) where it lies on the photo, else
+/// its part inside 0–1, which always does, or the whole frame when less than 1% of a
+/// side is left there.
+///
+/// A crop read from Lightroom keeps its place where it reaches past 0–1 on the photo
+/// (`xmp/crop.rs`). Once Straighten changes, or the crop is pasted onto a photo of
+/// another aspect, part of it can lie past the photo, which has no pixel there.
+/// Lightroom refits its crop then; RAWmakase keeps the stored crop, so turning back
+/// brings it back, and renders and writes this one. Upright, the Transform sliders and
+/// manual Distortion come after and render white where they leave no pixel.
+pub fn crop_as_rendered(crop: [f32; 4], degrees: f32, size: [f32; 2]) -> [f32; 4] {
+    if crop.iter().all(|v| (0. ..=1.).contains(v)) || on_photo(crop, degrees, size) {
+        return crop;
+    }
+    let inside = crop.map(|v| v.clamp(0., 1.));
+    if inside[2] - inside[0] >= 0.01 && inside[3] - inside[1] >= 0.01 {
+        inside
+    } else {
+        [0., 0., 1., 1.]
+    }
+}
+/// Whether `crop` lies on the photo, to 1e-4 of a side for the six decimals Lightroom
+/// writes. The photo and the crop are both convex, so checking the corners is enough.
+fn on_photo([left, top, right, bottom]: [f32; 4], degrees: f32, [w, h]: [f32; 2]) -> bool {
+    let zoom = straighten_zoom(degrees, [w, h]);
+    let (s, c) = degrees.to_radians().sin_cos();
+    let inside = |v: f32| (-1e-4..=1. + 1e-4).contains(&v);
+    [[left, top], [right, top], [left, bottom], [right, bottom]]
+        .into_iter()
+        .all(|[x, y]| {
+            let x = (x - 0.5) * w / zoom;
+            let y = (y - 0.5) * h / zoom;
+            inside((c * x + s * y) / w + 0.5) && inside((-s * x + c * y) / h + 0.5)
+        })
+}
 /// `turns` quarter turns of normalised coordinates, as `Geometry::source` applies them.
 pub fn turn(turns: u8, x: f32, y: f32) -> [f32; 2] {
     match turns % 4 {
@@ -123,12 +220,45 @@ pub fn turn(turns: u8, x: f32, y: f32) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    use super::LongEdge;
+
+    /// Long-edge units as brush strokes, gradients and spots have always
+    /// measured them, bit for bit: masks' rasters are cached by `scale`, and
+    /// spots, red eye corrections and Generate regions by `radii`.
+    #[test]
+    fn long_edges_keep_their_arithmetic() {
+        for aspect in [1.5f32, 1., 2. / 3., 1.3333334, 0.75] {
+            let units = LongEdge::new(aspect);
+            let scale = if aspect >= 1. {
+                [1., 1. / aspect]
+            } else {
+                [aspect, 1.]
+            };
+            assert_eq!(units.scale().map(f32::to_bits), scale.map(f32::to_bits));
+            let p = [0.3f32, 0.7];
+            let to = units.to(p);
+            assert_eq!(to, [p[0] * scale[0], p[1] * scale[1]]);
+            assert_eq!(units.from(to), [to[0] / scale[0], to[1] / scale[1]]);
+            let r = 0.05f32;
+            let radii = if aspect >= 1. {
+                (r, r * aspect)
+            } else {
+                (r / aspect, r)
+            };
+            let got = units.radii(r);
+            assert_eq!(
+                (got.0.to_bits(), got.1.to_bits()),
+                (radii.0.to_bits(), radii.1.to_bits())
+            );
+        }
+    }
+
     use super::*;
     fn image(flip: i32) -> CameraImage {
         CameraImage {
             width: 300,
             height: 200,
-            pixels: vec![[0.2; 3]; 300 * 200],
+            pixels: vec![[0.2; 3]; 300 * 200].into(),
             metadata: crate::camera_data::Metadata {
                 width: 300,
                 height: 200,
@@ -144,6 +274,7 @@ mod tests {
             fast: false,
             scale_factor: 1.,
             scale_clipped: 0,
+            hdr: Default::default(),
             recovered: Default::default(),
         }
     }

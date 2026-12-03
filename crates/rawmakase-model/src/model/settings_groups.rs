@@ -24,6 +24,7 @@ pub enum SettingGroup {
     Shadows,
     Whites,
     Blacks,
+    HighDynamicRange,
     Texture,
     Clarity,
     Dehaze,
@@ -37,6 +38,7 @@ pub enum SettingGroup {
     Sharpening,
     LuminanceNoiseReduction,
     ColorNoiseReduction,
+    AiDenoise,
     LensProfileCorrections,
     ChromaticAberration,
     LensVignetting,
@@ -56,6 +58,9 @@ pub enum SettingGroup {
     SpotRemoval,
     Crop,
     Masking,
+    /// Film negative conversion: RAWmakase's own, not in Lightroom's dialog. A roll's
+    /// frames share their film, so Paste and Sync carry it.
+    NegativeConversion,
 }
 
 /// A heading in Copy Settings, with the groups under it.
@@ -66,7 +71,7 @@ pub struct Section {
 }
 
 impl SettingGroup {
-    pub const ALL: [SettingGroup; 37] = [
+    pub const ALL: [SettingGroup; 40] = [
         SettingGroup::WhiteBalance,
         SettingGroup::Exposure,
         SettingGroup::Contrast,
@@ -74,6 +79,7 @@ impl SettingGroup {
         SettingGroup::Shadows,
         SettingGroup::Whites,
         SettingGroup::Blacks,
+        SettingGroup::HighDynamicRange,
         SettingGroup::Texture,
         SettingGroup::Clarity,
         SettingGroup::Dehaze,
@@ -87,6 +93,7 @@ impl SettingGroup {
         SettingGroup::Sharpening,
         SettingGroup::LuminanceNoiseReduction,
         SettingGroup::ColorNoiseReduction,
+        SettingGroup::AiDenoise,
         SettingGroup::LensProfileCorrections,
         SettingGroup::ChromaticAberration,
         SettingGroup::LensVignetting,
@@ -104,6 +111,7 @@ impl SettingGroup {
         SettingGroup::SpotRemoval,
         SettingGroup::Crop,
         SettingGroup::Masking,
+        SettingGroup::NegativeConversion,
     ];
     /// Whether this group's settings scale with a preset's Amount, so a preset
     /// holding it may offer one. Adobe's own presets with lens or chromatic
@@ -122,12 +130,18 @@ impl SettingGroup {
                 | SpotRemoval
                 | Crop
                 | Masking
+                | HighDynamicRange
+                | NegativeConversion
         )
     }
-    /// Copy Settings' sections, in Lightroom's order.
-    pub const SECTIONS: [Section; 14] = {
+    /// Copy Settings sections in pipeline and panel order.
+    pub const SECTIONS: [Section; 16] = {
         use SettingGroup::*;
         [
+            Section {
+                title: "Negative Conversion",
+                groups: &[NegativeConversion],
+            },
             Section {
                 title: "White Balance",
                 groups: &[WhiteBalance],
@@ -135,6 +149,10 @@ impl SettingGroup {
             Section {
                 title: "Basic Tone",
                 groups: &[Exposure, Contrast, Highlights, Shadows, Whites, Blacks],
+            },
+            Section {
+                title: "High Dynamic Range",
+                groups: &[HighDynamicRange],
             },
             Section {
                 title: "Presence",
@@ -154,7 +172,12 @@ impl SettingGroup {
             },
             Section {
                 title: "Detail",
-                groups: &[Sharpening, LuminanceNoiseReduction, ColorNoiseReduction],
+                groups: &[
+                    Sharpening,
+                    LuminanceNoiseReduction,
+                    ColorNoiseReduction,
+                    AiDenoise,
+                ],
             },
             Section {
                 title: "Lens Corrections",
@@ -197,6 +220,7 @@ impl SettingGroup {
             Shadows => "Shadows",
             Whites => "White Clipping",
             Blacks => "Black Clipping",
+            HighDynamicRange => "High Dynamic Range",
             Texture => "Texture",
             Clarity => "Clarity",
             Dehaze => "Dehaze",
@@ -210,6 +234,7 @@ impl SettingGroup {
             Sharpening => "Sharpening",
             LuminanceNoiseReduction => "Luminance Noise Reduction",
             ColorNoiseReduction => "Color Noise Reduction",
+            AiDenoise => "AI Denoise",
             LensProfileCorrections => "Lens Profile Corrections",
             ChromaticAberration => "Chromatic Aberration",
             LensVignetting => "Lens Vignetting",
@@ -228,6 +253,7 @@ impl SettingGroup {
             SpotRemoval => "Spot Removal",
             Crop => "Crop",
             Masking => "Masking",
+            NegativeConversion => "Negative Conversion",
         }
     }
     /// The panel whose switch travels with this group: every group of a panel with a
@@ -239,7 +265,7 @@ impl SettingGroup {
             ColorAdjustments => Panel::ColorMixer,
             BlackWhiteMix => Panel::BlackWhiteMix,
             ColorGrading => Panel::ColorGrading,
-            Sharpening | LuminanceNoiseReduction | ColorNoiseReduction => Panel::Detail,
+            Sharpening | LuminanceNoiseReduction | ColorNoiseReduction | AiDenoise => Panel::Detail,
             LensProfileCorrections | ChromaticAberration | LensVignetting => Panel::LensCorrections,
             UprightMode | UprightTransforms | TransformAdjustments => Panel::Transform,
             PostCropVignetting | Grain => Panel::Effects,
@@ -266,6 +292,9 @@ impl SettingGroup {
             Shadows => to.shadows = from.shadows,
             Whites => to.whites = from.whites,
             Blacks => to.blacks = from.blacks,
+            // The mode, the limit and the SDR rendition travel together; the profile
+            // stays with Treatment & Profile.
+            HighDynamicRange => to.hdr = from.hdr,
             Texture => {
                 e.texture = f.texture;
             }
@@ -314,6 +343,7 @@ impl SettingGroup {
                 e.luma_detail = f.luma_detail;
                 e.luma_contrast = f.luma_contrast;
             }
+            AiDenoise => to.ai_denoise = from.ai_denoise,
             ColorNoiseReduction => {
                 to.noise_chroma = from.noise_chroma;
                 e.chroma_detail = f.chroma_detail;
@@ -321,6 +351,7 @@ impl SettingGroup {
             }
             LensProfileCorrections => {
                 to.lens_builtin = from.lens_builtin;
+                to.lens_file_correction = from.lens_file_correction;
                 to.lens_profile = from.lens_profile;
                 to.lens_profile_choice = from.lens_profile_choice.clone();
                 to.lens_distortion = from.lens_distortion;
@@ -366,8 +397,21 @@ impl SettingGroup {
                 e.calibration = f.calibration;
                 e.shadow_tint = f.shadow_tint;
             }
+            // An AI Remove spot's patch is the photo it was made on: it never
+            // goes to another, and the target keeps its own.
             SpotRemoval => {
-                to.retouch = from.retouch.clone();
+                let own: Vec<_> = to
+                    .retouch
+                    .drain(..)
+                    .filter(|op| op.is_generated())
+                    .collect();
+                to.retouch = from
+                    .retouch
+                    .iter()
+                    .filter(|op| !op.is_generated())
+                    .cloned()
+                    .chain(own)
+                    .collect();
             }
             Crop => {
                 to.crop = from.crop;
@@ -375,7 +419,16 @@ impl SettingGroup {
                 to.straighten_auto = from.auto_straighten();
                 to.constrain_crop = from.constrain_crop;
             }
-            Masking => to.masks = from.masks.clone(),
+            Masking => {
+                // Copies: masks of their own wherever they are pasted, even
+                // on the photo they came from, so they carry no identity
+                // from its edit session.
+                to.masks = from.masks.clone();
+                for mask in &mut to.masks {
+                    mask.id = None;
+                }
+            }
+            NegativeConversion => to.negative = from.negative.clone(),
         }
         if let Some(panel) = self.panel() {
             to.panels.set(panel, from.panels.state(panel));
@@ -449,6 +502,54 @@ impl GroupSelection {
     pub fn groups(&self) -> impl Iterator<Item = SettingGroup> + '_ {
         self.0.iter().copied()
     }
+    /// The groups of this selection whose own settings `after` changed from `before`:
+    /// what Auto Sync takes from one History step. Each side is copied onto the same
+    /// blank recipe and the copies are compared, so what copying works out from the
+    /// settings (the order it gives spots, the Treatment a profile implies) is no
+    /// change. A panel's switch belongs to no one group of the panel, so turning it
+    /// on or off changes none of them (see [`Self::switches_changed`]).
+    pub fn changed(&self, before: &Recipe, after: &Recipe) -> Self {
+        let copied = |group: SettingGroup, from: &Recipe| {
+            let mut to = Recipe::default();
+            group.copy(from, &mut to);
+            to.panels = Default::default();
+            to
+        };
+        Self(
+            self.groups()
+                .filter(|group| copied(*group, before) != copied(*group, after))
+                .collect(),
+        )
+    }
+    /// The panels of this selection's groups whose switch `after` turned on or off
+    /// from `before`.
+    pub fn switches_changed(&self, before: &Recipe, after: &Recipe) -> BTreeSet<Panel> {
+        self.groups()
+            .filter_map(SettingGroup::panel)
+            .filter(|panel| before.panels.state(*panel) != after.panels.state(*panel))
+            .collect()
+    }
+    /// Every group but this selection's.
+    pub fn complement(&self) -> Self {
+        Self(
+            SettingGroup::ALL
+                .into_iter()
+                .filter(|group| !self.contains(*group))
+                .collect(),
+        )
+    }
+    /// Copies this selection's settings from `from` into `to` as the user set them,
+    /// with their panels' switches. Unlike [`transfer`], it works nothing out for
+    /// another photo: both recipes are of the same one.
+    pub fn copy_as_set(&self, from: &Recipe, to: &mut Recipe) {
+        for group in self.groups() {
+            group.copy(from, to);
+        }
+    }
+    /// Adds `other`'s groups to this selection.
+    pub fn add(&mut self, other: &Self) {
+        self.0.extend(other.groups());
+    }
 }
 
 /// Whether a group is part of a selection.
@@ -487,23 +588,35 @@ fn display_axes(r: &Recipe, m: &Metadata) -> [[f32; 2]; 2] {
 }
 
 /// The source's settings in `selection` applied over `to`, with everything that depends
-/// on the photo worked out again for `target`.
+/// on the photo worked out again for `target`. A Lensfun lens takes the target's camera
+/// as `lensfun`, the database installed now, knows it.
 pub fn transfer(
     source: Source<'_>,
     to: &Recipe,
     selection: &GroupSelection,
     target: Target<'_>,
+    lensfun: &crate::lens::lensfun::installed::Handle,
 ) -> Transferred {
     let from = source.recipe;
     let mut recipe = to.clone();
     let mut notes = Vec::new();
+    let m = target.metadata;
+    // AI Denoise works on a RAW's mosaic: a rendered file keeps its own setting, which a
+    // RAW's would leave on with nothing to run (and its export failing). The group is
+    // not copied at all, so it does not carry the Detail panel's switch either.
+    let skip_ai = selection.contains(SettingGroup::AiDenoise) && m.is_rendered();
+    if skip_ai && from.ai_denoise != to.ai_denoise {
+        notes.push("AI Denoise applies to RAW files only".into());
+    }
     for group in selection.groups() {
+        if skip_ai && group == SettingGroup::AiDenoise {
+            continue;
+        }
         group.copy(from, &mut recipe);
     }
-    let m = target.metadata;
     // A Lensfun lens takes the target's camera, which its correction is scaled for.
     if selection.contains(SettingGroup::LensProfileCorrections) {
-        recipe.lens_profile_choice.for_photo(m);
+        recipe.lens_profile_choice.for_photo(m, lensfun);
     }
     // RAW and rendered files keep white balance in different terms (Kelvin against
     // relative) and have profiles of their own: between them, the target keeps its
@@ -514,6 +627,16 @@ pub fn transfer(
     if separate {
         recipe.keep_white_balance_and_profile(to);
         notes.push("White balance and profile apply to RAW and rendered files separately".into());
+    }
+    // A conversion's film base is in the decoded values of its scan, which a RAW's
+    // camera RGB and a rendered file's linear ProPhoto RGB don't share: between them,
+    // the target keeps its own.
+    if selection.contains(SettingGroup::NegativeConversion)
+        && source.metadata.is_rendered() != m.is_rendered()
+        && from.negative != to.negative
+    {
+        recipe.negative = to.negative.clone();
+        notes.push("Negative Conversion applies to RAW and rendered files separately".into());
     }
     // Masks made from a selection are rasters of the photo they were made on: the
     // source's do not come along, and the target keeps its own.
@@ -540,7 +663,21 @@ pub fn transfer(
             .displayed(display_axes(from, source.metadata))
             .recorded(display_axes(&recipe, m));
     }
-    if selection.contains(SettingGroup::TreatmentAndProfile)
+    // RAWmakase Standard over the target's RAWmakase Color at 100% only takes the
+    // look off (a colour negative conversion's start, `Recipe::set_negative_film`),
+    // and over its RAWmakase Standard changes nothing: the target takes its own
+    // Color's Standard or keeps its own, and keeps its white balance and baseline
+    // exposure, which that profile shares.
+    let look_off = (selection.contains(SettingGroup::TreatmentAndProfile)
+        && !separate
+        && to.profile_amount == 1.)
+        .then(|| to.profile.as_deref().zip(from.profile.as_deref()))
+        .flatten()
+        .and_then(|(own, incoming)| crate::camera_profiles::open::look_taken_off(own, incoming));
+    if let Some(standard) = look_off.clone() {
+        recipe.profile = Some(Arc::new(standard));
+        recipe.profile_amount = to.profile_amount;
+    } else if selection.contains(SettingGroup::TreatmentAndProfile)
         && !separate
         && let Some(profile) = &from.profile
     {
@@ -582,9 +719,8 @@ pub fn transfer(
         notes.extend(recipe.missing_lens_profile(m));
     }
     // The baseline depends on the profile; Process Version brings the target's own.
-    if selection.contains(SettingGroup::TreatmentAndProfile)
-        || selection.contains(SettingGroup::ProcessVersion)
-    {
+    let new_profile = selection.contains(SettingGroup::TreatmentAndProfile) && look_off.is_none();
+    if new_profile || selection.contains(SettingGroup::ProcessVersion) {
         recipe.use_camera_baseline(m);
     }
     if separate {
@@ -593,7 +729,7 @@ pub fn transfer(
         // The same Temperature and Tint mean different gains on another camera.
         recipe.update_wb(m);
         recipe.auto_white_balance = None;
-    } else if selection.contains(SettingGroup::TreatmentAndProfile) {
+    } else if new_profile {
         // A new profile maps the same gains to other Temperature and Tint values.
         recipe.sync_white_balance_controls(m);
     }
@@ -645,15 +781,16 @@ pub(crate) fn every_setting(r: &Recipe) -> Vec<(&'static str, Kind)> {
     use SettingGroup::*;
     let Recipe {
         lens_builtin: _,
+        lens_file_correction: _,
         lens_profile: _,
         lens_profile_choice: _,
         lens_distortion: _,
         lens_vignetting: _,
         lens_manual_distortion: _,
         lens_ca: _,
+        negative: _,
         effects,
         preset_name: _,
-        preset_settings: _,
         profile: _,
         profile_amount: _,
         sharpening_radius: _,
@@ -684,6 +821,8 @@ pub(crate) fn every_setting(r: &Recipe) -> Vec<(&'static str, Kind)> {
         grading: _,
         noise_luma: _,
         noise_chroma: _,
+        ai_denoise: _,
+        hdr: _,
         sharpening: _,
         crop: _,
         straighten: _,
@@ -774,14 +913,15 @@ pub(crate) fn every_setting(r: &Recipe) -> Vec<(&'static str, Kind)> {
     } = effects.film;
     vec![
         ("lens_builtin", Group(LensProfileCorrections)),
+        ("lens_file_correction", Group(LensProfileCorrections)),
         ("lens_profile", Group(LensProfileCorrections)),
         ("lens_profile_choice", Group(LensProfileCorrections)),
         ("lens_distortion", Group(LensProfileCorrections)),
         ("lens_vignetting", Group(LensProfileCorrections)),
         ("lens_manual_distortion", Group(LensProfileCorrections)),
         ("lens_ca", Group(ChromaticAberration)),
+        ("negative", Group(NegativeConversion)),
         ("preset_name", PhotosOwn),
-        ("preset_settings", PhotosOwn),
         ("profile", Group(TreatmentAndProfile)),
         ("profile_amount", Group(TreatmentAndProfile)),
         ("sharpening_radius", Group(Sharpening)),
@@ -812,6 +952,8 @@ pub(crate) fn every_setting(r: &Recipe) -> Vec<(&'static str, Kind)> {
         ("grading", Group(ColorGrading)),
         ("noise_luma", Group(LuminanceNoiseReduction)),
         ("noise_chroma", Group(ColorNoiseReduction)),
+        ("ai_denoise", Group(AiDenoise)),
+        ("hdr", Group(HighDynamicRange)),
         ("sharpening", Group(Sharpening)),
         ("crop", Group(Crop)),
         ("straighten", Group(Crop)),

@@ -4,9 +4,11 @@ use super::db::{Reads, Write, is_storage_error, sql};
 use super::locations::{FolderLocation, join, logical_from_os, resolve_in};
 use super::value::row;
 use super::{Catalog, FolderId, PhotoId, RootId};
-use anyhow::{Result, ensure};
+use crate::model::recipe::Recipe;
+use anyhow::{Context, Result, ensure};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// What adding a folder did.
 #[derive(Debug, Default)]
@@ -21,6 +23,9 @@ pub struct Added {
     /// Folders that equally specific locations claim. Nothing is added
     /// until one of the options is chosen for each.
     pub ambiguous: Vec<Ambiguity>,
+    /// Files left out because Import Photos is copying them there and
+    /// hasn't added them yet.
+    pub importing: Vec<PathBuf>,
 }
 /// A folder on disk not added because its catalog folder is elsewhere on
 /// this computer.
@@ -60,17 +65,62 @@ pub struct Choice {
     pub options: Vec<FolderLocation>,
     pub chosen: FolderLocation,
 }
+/// What adding files a source reported did ([`Catalog::import_files`]).
+#[derive(Debug, Default)]
+pub struct FilesAdded {
+    /// The files added, as resolved; the other files placed were in the
+    /// catalog already.
+    pub added: Vec<PathBuf>,
+    /// Sidecars that could not be read.
+    pub report: super::SidecarReport,
+    /// The files the catalog has now, added or already there, as reported,
+    /// beside the file each resolved to.
+    pub placed: Vec<(PathBuf, PathBuf)>,
+    /// The files not added, as reported, with why.
+    pub refused: Vec<(PathBuf, FileRefusal)>,
+}
+/// What [`Catalog::insert`] did.
+#[derive(Debug, Default)]
+pub(in crate::catalog) struct Inserted {
+    /// The files added.
+    pub added: Vec<PathBuf>,
+    /// Sidecars that could not be read.
+    pub report: super::SidecarReport,
+    /// Files left out because an unresolved Import Photos will publish them.
+    pub importing: Vec<PathBuf>,
+}
+/// Why [`Catalog::import_files`] didn't add a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileRefusal {
+    /// It isn't there, or isn't a file.
+    NotFound,
+    /// It isn't a file the catalog reads as a photo, or it is hidden.
+    NotAPhoto,
+    /// It isn't inside the folder given.
+    OutsideFolder,
+    /// Its folder's catalog folder is elsewhere on this computer.
+    LinkedElsewhere,
+    /// More than one location claims its folder.
+    Ambiguous,
+}
 /// What added a batch of photos.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::catalog) enum ImportKind {
     Add,
     Sync,
+    /// Import Photos' copies.
+    Copy,
+    /// Import from Another Catalog's photos: added from that catalog, not
+    /// from their files.
+    Catalog,
 }
 impl ImportKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::Add => "add",
             Self::Sync => "sync",
+            Self::Copy => "copy",
+            Self::Catalog => "catalog",
         }
     }
 }
@@ -171,13 +221,14 @@ pub(in crate::catalog) enum Place {
 }
 
 impl Catalog {
+    #[cfg(any(test, feature = "test-support"))]
     pub fn add_folder(&mut self, folder: &Path) -> Result<usize> {
         Ok(self.add_folder_with(folder, &Default::default())?.0)
     }
     /// Lightroom's Remove for a folder: `folders` leave the catalog with
     /// their photos (and those photos' virtual copies), edits and metadata,
     /// and a root left without folders goes too. Nothing on disk is touched.
-    /// Returns the photos removed; their ids may be given to new photos.
+    /// Returns the photos removed; their ids are never given to new photos.
     pub fn remove_folders(&mut self, folders: &[FolderId]) -> Result<Vec<PhotoId>> {
         self.db.write(|w| remove_folders(w, folders))
     }
@@ -211,7 +262,7 @@ impl Catalog {
         Ok((added.added, added.report))
     }
     /// Adds a folder's new photos with the metadata of their XMP sidecars and
-    /// of the XMP inside JPEGs and TIFFs, then the default Creator and
+    /// of the XMP inside their files, then the default Creator and
     /// Copyright where neither the file nor its sidecar has one. Photos
     /// already in the catalog are left alone; Read Metadata from Files reads
     /// theirs.
@@ -239,9 +290,175 @@ impl Catalog {
             result.ambiguous = placed.ambiguous;
             return Ok(result);
         }
-        (result.added, result.report) =
-            self.insert(&folder, files, &placed.places, defaults, ImportKind::Add)?;
+        if let Some(Inserted {
+            added,
+            report,
+            importing,
+        }) = self.insert(
+            &folder,
+            files,
+            &placed.places,
+            defaults,
+            ImportKind::Add,
+            || true,
+        )? {
+            (result.added, result.report, result.importing) = (added.len(), report, importing);
+        }
         Ok(result)
+    }
+    /// Adds `files`, found complete in or below `folder` (a watched folder, a
+    /// tethered camera's), as `import_folder` adds that folder's new photos:
+    /// each file's folder placed by this computer's locations, a folder no
+    /// location contains going under a new root, `folder`, and the photos
+    /// added in one transaction, as one import batch, with what their files
+    /// hold. Files already in the catalog are left alone and listed as
+    /// placed, so a file reported twice is added once. A file whose folder
+    /// is ambiguous or linked elsewhere is refused, not asked about: Add
+    /// Folder… asks.
+    ///
+    /// `begin` is asked once, after the files are read and before anything
+    /// is written: when it says no (the report was withdrawn while the files
+    /// were read), nothing is written and `None` is returned. It is asked
+    /// even when every file is in the catalog already.
+    pub fn import_files(
+        &mut self,
+        folder: &Path,
+        files: &[PathBuf],
+        defaults: &super::NewPhotoDefaults,
+        begin: impl FnOnce() -> bool,
+    ) -> Result<Option<FilesAdded>> {
+        self.import_files_with(folder, files, &[], defaults, begin)
+    }
+    /// [`Self::import_files`], each file of `starting` that it adds getting
+    /// that recipe as its catalog edit, in the same transaction: Merge to
+    /// HDR's starting edit. A file the catalog has already keeps its edit. A
+    /// starting edit that can't be stored fails the import, with nothing
+    /// written.
+    pub fn import_files_with(
+        &mut self,
+        folder: &Path,
+        files: &[PathBuf],
+        starting: &[(PathBuf, Recipe)],
+        defaults: &super::NewPhotoDefaults,
+        begin: impl FnOnce() -> bool,
+    ) -> Result<Option<FilesAdded>> {
+        let folder = folder.canonicalize()?;
+        let mut result = FilesAdded::default();
+        // Each file as reported, and the file it is.
+        let mut found: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for reported in files {
+            let refusal = match reported.canonicalize() {
+                Err(_) => Some(FileRefusal::NotFound),
+                Ok(file) if !file.is_file() => Some(FileRefusal::NotFound),
+                Ok(file) if !file.starts_with(&folder) => Some(FileRefusal::OutsideFolder),
+                Ok(file)
+                    if !crate::storage::is_photo(&file)
+                        || file.strip_prefix(&folder).is_ok_and(|inside| {
+                            inside
+                                .iter()
+                                .any(|part| crate::storage::is_hidden(Path::new(part)))
+                        }) =>
+                {
+                    Some(FileRefusal::NotAPhoto)
+                }
+                Ok(file) => {
+                    if !found.iter().any(|(_, f)| *f == file) {
+                        found.push((reported.clone(), file));
+                    }
+                    None
+                }
+            };
+            if let Some(refusal) = refusal {
+                result.refused.push((reported.clone(), refusal));
+            }
+        }
+        let resolved: Vec<PathBuf> = found.iter().map(|(_, file)| file.clone()).collect();
+        let placed = self.place(&resolved, &folder, &[])?;
+        let unplaced = |file: &Path| -> Option<FileRefusal> {
+            let directory = file.parent()?;
+            if placed.conflicts.iter().any(|c| c.directory == directory) {
+                Some(FileRefusal::LinkedElsewhere)
+            } else if placed
+                .ambiguous
+                .iter()
+                .any(|a| a.directories.iter().any(|d| d == directory))
+            {
+                Some(FileRefusal::Ambiguous)
+            } else {
+                None
+            }
+        };
+        for (reported, file) in found {
+            match unplaced(&file) {
+                Some(refusal) => result.refused.push((reported, refusal)),
+                None if file.parent().is_some_and(|d| placed.places.contains_key(d)) => {
+                    result.placed.push((reported, file));
+                }
+                // Every directory is placed, in conflict or ambiguous.
+                None => result.refused.push((reported, FileRefusal::NotFound)),
+            }
+        }
+        let to_add: Vec<PathBuf> = result.placed.iter().map(|(_, file)| file.clone()).collect();
+        // A report of files the catalog has already (a source reporting again
+        // after reconnecting) starts no batch, which would empty Previous
+        // Import.
+        let any_new = self.db.snapshot(|s| {
+            for file in &to_add {
+                let place = file.parent().and_then(|d| placed.places.get(d));
+                match place {
+                    Some(Place::Folder(root, logical)) if known(s, *root, logical, file)? => {}
+                    Some(_) => return Ok(true),
+                    None => {}
+                }
+            }
+            Ok(false)
+        })?;
+        if !any_new {
+            return Ok(begin().then_some(result));
+        }
+        // A file an unresolved Import Photos will publish isn't added half
+        // imported; the activity lock keeps a running import out, so this is
+        // one a stopped or failed import left to recover.
+        let computer = self.opener.computer.id.clone();
+        // Only a file that would be added: one the catalog has is left alone.
+        let new_reserved = self.db.snapshot(|s| {
+            let reserved = super::file_ops::reserved_for_import(s, &computer)?;
+            for file in &to_add {
+                if !reserved.contains(&super::sidecar::caseless(file.as_os_str())) {
+                    continue;
+                }
+                match file.parent().and_then(|d| placed.places.get(d)) {
+                    Some(Place::Folder(root, logical)) if known(s, *root, logical, file)? => {}
+                    _ => return Ok(Some(file.clone())),
+                }
+            }
+            Ok(None)
+        })?;
+        if let Some(file) = new_reserved {
+            anyhow::bail!(
+                "{} is being imported by Import Photos; finish or recover that import first",
+                file.display()
+            );
+        }
+        // Each starting edit by the file it resolves to.
+        let starting: HashMap<PathBuf, &Recipe> = starting
+            .iter()
+            .filter_map(|(file, recipe)| Some((file.canonicalize().ok()?, recipe)))
+            .collect();
+        let Some(Inserted { added, report, .. }) = self.insert_with(
+            &folder,
+            to_add,
+            &placed.places,
+            &starting,
+            defaults,
+            ImportKind::Add,
+            begin,
+        )?
+        else {
+            return Ok(None);
+        };
+        (result.added, result.report) = (added, report);
+        Ok(Some(result))
     }
     /// Where the directories of `files`, found below the `chosen` folder, go
     /// in the catalog (see `import_folder`).
@@ -279,8 +496,11 @@ impl Catalog {
     /// Adds the photos of `files` the catalog doesn't have, each with what
     /// its files hold, in one transaction, their folders where `places` says
     /// (a new root being the `chosen` folder). Files in a directory `places`
-    /// has no place for are left out. Returns how many were added, and what
-    /// reading their sidecars found.
+    /// has no place for are left out, and so are those an unfinished Import
+    /// Photos of this computer is copying (read in the same transaction).
+    /// Returns the files added, what reading their sidecars found and the
+    /// files being imported; `None`, with nothing written, when `begin`,
+    /// asked once the files are read and before the transaction, says no.
     pub(in crate::catalog) fn insert(
         &mut self,
         chosen: &Path,
@@ -288,7 +508,31 @@ impl Catalog {
         places: &HashMap<PathBuf, Place>,
         defaults: &super::NewPhotoDefaults,
         kind: ImportKind,
-    ) -> Result<(usize, super::SidecarReport)> {
+        begin: impl FnOnce() -> bool,
+    ) -> Result<Option<Inserted>> {
+        self.insert_with(
+            chosen,
+            files,
+            places,
+            &HashMap::new(),
+            defaults,
+            kind,
+            begin,
+        )
+    }
+    /// [`Self::insert`], the files of `starting` getting its recipe as their
+    /// edit ([`Self::import_files_with`]).
+    #[allow(clippy::too_many_arguments)]
+    fn insert_with(
+        &mut self,
+        chosen: &Path,
+        files: Vec<PathBuf>,
+        places: &HashMap<PathBuf, Place>,
+        starting: &HashMap<PathBuf, &Recipe>,
+        defaults: &super::NewPhotoDefaults,
+        kind: ImportKind,
+        begin: impl FnOnce() -> bool,
+    ) -> Result<Option<Inserted>> {
         // Photos already in the catalog are left before their files are read.
         let files: Vec<(PathBuf, &Place)> = self.db.snapshot(|s| {
             let mut new = Vec::new();
@@ -307,31 +551,41 @@ impl Catalog {
         })?;
         // Everything each photo brings is read before the transaction, so
         // that it is written with the photo or not at all.
-        let photos: Vec<NewPhoto> = files
-            .into_iter()
-            .map(|(file, place)| self.read_new_photo(file, place, defaults))
-            .collect();
-        let edited_at = rawmakase_model::time::now_text();
-        // An edit naming a Lensfun lens raises the catalog to the format for them,
-        // in this transaction.
-        let stores = if photos
-            .iter()
-            .any(|p| p.edit.as_ref().is_some_and(|e| e.lensfun))
-        {
-            super::format_upgrade::Stores::Lensfun
-        } else {
-            super::format_upgrade::Stores::Recipes
-        };
-        let write = |w: &mut super::db::Write<'_>| {
+        let mut photos = self.read_new_photos(files, defaults);
+        for photo in &mut photos {
+            if let Some(recipe) = starting.get(&photo.file) {
+                let identity = crate::storage::Identity::read(&photo.file)?;
+                let checked = self
+                    .check_new_edit(&identity, recipe, &Default::default())
+                    .with_context(|| {
+                        format!("{} can't get its starting edit", photo.file.display())
+                    })?;
+                photo.edit = Some(NewEdit {
+                    bitmaps: Vec::new(),
+                    checked,
+                    required: true,
+                });
+            }
+        }
+        if !begin() {
+            return Ok(None);
+        }
+        let computer = self.opener.computer.id.clone();
+        self.write_new_photos(|w, writer| {
+            let reserved = super::file_ops::reserved_for_import(w, &computer)?;
+            let mut importing = Vec::new();
             // The newest batch is Previous Import, empty when nothing new
             // was found.
             let batch = new_batch(w, kind)?;
             let mut new_root = None;
             let mut folders: HashMap<(RootId, String), FolderId> = HashMap::new();
-            let mut added = 0;
+            let mut added = Vec::new();
             let mut report = super::SidecarReport::default();
-            let mut edits = Vec::new();
             for photo in photos {
+                if reserved.contains(&super::sidecar::caseless(photo.file.as_os_str())) {
+                    importing.push(photo.file);
+                    continue;
+                }
                 let (root, logical) = match photo.place {
                     Place::Folder(root, logical) => (*root, logical.clone()),
                     Place::New(logical) => {
@@ -345,12 +599,10 @@ impl Catalog {
                         (root, logical.clone())
                     }
                 };
-                let file = photo.file;
                 // Added since the files were read.
-                if known(w, root, &logical, &file)? {
+                if known(w, root, &logical, &photo.file)? {
                     continue;
                 }
-                let filename = file.file_name().unwrap().to_string_lossy();
                 let key = (root, logical);
                 let fid = match folders.get(&key) {
                     Some(id) => *id,
@@ -360,129 +612,369 @@ impl Catalog {
                         id
                     }
                 };
-                let format = file
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_ascii_uppercase();
-                let id: PhotoId = w.insert_returning_id(
-                    sql!(
-                        "INSERT INTO photos(folder,filename,original_path,format) VALUES(?,?,?,?)
-                         RETURNING id"
-                    ),
-                    &[&fid, &filename, &file.to_string_lossy(), &format],
-                )?;
-                w.execute(
-                    sql!("INSERT INTO photo_imports(photo, batch) VALUES(?, ?)"),
-                    &[&id, &batch],
-                )?;
-                added += 1;
-                if let Some(edit) = photo.edit {
-                    // An edit an older release saved that can't be kept stays
-                    // unused on disk.
-                    let written = w.savepoint(|w| {
-                        for (hash, data) in &edit.bitmaps {
-                            super::edits::insert_bitmap(w, hash, data)?;
-                        }
-                        let change = edit.checked.change(id);
-                        super::edit_rows::write_edit(w, &change, &edited_at)?;
-                        Ok(change)
-                    });
-                    edits.extend(refused(written)?.ok());
-                }
-                let mut readable = photo.report.unreadable.is_empty();
-                report.add(photo.report);
-                if let Some(read) = &photo.metadata
-                    && let Err(e) = refused(w.savepoint(|w| {
-                        super::sidecar::apply(w, id, read, super::Merge::FillEmpty)
-                    }))?
-                {
-                    report.unreadable.push((file.clone(), format!("{e:#}")));
-                    readable = false;
-                }
-                // A photo whose metadata couldn't be read may have its own: no
-                // default goes in its place.
-                if readable {
-                    super::defaults::fill(w, id, &photo.defaults)?;
-                }
+                let file = photo.file.clone();
+                let (_, read) = writer.insert(w, photo, fid, batch)?;
+                report.add(read);
+                added.push(file);
             }
             // Its bursts are stacked once their files are read; asked with
             // the batch, so it is there with the photos or not at all.
-            if defaults.stack_bursts() && added > 0 {
+            if defaults.stack_bursts() && !added.is_empty() {
                 w.execute(
                     sql!("INSERT INTO import_burst_stacks(batch, seconds) VALUES(?, ?)"),
                     &[&batch, &IMPORT_BURST_SECONDS],
                 )?;
             }
-            Ok((added, report, edits))
+            Ok(Some(Inserted {
+                added,
+                report,
+                importing,
+            }))
+        })
+    }
+    /// What each of `files` brings (see [`NewPhoto`]), read from its files,
+    /// with its legacy edit checked for the catalog. The files are read side
+    /// by side, as one after another leaves a slow disk or a network share
+    /// waiting on each; the checks against the catalog follow in order.
+    /// `place` travels with each photo for its caller.
+    ///
+    /// Each folder's names are read once, by the first reader to come to one
+    /// of its photos, so that whether a sidecar exists beside each photo needn't
+    /// be asked of the file system name by name (`sidecar::Listing`).
+    pub(in crate::catalog) fn read_new_photos<P: Send>(
+        &self,
+        files: Vec<(PathBuf, P)>,
+        defaults: &super::NewPhotoDefaults,
+    ) -> Vec<NewPhoto<P>> {
+        let readers = readers(files.first().and_then(|(file, _)| file.parent()));
+        let legacy_edits = self.opener.legacy_edits.as_deref();
+        let files_read = self.opener.readers;
+        let listings: HashMap<PathBuf, OnceLock<Option<super::sidecar::Listing>>> = files
+            .iter()
+            .filter_map(|(file, _)| file.parent())
+            .map(|folder| (folder.to_path_buf(), OnceLock::new()))
+            .collect();
+        side_by_side(files, readers, |(file, place)| {
+            let listing = file.parent().and_then(|folder| {
+                listings
+                    .get(folder)?
+                    .get_or_init(|| super::sidecar::Listing::read(folder))
+                    .as_ref()
+            });
+            read_new_photo(file, place, defaults, files_read, legacy_edits, listing)
+        })
+        .into_iter()
+        .map(|read| self.new_photo(read))
+        .collect()
+    }
+    /// Runs `write` in one transaction, with a [`PhotoWriter`] for the
+    /// photos it inserts, then tells the edits it stored that they were
+    /// committed.
+    pub(in crate::catalog) fn write_new_photos<R>(
+        &mut self,
+        write: impl FnOnce(&mut Write<'_>, &mut PhotoWriter) -> Result<R>,
+    ) -> Result<R> {
+        let mut writer = PhotoWriter {
+            edited_at: rawmakase_model::time::now_text(),
+            edits: Vec::new(),
         };
-        let (added, report, edits) = match stores {
-            super::format_upgrade::Stores::Lensfun => self.write_recipes(stores, write)?,
-            super::format_upgrade::Stores::Recipes => self.db.write(write)?,
-        };
-        edits.iter().for_each(|change| change.committed());
-        Ok((added, report))
+        let written = self.db.write(|w| write(w, &mut writer))?;
+        writer.edits.iter().for_each(|change| change.committed());
+        Ok(written)
     }
     /// Records capture times read from the photos' files, in one transaction.
     /// Only empty dates are filled, never one Lightroom or the user set, and a
     /// photo's virtual copies get its date too.
     pub fn fill_capture_times(&mut self, times: &[(PhotoId, String)]) -> Result<()> {
+        self.db.write(|w| fill_capture_times(w, times))
+    }
+    /// The master photos whose import facts still want the capture time
+    /// their file's EXIF gives, whatever date the photo has (one from XMP or
+    /// the user doesn't count).
+    pub fn photos_to_read_exif_capture(&self) -> Result<Vec<PhotoId>> {
+        self.db.read(
+            sql!(
+                "SELECT f.photo FROM photo_import_facts f JOIN photos p ON p.id = f.photo
+                 WHERE f.exif_read = 0 AND p.master_id IS NULL ORDER BY f.photo"
+            ),
+            &[],
+        )
+    }
+    /// The import facts of `photo`: its original name, EXIF capture time,
+    /// size and whether its EXIF was read; `None` without a row.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn import_facts(&self, photo: PhotoId) -> Result<Option<StoredFacts>> {
+        row! {
+            struct Facts {
+                original_name: String,
+                exif_captured: Option<String>,
+                size: Option<i64>,
+                exif_read: i64,
+            }
+        }
+        let facts: Option<Facts> = self.db.read_optional(
+            sql!(
+                "SELECT original_name, exif_captured, size, exif_read
+                 FROM photo_import_facts WHERE photo=?"
+            ),
+            &[&photo],
+        )?;
+        Ok(facts.map(|f| (f.original_name, f.exif_captured, f.size, f.exif_read != 0)))
+    }
+    /// Records what reading photos' files for their capture times found, in
+    /// one transaction: each date fills the photo's empty date as
+    /// [`Self::fill_capture_times`] does, and every read (`None`: the file
+    /// has no date) completes import facts not read yet. Only the facts
+    /// row's EXIF capture time is written for a photo that has a date. The
+    /// same read's `locations`, from the cameras' EXIF GPS, go to the photos
+    /// added from files (Add Photo Folder, Synchronize, Import Photos, not
+    /// Import from Another Catalog, whose photos may have come from Lightroom
+    /// into that catalog and keep its location) and
+    /// their virtual copies that the catalog has no location for, never over
+    /// one given or removed. A photo imported from a Lightroom catalog has
+    /// the location Lightroom kept, which it read from the file itself: it
+    /// gets none. Returns the photos given a location.
+    pub fn record_capture_reads(
+        &mut self,
+        reads: &[(PhotoId, Option<String>)],
+        locations: &[(PhotoId, crate::metadata::Location)],
+    ) -> Result<Vec<PhotoId>> {
+        let dated: Vec<(PhotoId, String)> = reads
+            .iter()
+            .filter_map(|(id, time)| Some((*id, time.clone()?)))
+            .collect();
         self.db.write(|w| {
-            // Two statements, each on an index, rather than one OR that scans.
-            for (id, captured) in times {
+            fill_capture_times(w, &dated)?;
+            for (id, time) in reads {
                 w.execute(
-                    sql!("UPDATE photos SET captured=?1 WHERE id=?2 AND captured=''"),
-                    &[captured, id],
-                )?;
-                w.execute(
-                    sql!("UPDATE photos SET captured=?1 WHERE master_id=?2 AND captured=''"),
-                    &[captured, id],
+                    sql!(
+                        "UPDATE photo_import_facts SET exif_captured=?1, exif_read=1
+                         WHERE photo=?2 AND exif_read=0"
+                    ),
+                    &[time, id],
                 )?;
             }
-            Ok(())
+            let mut located = Vec::new();
+            for (id, location) in locations {
+                // Of the family: Set Copy as Master leaves the photo's
+                // import row on the master it was. Photos Import from Another
+                // Catalog brought may have come from Lightroom there.
+                let from_files: bool = w.read_one(
+                    sql!(
+                        "SELECT EXISTS(SELECT 1 FROM photo_imports i JOIN photos p ON p.id=i.photo
+                         JOIN import_batches b ON b.id=i.batch
+                         WHERE (p.id=?1 OR p.master_id=?1) AND b.kind <> 'catalog')"
+                    ),
+                    &[id],
+                )?;
+                if !from_files {
+                    continue;
+                }
+                let copies: Vec<PhotoId> =
+                    w.read(sql!("SELECT id FROM photos WHERE master_id=?"), &[id])?;
+                for photo in std::iter::once(*id).chain(copies) {
+                    if super::descriptive::fill_location(w, photo, location)? {
+                        located.push(photo);
+                    }
+                }
+            }
+            Ok(located)
         })
     }
-    /// What a new photo brings from its files: the edit an older release
-    /// saved beside it, its sidecar's and its own XMP metadata, and the
-    /// defaults where neither has a value.
-    fn read_new_photo<'a>(
-        &self,
-        file: PathBuf,
-        place: &'a Place,
-        defaults: &super::NewPhotoDefaults,
-    ) -> NewPhoto<'a> {
-        let edit = crate::storage::is_raw(&file)
-            .then(|| self.read_legacy_edit(&file))
-            // A sidecar that no longer matches its photo stays unused on disk.
-            .and_then(|edit| edit.ok().flatten());
-        let (metadata, report) = super::sidecar::read_file(&file, defaults.raw_xmp());
-        let defaults = defaults.for_file(&file, metadata.as_ref());
+    /// What a new photo brings, its legacy edit checked for the catalog.
+    fn new_photo<P>(&self, read: FilesRead<P>) -> NewPhoto<P> {
+        let edit = read.legacy.and_then(|legacy| {
+            legacy
+                .and_then(|legacy| self.check_legacy_edit(legacy))
+                // A sidecar that no longer matches its photo stays unused on disk.
+                .ok()
+                .flatten()
+        });
         NewPhoto {
-            file,
-            place,
+            file: read.file,
+            place: read.place,
+            facts: read.facts,
             edit,
-            metadata,
-            report,
-            defaults,
+            metadata: read.metadata,
+            report: read.report,
+            defaults: read.defaults,
         }
     }
     /// The edit a photo got outside any catalog, in its photo.rawmakase.json
     /// sidecar, checked for the catalog. The sidecar stays on disk.
-    fn read_legacy_edit(&self, file: &Path) -> Result<Option<LegacyEdit>> {
-        let Some((sidecar, bitmaps)) = super::legacy_sidecar::import(file)? else {
+    fn check_legacy_edit(&self, legacy: Option<Legacy>) -> Result<Option<NewEdit>> {
+        let Some((sidecar, bitmaps)) = legacy else {
+            return Ok(None);
+        };
+        // The identity the sidecar was checked against as it was read, beside
+        // its photo: a RAW replaced since then doesn't get this edit.
+        let checked = self.check_new_edit(&sidecar.source, &sidecar.recipe, &sidecar.export)?;
+        Ok(Some(NewEdit {
+            bitmaps,
+            checked,
+            required: false,
+        }))
+    }
+}
+
+/// What a new photo's files hold: the edit an older release saved beside it
+/// (a RAW's only), its sidecar's and its own XMP metadata, and the defaults
+/// where neither has a value, with what of them `readers` read. Nothing of the
+/// catalog is read; the older release's edit is looked for in `legacy_edits`
+/// too.
+fn read_new_photo<P>(
+    file: PathBuf,
+    place: P,
+    defaults: &super::NewPhotoDefaults,
+    readers: Option<super::FileReaders>,
+    legacy_edits: Option<&Path>,
+    listing: Option<&super::sidecar::Listing>,
+) -> FilesRead<P> {
+    // Its masks compressed as they are read, so a folder of them is never
+    // held decompressed at once.
+    let legacy = crate::storage::is_raw(&file).then(|| {
+        let Some((sidecar, bitmaps)) = super::legacy_sidecar::import(&file, legacy_edits, listing)?
+        else {
             return Ok(None);
         };
         let bitmaps = bitmaps
             .iter()
             .map(|bitmap| Ok((bitmap.hash(), bitmap.compress()?)))
             .collect::<Result<_>>()?;
-        let checked = self.check_new_edit(file, &sidecar.recipe, &sidecar.export)?;
-        Ok(Some(LegacyEdit {
-            bitmaps,
-            checked,
-            lensfun: sidecar.recipe.uses_lensfun(),
-        }))
+        Ok(Some((sidecar, bitmaps)))
+    });
+    let raw_xmp: super::RawXmpReader = readers.map_or(|_| None, |r| r.raw_xmp);
+    let (metadata, report) = super::sidecar::read_file_listed(&file, raw_xmp, listing);
+    let defaults = defaults.for_file(&file, metadata.as_ref(), readers.map(|r| r.camera_exif));
+    let facts = ImportFacts::of_file(&file);
+    FilesRead {
+        file,
+        place,
+        facts,
+        legacy,
+        metadata,
+        report,
+        defaults,
     }
+}
+/// An older release's edit beside a photo, with its spots' and masks' bitmaps
+/// (hash, compressed).
+type Legacy = (super::legacy_sidecar::Sidecar, Vec<(String, Vec<u8>)>);
+/// [`read_new_photo`]'s.
+struct FilesRead<P> {
+    file: PathBuf,
+    place: P,
+    facts: ImportFacts,
+    legacy: Option<Result<Option<Legacy>>>,
+    metadata: Option<crate::xmp::descriptive::Read>,
+    report: super::SidecarReport,
+    defaults: super::defaults::Fill,
+}
+
+/// Threads that read files side by side.
+const READERS: usize = 4;
+/// Threads that read files side by side on a network volume, where each
+/// read mostly waits on round trips to the server rather than on the disk
+/// or the processor.
+const NETWORK_READERS: usize = 16;
+/// How many threads read new photos' files from `folder`, the first's: on a
+/// network volume [`NETWORK_READERS`], else one a core, up to [`READERS`].
+/// Asking the volume can wait on a stalled mount, so this runs off the UI
+/// thread, as reading the files does.
+fn readers(folder: Option<&Path>) -> usize {
+    let local = folder
+        .is_none_or(|folder| rawmakase_fs::volume_facts(folder).map_or(true, |facts| facts.local));
+    if local {
+        local_readers()
+    } else {
+        NETWORK_READERS
+    }
+}
+fn local_readers() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, READERS)
+}
+/// `read` of each of `items`, in their order, on up to `readers` threads
+/// side by side. A panic in one stops the others before their next item and
+/// is the caller's, as it would be read in turn; items no thread could be
+/// started for are read on the caller's.
+fn side_by_side<T: Send, R: Send>(
+    items: Vec<T>,
+    readers: usize,
+    read: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
+    let threads = readers.max(1).min(items.len());
+    if threads <= 1 {
+        return items.into_iter().map(read).collect();
+    }
+    let items = std::sync::Mutex::new(items.into_iter().enumerate());
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let next = || {
+        if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        items
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .next()
+    };
+    /// Stops the readers as one unwinds.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+    let mut done: Vec<(usize, R)> = std::thread::scope(|scope| {
+        let readers: Vec<_> = (0..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || {
+                        let _stop = Stop(&stopped);
+                        let mut done = Vec::new();
+                        while let Some((index, item)) = next() {
+                            done.push((index, read(item)));
+                        }
+                        done
+                    })
+                    .ok()
+            })
+            .collect();
+        let mut done: Vec<_> = readers
+            .into_iter()
+            .flat_map(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect();
+        // Left when no reader could be started.
+        while let Some((index, item)) = next() {
+            done.push((index, read(item)));
+        }
+        done
+    });
+    done.sort_unstable_by_key(|(index, _)| *index);
+    done.into_iter().map(|(_, read)| read).collect()
+}
+
+/// [`Catalog::fill_capture_times`] in `w`'s transaction.
+fn fill_capture_times(w: &mut Write<'_>, times: &[(PhotoId, String)]) -> Result<()> {
+    // Two statements, each on an index, rather than one OR that scans.
+    for (id, captured) in times {
+        w.execute(
+            sql!("UPDATE photos SET captured=?1 WHERE id=?2 AND captured=''"),
+            &[captured, id],
+        )?;
+        w.execute(
+            sql!("UPDATE photos SET captured=?1 WHERE master_id=?2 AND captured=''"),
+            &[captured, id],
+        )?;
+    }
+    Ok(())
 }
 
 /// The catalog folder at `logical` in `root`, made if there is none, in
@@ -515,7 +1007,7 @@ pub(in crate::catalog) fn folder_id(
     Ok(id)
 }
 
-/// The photo files below `folder`: RAWs, JPEGs, PNGs and TIFFs, not hidden
+/// The photo files below `folder` ([`crate::storage::is_photo`]), not hidden
 /// and not through a symbolic link.
 pub(in crate::catalog) fn walk(folder: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
@@ -569,24 +1061,154 @@ fn refused<T>(result: Result<T>) -> Result<Result<T>> {
     }
 }
 
-/// A photo to add and what its files hold, read before it is written.
-struct NewPhoto<'a> {
-    file: PathBuf,
-    place: &'a Place,
-    edit: Option<LegacyEdit>,
+/// A photo to add and what its files hold, read before it is written, with
+/// its caller's `place` for it.
+pub(in crate::catalog) struct NewPhoto<P> {
+    pub(in crate::catalog) file: PathBuf,
+    pub(in crate::catalog) place: P,
+    /// What it is as it enters the catalog (see [`ImportFacts`]).
+    pub(in crate::catalog) facts: ImportFacts,
+    edit: Option<NewEdit>,
     metadata: Option<crate::xmp::descriptive::Read>,
     /// Its sidecars that could not be read, or were ignored.
     report: super::SidecarReport,
     defaults: super::defaults::Fill,
 }
 
-/// An edit saved beside a photo by a release before the catalog, with the
-/// bitmaps (hash, compressed) its spots and masks refer to.
-struct LegacyEdit {
+/// A photo's `photo_import_facts` row as stored: its original name, EXIF
+/// capture time, size and whether its EXIF was read.
+#[cfg(any(test, feature = "test-support"))]
+pub(in crate::catalog) type StoredFacts = (String, Option<String>, Option<i64>, bool);
+
+/// What a photo is as it enters the catalog, kept in `photo_import_facts`:
+/// its file's name then, its size, and the capture time its file's EXIF
+/// gives, once read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::catalog) struct ImportFacts {
+    pub(in crate::catalog) original_name: String,
+    /// `None` when the file's size could not be read.
+    pub(in crate::catalog) size: Option<u64>,
+    /// The EXIF capture time once read (`Some(None)`: the file has none);
+    /// `None` leaves it to the background read of capture times.
+    pub(in crate::catalog) exif_captured: Option<Option<String>>,
+}
+impl ImportFacts {
+    /// Those Add Folder and Synchronize know of the file at `file`: its
+    /// name and size; its EXIF is read later, in the background.
+    fn of_file(file: &Path) -> Self {
+        Self {
+            original_name: file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+            size: std::fs::metadata(file).ok().map(|m| m.len()),
+            exif_captured: None,
+        }
+    }
+    /// Records them for new photo `photo`, in `w`'s transaction.
+    pub(in crate::catalog) fn insert(&self, w: &mut Write<'_>, photo: PhotoId) -> Result<()> {
+        let size = self.size.map(|s| s as i64);
+        let (read, captured) = match &self.exif_captured {
+            Some(captured) => (1i64, captured.as_deref()),
+            None => (0, None),
+        };
+        w.execute(
+            sql!(
+                "INSERT INTO photo_import_facts(photo, original_name, exif_captured, size, exif_read)
+                 VALUES(?, ?, ?, ?, ?)"
+            ),
+            &[&photo, &self.original_name, &captured, &size, &read],
+        )?;
+        Ok(())
+    }
+}
+
+/// Inserts photos read by [`Catalog::read_new_photos`] in the transaction of
+/// [`Catalog::write_new_photos`], keeping the edits it stores to be told of
+/// the commit.
+pub(in crate::catalog) struct PhotoWriter {
+    edited_at: String,
+    edits: Vec<super::edit_rows::CheckedChange<'static>>,
+}
+impl PhotoWriter {
+    /// Inserts `photo` into catalog folder `folder` as one of import batch
+    /// `batch`, with its legacy edit, its files' metadata and, where those
+    /// were all read, the defaults where they have no value. The caller
+    /// checked that the folder has no photo of that name. Returns the new
+    /// photo and what reading its sidecars found, including metadata that
+    /// could not be stored.
+    pub(in crate::catalog) fn insert<P>(
+        &mut self,
+        w: &mut Write<'_>,
+        photo: NewPhoto<P>,
+        folder: FolderId,
+        batch: i64,
+    ) -> Result<(PhotoId, super::SidecarReport)> {
+        let file = photo.file;
+        let filename = file.file_name().unwrap().to_string_lossy();
+        let format = file
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_uppercase();
+        let id = super::photo_ids::allocate(w)?;
+        w.execute(
+            sql!("INSERT INTO photos(id,folder,filename,original_path,format) VALUES(?,?,?,?,?)"),
+            &[&id, &folder, &filename, &file.to_string_lossy(), &format],
+        )?;
+        super::photo_uuids::give(w, id)?;
+        w.execute(
+            sql!("INSERT INTO photo_imports(photo, batch) VALUES(?, ?)"),
+            &[&id, &batch],
+        )?;
+        photo.facts.insert(w, id)?;
+        if let Some(edit) = photo.edit {
+            // An edit an older release saved that can't be kept stays
+            // unused on disk; a starting edit fails the import.
+            let required = edit.required;
+            let written = w.savepoint(|w| {
+                for (hash, data) in &edit.bitmaps {
+                    super::edits::insert_bitmap(w, hash, data)?;
+                }
+                let change = edit.checked.change(id);
+                super::edit_rows::write_edit(w, &change, &self.edited_at)?;
+                Ok(change)
+            });
+            let written = refused(written)?;
+            if required {
+                self.edits.push(written?);
+            } else {
+                self.edits.extend(written.ok());
+            }
+        }
+        let mut report = photo.report;
+        let mut readable = report.unreadable.is_empty();
+        if let Some(read) = &photo.metadata
+            && let Err(e) = refused(
+                w.savepoint(|w| super::sidecar::apply(w, id, read, super::Merge::FillEmpty)),
+            )?
+        {
+            report.unreadable.push((file.clone(), format!("{e:#}")));
+            readable = false;
+        }
+        // A photo whose metadata couldn't be read may have its own: no
+        // default goes in its place.
+        if readable {
+            super::defaults::fill(w, id, &photo.defaults)?;
+        }
+        Ok((id, report))
+    }
+}
+
+/// The edit a new photo comes with: one saved beside it by a release before
+/// the catalog, with the bitmaps (hash, compressed) its spots and masks refer
+/// to, or the starting edit its importer gives ([`Catalog::import_files_with`]),
+/// which is `required`.
+struct NewEdit {
     bitmaps: Vec<(String, Vec<u8>)>,
     checked: super::edit_rows::CheckedNew,
-    /// It names a Lensfun lens (`format_upgrade::Stores`).
-    lensfun: bool,
+    required: bool,
 }
 
 /// This computer's locations, for matching folders found on disk.
@@ -625,7 +1247,7 @@ pub(in crate::catalog) enum Matched {
 }
 impl Matcher {
     pub(in crate::catalog) fn new(catalog: &Catalog) -> Result<Self> {
-        Self::read(&catalog.db, &catalog.computer.id)
+        Self::read(&catalog.db, &catalog.opener.computer.id)
     }
     /// The locations of `computer`, read in `db`'s transaction.
     pub(in crate::catalog) fn read(db: &impl Reads, computer: &str) -> Result<Self> {
@@ -708,24 +1330,42 @@ impl Matcher {
         chosen: &Path,
         choices: &[Choice],
     ) -> Matched {
+        // The directory as the disk spells it, as the locations are compared.
+        let on_disk_dir = directory
+            .canonicalize()
+            .unwrap_or_else(|_| directory.to_path_buf());
         // (specificity, location, logical path, whether it resolves back here)
         let mut candidates = Vec::new();
         for (location, on_disk) in &self.locations {
-            let Ok(rest) = directory.strip_prefix(on_disk) else {
+            let root = &self.roots[&location.root];
+            // A directory is below a location as the disk spells both (Add
+            // Folder's, canonicalized), or as the catalog stores the location
+            // (Synchronize's and Find on Disk's, built from it). The two
+            // differ on Windows, where only the disk's has the `\\?\` prefix,
+            // and through symbolic links (issue #941). The names below the
+            // location stay as the caller has them where they can, as they
+            // are the catalog folder's; a location only the disk's spelling
+            // of the directory is below still counts, so the most specific
+            // one wins.
+            let (rest, original, rows, here) = if let Ok(rest) = directory.strip_prefix(on_disk) {
+                (rest, &root.original_on_disk, &root.rows_on_disk, directory)
+            } else if let Ok(rest) = directory.strip_prefix(&location.path) {
+                (rest, &root.original, &root.rows, directory)
+            } else if let Ok(rest) = on_disk_dir.strip_prefix(on_disk) {
+                (
+                    rest,
+                    &root.original_on_disk,
+                    &root.rows_on_disk,
+                    on_disk_dir.as_path(),
+                )
+            } else {
                 continue;
             };
             let logical = join(&location.relative, &logical_from_os(rest));
-            let root = &self.roots[&location.root];
             // The folder it would be must be found right here, not hidden by a
             // more specific location elsewhere.
-            let found = resolve_in(
-                &root.original_on_disk,
-                &root.rows_on_disk,
-                &logical,
-                cfg!(windows),
-            )
-            .as_deref()
-                == Some(directory);
+            let found =
+                resolve_in(original, rows, &logical, cfg!(windows)).as_deref() == Some(here);
             candidates.push((on_disk.components().count(), location, logical, found));
         }
         if candidates.is_empty() {
@@ -770,12 +1410,6 @@ impl Matcher {
     }
 }
 
-/// Removes catalog folders `folders` in `w`'s transaction, with their
-/// photos and those photos' virtual copies (wherever they are), edits and
-/// metadata; their roots stay, even with no folder left. Nothing on disk
-/// is touched. Returns the photos removed, sorted. Ungated: its callers
-/// decide that the rows may go (Remove Folder from Catalog, or a folder
-/// proven in the Trash).
 /// [`Catalog::remove_folders`] in `w`'s transaction.
 pub(in crate::catalog) fn remove_folders(
     w: &mut Write<'_>,
@@ -798,6 +1432,12 @@ pub(in crate::catalog) fn remove_folders(
     }
     Ok(photos)
 }
+/// Removes catalog folders `folders` in `w`'s transaction, with their
+/// photos and those photos' virtual copies (wherever they are), edits and
+/// metadata; their roots stay, even with no folder left. Nothing on disk
+/// is touched. Returns the photos removed, sorted. Ungated: its callers
+/// decide that the rows may go (Remove Folder from Catalog, or a folder
+/// proven in the Trash).
 pub(in crate::catalog) fn remove_folder_rows(
     w: &mut Write<'_>,
     folders: &[FolderId],
@@ -837,4 +1477,54 @@ pub(in crate::catalog) fn folder_rows(
         photos.extend(copies);
     }
     Ok(photos.into_iter().collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn new_photos_files_are_read_side_by_side_and_kept_in_order() {
+        for readers in [super::local_readers(), super::NETWORK_READERS] {
+            reads_side_by_side(readers);
+        }
+        assert!(super::side_by_side(Vec::<u32>::new(), 4, |n| n).is_empty());
+    }
+
+    fn reads_side_by_side(readers: usize) {
+        let running = AtomicUsize::new(0);
+        let most = AtomicUsize::new(0);
+        let read = super::side_by_side((0..40).collect(), readers, |n: u32| {
+            let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+            most.fetch_max(now, Ordering::SeqCst);
+            // Waits a little for the others, as a slow disk would.
+            let started = Instant::now();
+            while running.load(Ordering::SeqCst) < readers
+                && started.elapsed() < Duration::from_millis(200)
+            {
+                std::thread::yield_now();
+            }
+            running.fetch_sub(1, Ordering::SeqCst);
+            n * 2
+        });
+        assert_eq!(read, (0..40).map(|n| n * 2).collect::<Vec<_>>());
+        assert_eq!(most.load(Ordering::SeqCst), readers);
+    }
+
+    #[test]
+    fn a_panicking_read_stops_the_others() {
+        let reads = AtomicUsize::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            super::side_by_side((0..1000).collect(), super::local_readers(), |n: u32| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                assert_ne!(n, 3, "unreadable");
+                std::thread::sleep(Duration::from_millis(10));
+            })
+        }));
+        assert!(panicked.is_err());
+        // The others stop once it unwinds, after the panic hook (a backtrace
+        // can take a while), long before the 2.5 s the rest would take.
+        assert!(reads.load(Ordering::SeqCst) < 1000, "{reads:?}");
+    }
 }

@@ -3,15 +3,19 @@
 //!
 //! Three operations, cheapest first, each on the file's bytes in memory:
 //! [`open`] reads the header facts ([`RawInfo`]) without decoding the
-//! sensor data, [`preview`] finds the embedded JPEG, and [`decode`] unpacks
+//! sensor data, [`preview`](fn@preview) finds the embedded JPEG, and [`decode`] unpacks
 //! the sensor data ([`Sensor`]), checking `cancel` as it goes. One selector
 //! ([`Variant`]) decides which reader and codec handle a file; a file of a
 //! known container in a variant not decoded here is [`Error::Unsupported`].
-//! [`capture_dates`] and [`exif_tiffs`] read, from the file itself, the few
+//! [`capture_dates`] and [`exif_tiffs`](fn@exif_tiffs) read, from the file itself, the few
 //! parts that date a photo and hold its camera's EXIF in the containers
 //! whose EXIF is not a TIFF at the file's start; [`embedded_xmp`] the XMP a
 //! CR3 keeps in a box of its own.
 #![forbid(unsafe_code)]
+// Every public item says what it is for: the decoders' boundary is a contract
+// the decoding crate builds on.
+#![warn(missing_docs)]
+use rawmakase_cancel::Cancel;
 mod captured;
 mod codec;
 mod color;
@@ -24,7 +28,9 @@ mod info;
 mod io;
 mod levels;
 mod names;
+mod partial;
 mod preview;
+mod saved_as_rendered;
 mod sensor;
 mod variant;
 mod vendor;
@@ -33,17 +39,21 @@ pub use captured::{CaptureDates, Stamp};
 pub use error::{Error, Result};
 pub use exif_tiffs::ExifTiffs;
 pub use info::{Cfa, MatrixSource, Presets, PreviewSpace, RawInfo, SuperCcd, UNSET};
+pub use partial::{
+    PartialHeader, PartialPreview, PlaceholderPreviews, header_from_file,
+    largest_preview_from_file, placeholder_previews_from_file, preview_from_file,
+};
 pub use preview::{NoPreview, is_jpeg_xl};
-pub use sensor::Sensor;
-use std::sync::atomic::AtomicBool;
+pub use saved_as_rendered::{is_raspberry_pi_raw, may_be_raw_tiff};
+pub use sensor::{Sensor, SensorData};
 pub use variant::Variant;
 
-/// Nikon High Efficiency (JPEG XS) codestream decoding, for the LibRaw
-/// bridge's unpack until RAWmakase's own decoders replace it.
-pub use codec::nikon_he::decode as decode_nikon_high_efficiency;
 /// Synthetic High Efficiency codestreams, for other crates' tests.
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 pub use codec::nikon_he::tests as nikon_high_efficiency_test_support;
+/// RAWs saved under a rendered file's name, for other crates' tests.
+#[cfg(any(test, feature = "test-support"))]
+pub use saved_as_rendered::test_support as saved_as_rendered_test_support;
 
 /// The decoders' version, for the About window and fingerprints.
 pub const VERSION: &str = concat!("RAWmakase ", env!("CARGO_PKG_VERSION"));
@@ -53,12 +63,31 @@ pub fn open(bytes: &[u8]) -> Result<RawInfo> {
     variant::open(bytes)
 }
 
+/// Whether the file `file` reads is a JPEG or a PNG, whatever its name says.
+/// [`open`] says such a file is not RAW. Some photo tools save an edited
+/// JPEG under its RAW's name. A JPEG followed by a Raspberry Pi's raw block
+/// is a RAW, not a rendered file. Reads the first 8 bytes of any other
+/// file, and a JPEG or a PNG whole, since the raw block follows the JPEG's
+/// end.
+pub fn is_rendered(file: &mut impl std::io::Read) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    file.by_ref().take(8).read_to_end(&mut bytes)?;
+    if !variant::may_be_rendered(&bytes) {
+        return Ok(false);
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(variant::is_rendered(&bytes))
+}
+
 /// A camera's make and model as its file writes them, before RAWmakase's
 /// naming: "Canon" and "Canon EOS R6m2" where [`RawInfo`] says "Canon" and
 /// "EOS R6 Mark II".
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct FileNames {
+    /// The maker, as the file writes it.
     pub make: String,
+    /// The model, as the file writes it.
     pub model: String,
 }
 
@@ -75,6 +104,24 @@ pub fn file_camera_names(bytes: &[u8]) -> Result<FileNames> {
 /// "Sony", "NIKON CORPORATION" "Nikon"); another maker's name, trimmed.
 pub fn maker_name(file_make: &str) -> String {
     names::make(file_make)
+}
+
+/// Curated in-camera picture style names for `make` (normalized as
+/// [`RawInfo::make`] or a file's raw EXIF make), drawn directly from the
+/// vendor maker-note tables so UI suggestions stay in sync with emitted
+/// [`RawInfo::camera_look`] keys. Empty for makers without a table.
+pub fn known_camera_looks(make: &str) -> &'static [&'static str] {
+    let normalized = names::make(make);
+    match normalized.as_str() {
+        "Canon" => vendor::canon::KNOWN_LOOKS,
+        "Fujifilm" => vendor::fujifilm::KNOWN_LOOKS,
+        "Nikon" => vendor::nikon::KNOWN_LOOKS,
+        "Sony" => vendor::sony::KNOWN_LOOKS,
+        "Olympus" | "OM Digital" => vendor::olympus::KNOWN_LOOKS,
+        "Pentax" | "Ricoh" => vendor::pentax::KNOWN_LOOKS,
+        other if other.eq_ignore_ascii_case("OM System") => vendor::olympus::KNOWN_LOOKS,
+        _ => &[],
+    }
 }
 
 /// When the CR3, CRW, MRW or X3F `file` was taken, from the parts of it
@@ -111,9 +158,10 @@ pub fn embedded_xmp(file: &mut (impl std::io::Read + std::io::Seek)) -> Option<V
 /// the photo info it has of one.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct X3fMetadata {
-    /// The preview's EXIF, a TIFF of its own, as [`exif_tiffs`] finds it;
+    /// The preview's EXIF, a TIFF of its own, as [`exif_tiffs`](fn@exif_tiffs) finds it;
     /// none on the SD9 and SD10.
     pub exif: Option<Vec<u8>>,
+    /// What its property list says.
     pub properties: X3fProperties,
 }
 
@@ -122,12 +170,15 @@ pub struct X3fMetadata {
 /// empty or `None`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct X3fProperties {
-    /// CAMMANUF and CAMMODEL, as the file writes them.
+    /// CAMMANUF, as the file writes it.
     pub make: String,
+    /// CAMMODEL.
     pub model: String,
     /// In seconds.
     pub exposure: Option<f64>,
+    /// The f-number.
     pub aperture: Option<f64>,
+    /// ISO speed.
     pub iso: Option<f64>,
     /// In millimetres.
     pub focal: Option<f64>,
@@ -153,7 +204,36 @@ pub fn preview<'a>(
     info: &RawInfo,
     bytes: &'a [u8],
 ) -> std::result::Result<std::borrow::Cow<'a, [u8]>, NoPreview> {
-    let (at, len) = preview::find(info, bytes)?;
+    embedded(bytes, preview::find(info, bytes)?)
+}
+
+/// The embedded preview a thumbnail `edge` pixels on its long side is best
+/// made from, as [`preview`](fn@preview) gives it: the smallest JPEG that reaches `edge`
+/// and has the largest preview's shape, else the largest.
+pub fn preview_reaching<'a>(
+    info: &RawInfo,
+    bytes: &'a [u8],
+    edge: u32,
+) -> std::result::Result<std::borrow::Cow<'a, [u8]>, NoPreview> {
+    embedded(bytes, preview::find_reaching(info, bytes, edge)?)
+}
+
+/// [`preview_reaching`]'s preview when it isn't the largest, [`preview`](fn@preview)'s:
+/// a smaller one that still reaches `edge`, which decodes in a fraction of
+/// the time, to show first. `None` when the largest is the only one that
+/// reaches `edge`, or the file has none.
+pub fn smaller_preview_reaching<'a>(
+    info: &RawInfo,
+    bytes: &'a [u8],
+    edge: u32,
+) -> Option<std::borrow::Cow<'a, [u8]>> {
+    embedded(bytes, preview::find_smaller_reaching(info, bytes, edge)?).ok()
+}
+
+fn embedded(
+    bytes: &[u8],
+    (at, len): (u64, u64),
+) -> std::result::Result<std::borrow::Cow<'_, [u8]>, NoPreview> {
     let range = usize::try_from(at)
         .ok()
         .zip(usize::try_from(at.saturating_add(len)).ok());
@@ -172,6 +252,50 @@ pub fn preview<'a>(
 
 /// The sensor data of the file `info` was read from; stops with
 /// [`Error::Cancelled`] soon after `cancel` is set.
-pub fn decode(info: &RawInfo, bytes: &[u8], cancel: &AtomicBool) -> Result<Sensor> {
+pub fn decode(info: &RawInfo, bytes: &[u8], cancel: Cancel<'_>) -> Result<Sensor> {
     variant::decode(info, bytes, cancel)
+}
+
+/// How much of each stored pixel of [`decode`]'s sensor data the image
+/// covers, 0 (transparent) to 255, row by row at its stored size (`width` ×
+/// `height` of [`Sensor`]), from a DNG's transparency mask: Lightroom's
+/// panoramas mark the empty corners their stitch leaves. `None` for a file
+/// without one.
+pub fn transparency(info: &RawInfo, bytes: &[u8], cancel: Cancel<'_>) -> Result<Option<Vec<u8>>> {
+    match &info.plan {
+        variant::Plan::Dng(plan) => container::dng::transparency(plan, bytes, cancel),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_camera_looks_cover_every_supported_maker() {
+        for make in [
+            "Canon",
+            "CANON",
+            "Fujifilm",
+            "FUJIFILM",
+            "Nikon",
+            "NIKON CORPORATION",
+            "Sony",
+            "SONY",
+            "Olympus",
+            "OLYMPUS CORPORATION",
+            "OM Digital",
+            "OM Digital Solutions",
+            "OM System",
+            "Pentax",
+            "PENTAX",
+            "Ricoh",
+            "RICOH IMAGING COMPANY, LTD.",
+        ] {
+            assert!(!known_camera_looks(make).is_empty(), "empty for {make}");
+        }
+        assert!(known_camera_looks("Panasonic").is_empty());
+        assert!(known_camera_looks("").is_empty());
+    }
 }

@@ -1,6 +1,6 @@
 //! Adobe DNG (DNG Specification 1.7): the raw image directory, its tiles or
 //! strips and their compression, the CFA layout, levels and linearization, the
-//! active area and default crop, the colour tags, and the data opcodes of
+//! active area and default crop, the color tags, and the data opcodes of
 //! OpcodeList1 and 2 (`opcodes`). The raw image is a CFA mosaic of one sample
 //! per pixel, or linear raw (demosaiced camera RGB, as phones' computational
 //! DNGs, Adobe DNG Converter's linear DNGs and Lightroom's HDR and panorama
@@ -10,10 +10,10 @@ use crate::codec::{bits::Msb, dct, jxl, ljpeg};
 use crate::error::{Error, Result, corrupt};
 use crate::info::{Cfa, RawInfo, UNSET};
 use crate::io::{Bytes, Order};
-use crate::sensor::Sensor;
+use crate::sensor::{Sensor, SensorData};
 use crate::variant::{Plan, Variant};
+use rawmakase_cancel::Cancel;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 mod opcodes;
 use opcodes::Opcode;
@@ -38,13 +38,10 @@ pub(crate) struct DngPlan {
     pub compression: u32,
     /// SampleFormat: 1 unsigned integers, 3 floating point.
     pub sample_format: u32,
-    /// Predictor: 1 none, 2 horizontal differences, 34894–34896 Adobe's
-    /// floating-point predictor (bytes of 1, 2 or 4 samples at a time).
+    /// Predictor: 1 none, 2 horizontal differences, 3, 34894 and 34895
+    /// Adobe's floating-point predictor (differences of a pixel's bytes 1, 2
+    /// or 4 pixels apart; [`unpredict_float`]).
     pub predictor: u32,
-    /// What floating-point samples are multiplied by, rounded, to give the
-    /// levels: linear raw's are scaled to 16 bits under their white (its
-    /// levels with them); `None` takes a mosaic's integer part.
-    pub float_scale: Option<f64>,
     /// Tile (or strip) size; strips are tiles as wide as the image.
     pub tile: [u32; 2],
     /// Each tile's (offset, length).
@@ -54,6 +51,43 @@ pub(crate) struct DngPlan {
     pub curve: Vec<u16>,
     /// OpcodeList1 and OpcodeList2's opcodes applied here.
     pub opcodes: [Vec<Opcode>; 2],
+    /// The image's transparency mask (DNG 1.4's TransparencyMask), when it
+    /// has one this reader can read: one sample a pixel, the image's size.
+    pub mask: Option<Box<DngPlan>>,
+}
+
+/// Where a DNG keeps DNGPrivateData (50740) and any out-of-line maker-note
+/// look values beyond the TIFF directories' short values, for partial header
+/// reads.
+///
+/// Only requests `DNGPrivateData` for makes whose embedded private records
+/// [`open`] actually inspects (Pentax/Ricoh, Nikon, Fujifilm), so other DNGs
+/// with large private payloads (such as Lumia 950 XL's 1.8 MiB record) still
+/// read in pieces.
+pub(crate) fn header_parts(bytes: &[u8], t: &TiffFile) -> Vec<(u64, u64)> {
+    let mut parts = Vec::new();
+    let Some(ifd0) = t.ifds.first() else {
+        return parts;
+    };
+    let Some(entry) = ifd0.entries.get(&50740) else {
+        return parts;
+    };
+    let raw_make = t.text_upto(ifd0, 271, NAME_MAX).unwrap_or_default();
+    let make = crate::names::make(&raw_make);
+    if !matches!(make.as_str(), "Pentax" | "Ricoh" | "Nikon" | "Fujifilm") {
+        return parts;
+    }
+    if let Some(range) = t.entry_range(entry) {
+        parts.push(range);
+    }
+    parts.extend(crate::vendor::pentax::dng_header_parts(t));
+    if let Some(at) = t.offset_of(entry) {
+        parts.extend(crate::vendor::nikon::dng_header_parts(
+            bytes,
+            t.base.saturating_add(at),
+        ));
+    }
+    parts
 }
 
 /// Reads a DNG's header facts. `t` is the parsed TIFF.
@@ -97,13 +131,6 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
     let compression = t.int(ifd, 259).unwrap_or(1);
     let sample_format = t.int(ifd, 339).unwrap_or(1);
     let predictor = t.int(ifd, 317).unwrap_or(1);
-    // Adobe's floating-point predictor is measured on mosaics only (HDRMerge's;
-    // `unpredict_float`), not on pixels of three samples.
-    if linear && sample_format == 3 && predictor != 1 {
-        return Err(Error::Unsupported(
-            "DNG linear raw of predicted floating-point samples".into(),
-        ));
-    }
     // RowInterleaveFactor and ColumnInterleaveFactor (DNG 1.7) store rows or
     // columns apart, which no reader here undoes.
     if [50975, 52547]
@@ -119,6 +146,7 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
         (1, 1) => Variant::DngUncompressed,
         (7, 1) => Variant::DngLosslessJpeg,
         (8, _) => Variant::DngDeflate,
+        (LOSSY_JPEG, 1) => Variant::DngLossyJpeg,
         (1, 3) => Variant::DngUncompressedFloat,
         (9, _) => Variant::DngVc5,
         (JPEG_XL, 1 | 3) => Variant::DngJpegXl,
@@ -247,7 +275,7 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
             .filter(|m| m.len() == 9 && m.iter().all(|v| v.is_finite()))
     };
     // Or AsShotWhiteXY: the white's camera neutral through the calibrations
-    // at its colour temperature (`as_shot_neutral`).
+    // at its color temperature (`as_shot_neutral`).
     if !t.ifds[0].has(50728)
         && let Some(xy) = t
             .reals(ifd0, 50729, 2)
@@ -293,6 +321,7 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
     super::tiff_exif::read(&t, &mut info);
     if let Some(notes) = crate::vendor::pentax::dng_notes(&t) {
         info.lens_id = notes.lens_id;
+        info.camera_look = notes.image_tone;
         // The note's ISO code only without an EXIF ISO speed, as for PEFs.
         if let Some(iso) = notes.iso.filter(|_| info.iso <= 0.) {
             info.iso = iso;
@@ -305,15 +334,19 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
         let model = crate::names::model("Nikon", &info.make, &info.model);
         if let Some(notes) = crate::vendor::nikon::read_dng(bytes, at, &model) {
             info.lens_id = notes.lens_id;
+            info.lens_info = notes.lens_info;
+            info.camera_look = notes.picture_control;
         }
-        // Fujifilm's: the maker note's dynamic range, and the RAF header's
-        // exposure bias Adobe DNG Converter keeps.
+        // Fujifilm's: the maker note's dynamic range and film simulation, and
+        // the RAF header's exposure bias Adobe DNG Converter keeps.
         use crate::vendor::fujifilm as fuji;
-        if let Some(dr) = adobe_record(private, *b"MakN")
-            .and_then(|n| n.get(6..))
-            .and_then(fuji::dynamic_range)
-        {
-            info.fuji_dynamic_range = dr;
+        if let Some(makn) = adobe_record(private, *b"MakN").and_then(|n| n.get(6..)) {
+            if let Some(dr) = fuji::dynamic_range(makn) {
+                info.fuji_dynamic_range = dr;
+            }
+            if info.camera_look.is_none() {
+                info.camera_look = fuji::film_simulation(makn);
+            }
         }
         if let Some(shift) = adobe_record(private, *b"RAF ")
             .and_then(fuji::dng_directory)
@@ -323,6 +356,15 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
         }
     }
     info.previews = t.previews();
+    // Google's HDR+ (Pixel phones, and Google Camera ports on other phones)
+    // embeds a bare JFIF preview: no EXIF, no ICC profile, no
+    // PreviewColorSpace. Fitted to Pixel 4 XL, 7 Pro and 8 Pro photos as sRGB
+    // and as Display P3, sRGB matched the render better on each.
+    if t.text_upto(ifd0, 305, NAME_MAX)
+        .is_some_and(|s| s.starts_with("HDR+ "))
+    {
+        info.preview_space = Some(crate::PreviewSpace::Srgb);
+    }
     // A preview that is not baseline JPEG: uncompressed, or a lossless
     // JPEG thumbnail with data (Yuneec's; Kandao's have none).
     info.uncompressed_preview = t.has_uncompressed_thumbnail()
@@ -346,33 +388,10 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
             .map(|v| if v.is_finite() { v } else { 0. })
             .collect()
     };
-    let mut black = reals(50714, 16 * 16 * 4);
-    let mut black_delta_h = reals(50715, width as usize);
-    let mut black_delta_v = reals(50716, height as usize);
-    let mut white = t.ints(ifd, 50717, samples as usize).unwrap_or_default();
-    // Floating-point mosaics' levels are on the integer scale of the files
-    // measured, and their samples' integer parts are kept. Linear raw's
-    // floats (an HDR merge's, under a WhiteLevel of 32768; 1.0 by default)
-    // are scaled to 16 bits under their white, with their levels, so samples
-    // below 1 keep their precision.
-    let float_scale = (linear && sample_format == 3).then(|| {
-        let top = white.iter().copied().max().unwrap_or(1).max(1);
-        let k = f64::from(LINEAR_WHITE) / f64::from(top);
-        white = (0..samples as usize)
-            .map(|s| {
-                let w = white.get(s).or(white.last()).copied().unwrap_or(1);
-                (f64::from(w) * k).round() as u32
-            })
-            .collect();
-        for v in black
-            .iter_mut()
-            .chain(&mut black_delta_h)
-            .chain(&mut black_delta_v)
-        {
-            *v *= k;
-        }
-        k
-    });
+    let black = reals(50714, 16 * 16 * 4);
+    let black_delta_h = reals(50715, width as usize);
+    let black_delta_v = reals(50716, height as usize);
+    let white = t.ints(ifd, 50717, samples as usize).unwrap_or_default();
     info.plan = Plan::Dng(DngPlan {
         black_dim,
         black,
@@ -386,14 +405,79 @@ pub(crate) fn open(bytes: &[u8], t: TiffFile) -> Result<RawInfo> {
         compression,
         sample_format,
         predictor,
-        float_scale,
         tile,
         tiles,
         little: t.little(),
         curve,
         opcodes: [list(&t, ifd, 51008), list(&t, ifd, 51009)],
+        mask: mask(&t, width, height).map(Box::new),
     });
     Ok(info)
+}
+
+/// The plan of the transparency mask over a `width` × `height` raw image:
+/// the directory of NewSubFileType bit 2 (transparency) and
+/// PhotometricInterpretation 4, of one 8- or 16-bit integer sample a pixel at
+/// the image's size (DNG 1.4), stored in a way the image's decoders read.
+/// Lightroom writes one for a panorama whose stitched area leaves empty
+/// corners. `None` when there is none, or one this reader can't use: the
+/// image then opens as it always has.
+fn mask(t: &TiffFile, width: u32, height: u32) -> Option<DngPlan> {
+    // The first that fits: a preview's mask (NewSubFileType 5) may come
+    // before the raw image's.
+    let ifd = t.ifds.iter().find(|ifd| {
+        t.int(ifd, 254).unwrap_or(0) & 5 == 4
+            && t.int(ifd, 262) == Some(4)
+            && t.int(ifd, 256) == Some(width)
+            && t.int(ifd, 257) == Some(height)
+            && t.int(ifd, 277).unwrap_or(1) == 1
+            && matches!(t.int(ifd, 258).unwrap_or(1), 8 | 16)
+            && t.int(ifd, 339).unwrap_or(1) == 1
+            // No prediction, or horizontal differences: what `read_tiles`
+            // undoes for integers.
+            && matches!(t.int(ifd, 317).unwrap_or(1), 1 | 2)
+            && matches!(t.int(ifd, 259).unwrap_or(1), 1 | 7 | 8 | JPEG_XL)
+    })?;
+    let bps = t.int(ifd, 258).unwrap_or(1);
+    let compression = t.int(ifd, 259).unwrap_or(1);
+    let (tile, tiles) = layout(t, ifd, width, height, 1).ok()?;
+    Some(DngPlan {
+        samples: 1,
+        width,
+        height,
+        bps,
+        compression,
+        sample_format: 1,
+        predictor: t.int(ifd, 317).unwrap_or(1),
+        tile,
+        tiles,
+        little: t.little(),
+        ..DngPlan::default()
+    })
+}
+
+/// How much of each stored pixel the image covers, 0 (none: transparent) to
+/// 255 (all), row by row at the stored size, from the DNG's transparency
+/// mask; `None` when it has none (see [`mask`]).
+pub(crate) fn transparency(
+    plan: &DngPlan,
+    bytes: &[u8],
+    cancel: Cancel<'_>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(mask) = &plan.mask else {
+        return Ok(None);
+    };
+    // `mask` takes only integer masks.
+    let Stored::Int(values) = read_tiles(mask, bytes, cancel)? else {
+        return Ok(None);
+    };
+    let top = f32::from(((1u32 << mask.bps) - 1) as u16);
+    Ok(Some(
+        values
+            .into_iter()
+            .map(|v| (f32::from(v) / top * 255.).round() as u8)
+            .collect(),
+    ))
 }
 
 /// The data of record `name` in Adobe's DNGPrivateData ("Adobe\0", then
@@ -413,7 +497,7 @@ fn adobe_record(private: &[u8], name: [u8; 4]) -> Option<&[u8]> {
     None
 }
 
-/// The colour temperature of an Exif LightSource code a calibration names
+/// The color temperature of an Exif LightSource code a calibration names
 /// (Exif 2.3's illuminants: CIE standard illuminants A, B, C, D50–D75 and ISO
 /// studio tungsten at their correlated temperatures, the others at the
 /// middle of their ranges); `None` for unknown and other light.
@@ -442,7 +526,7 @@ fn illuminant_temperature(code: u32) -> Option<f64> {
 
 /// The weight of the first of two calibrations of `illuminants` at a white of
 /// `temperature`, as the DNG Specification's "Mapping Camera Color Space to
-/// CIE XYZ Space" interpolates them: by inverse colour temperature between
+/// CIE XYZ Space" interpolates them: by inverse color temperature between
 /// them, the nearer one's beyond them; the first with an illuminant of
 /// unknown temperature.
 fn calibration_weight(illuminants: [Option<u32>; 2], temperature: f64) -> f64 {
@@ -464,9 +548,9 @@ fn mix(values: &[Option<Vec<f64>>; 2], g: f64) -> Option<Vec<f64>> {
     }
 }
 
-/// Whether the only colour matrix is of a tungsten calibration (Standard
+/// Whether the only color matrix is of a tungsten calibration (Standard
 /// Light A, tungsten, ISO studio tungsten): the D65 matrix is then that one,
-/// its colour hardly a daylight photo's.
+/// its color hardly a daylight photo's.
 fn tungsten_only(matrices: &[Option<Vec<f64>>; 2], illuminants: [Option<u32>; 2]) -> bool {
     let only = match matrices {
         [Some(_), None] => illuminants[0],
@@ -489,7 +573,7 @@ fn d65_matrix(
     }))
 }
 
-/// A DNG's colour calibration: ColorMatrix1 and 2, CameraCalibration1 and 2,
+/// A DNG's color calibration: ColorMatrix1 and 2, CameraCalibration1 and 2,
 /// AnalogBalance and the CalibrationIlluminants.
 struct Calibration {
     matrices: [Option<Vec<f64>>; 2],
@@ -502,7 +586,7 @@ impl Calibration {
     /// The camera neutral of the white of chromaticity `xy` (DNG
     /// Specification, "Mapping Camera Color Space to CIE XYZ Space"):
     /// AnalogBalance × CameraCalibration × ColorMatrix, both interpolated at
-    /// the white's correlated colour temperature, times its XYZ.
+    /// the white's correlated color temperature, times its XYZ.
     fn as_shot_neutral(&self, [x, y]: [f64; 2]) -> Option<[f64; 3]> {
         let g = calibration_weight(self.illuminants, crate::color::temperature([x, y])?);
         let cm = mix(&self.matrices, g)?;
@@ -535,10 +619,10 @@ fn list(t: &TiffFile, ifd: &Ifd, tag: u16) -> Vec<Opcode> {
         .collect()
 }
 
-/// The tile size and every tile's offset and length; strips as tiles.
 /// Each tile's (offset, length) in the file.
 type Tiles = Vec<(u64, u64)>;
 
+/// The tile size and every tile's offset and length; strips as tiles.
 fn layout(
     t: &TiffFile,
     ifd: &Ifd,
@@ -589,7 +673,7 @@ fn layout(
     Ok(([width, rows], tiles))
 }
 
-/// The colour filter over the raw image from CFARepeatPatternDim, CFAPattern
+/// The color filter over the raw image from CFARepeatPatternDim, CFAPattern
 /// and CFAPlaneColor, from the active area's top-left corner (the visible
 /// area's). The green sharing a row with blue is the second green (3).
 fn cfa(t: &TiffFile, ifd: &Ifd) -> Result<Cfa> {
@@ -611,28 +695,24 @@ fn cfa(t: &TiffFile, ifd: &Ifd) -> Result<Cfa> {
             .get(usize::from(p))
             .ok_or_else(|| corrupt("DNG CFA plane"))?;
         if c > 2 {
-            return Err(Error::Unsupported("DNG with a four-colour CFA".into()));
+            return Err(Error::Unsupported("DNG with a four-color CFA".into()));
         }
         colors.push(c);
     }
     Ok(crate::info::second_green(Cfa { rows, cols, colors }))
 }
 
-/// Decodes the raw image: every tile into the full stored image, then the
-/// linearization table.
-pub(crate) fn decode(
-    info: &RawInfo,
-    plan: &DngPlan,
-    bytes: &[u8],
-    cancel: &AtomicBool,
-) -> Result<Sensor> {
-    let (width, height) = (plan.width as usize, plan.height as usize);
-    let spp = plan.samples as usize;
-    let mut data = vec![0u16; crate::io::samples(plan.width, plan.height, plan.samples)?];
-    let [tw, th] = [plan.tile[0] as usize, plan.tile[1] as usize];
-    // A tile row's samples, and the image's.
-    let (tile_row, image_row) = (tw * spp, width * spp);
-    let across = width.div_ceil(tw);
+/// The stored samples of an image: whole numbers, or floating point
+/// (SampleFormat 3) kept as the file stores them.
+enum Stored {
+    Int(Vec<u16>),
+    Float(Vec<f32>),
+}
+
+/// The stored samples of the image (or mask) `plan` describes, row by row,
+/// `samples` a pixel: its tiles or strips decoded and put in place, before
+/// any opcode, table or level.
+fn read_tiles(plan: &DngPlan, bytes: &[u8], cancel: Cancel<'_>) -> Result<Stored> {
     let file = Bytes::new(
         bytes,
         if plan.little {
@@ -641,128 +721,214 @@ pub(crate) fn decode(
             Order::Big
         },
     );
-    let mut decoded = Vec::new();
-    let tiles = if plan.compression == JPEG_XL {
-        jpeg_xl(plan, &file, &mut data, cancel)?;
-        0
-    } else {
-        across * height.div_ceil(th)
-    };
-    for (i, &(offset, len)) in plan.tiles.iter().enumerate().take(tiles) {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(Error::Cancelled);
+    if plan.sample_format == 3 {
+        let jxl = |v: f32| if v.is_nan() { 0. } else { v };
+        return place(plan, &file, cancel, jxl, |tile, decoded| {
+            float_tile(plan, tile, decoded)
+        })
+        .map(Stored::Float);
+    }
+    let jxl = |v: f32| {
+        if v.is_nan() {
+            0
+        } else {
+            v.round().clamp(0., 65535.) as u16
         }
-        let (tx, ty) = ((i % across) * tw, (i / across) * th);
-        let tile = file.slice(offset, len)?;
-        // The tile's samples in raster order, `tile_row` per row.
-        let float = plan.sample_format == 3;
-        let samples: &[u16] = match plan.compression {
-            1 if float => {
-                floats(tile, plan, tile_row * th, plan.little, &mut decoded)?;
-                &decoded
+    };
+    let tile_row = plan.tile[0] as usize * plan.samples as usize;
+    place(plan, &file, cancel, jxl, |tile, decoded| {
+        int_tile(plan, tile, tile_row, cancel, decoded)
+    })
+    .map(Stored::Int)
+}
+
+/// The image `plan` describes, of `T` samples: each tile decoded by `tile`
+/// (its samples in raster order, a tile row's apart) and put in place; JPEG XL
+/// tiles are decoded here, their samples converted by `jxl`. The rows of
+/// tiles are decoded side by side (one at a time for tiles over
+/// [`PARALLEL_TILE_SAMPLES`], as JPEG XL's are): a merged DNG's hundreds of
+/// Deflate tiles took seconds one after another.
+fn place<T: Copy + Default + Send>(
+    plan: &DngPlan,
+    file: &Bytes,
+    cancel: Cancel<'_>,
+    jxl: impl Fn(f32) -> T + Sync,
+    tile: impl Fn(&[u8], &mut Vec<T>) -> Result<()> + Sync,
+) -> Result<Vec<T>> {
+    let (width, height) = (plan.width as usize, plan.height as usize);
+    let spp = plan.samples as usize;
+    let mut data = vec![T::default(); crate::io::samples(plan.width, plan.height, plan.samples)?];
+    let [tw, th] = [plan.tile[0] as usize, plan.tile[1] as usize];
+    // A tile row's samples, and the image's.
+    let (tile_row, image_row) = (tw * spp, width * spp);
+    let across = width.div_ceil(tw);
+    if plan.compression == JPEG_XL {
+        jpeg_xl(plan, file, &mut data, jxl, cancel)?;
+        return Ok(data);
+    }
+    // A row of tiles fills `th` rows of the image, which no other row of
+    // tiles touches; the last may be cut short by the image's height.
+    let band = |decoded: &mut Vec<T>, (row, out): (usize, &mut [T])| {
+        for column in 0..across {
+            let Some(&(offset, len)) = plan.tiles.get(row * across + column) else {
+                break;
+            };
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
             }
-            1 => {
-                unpack(tile, plan.bps, tile_row, th, plan.little, &mut decoded)?;
-                &decoded
+            tile(file.slice(offset, len)?, decoded)?;
+            let tx = column * tw;
+            for (k, &v) in decoded.iter().enumerate() {
+                let (y, x) = (k / tile_row, tx * spp + k % tile_row);
+                if y >= th {
+                    break;
+                }
+                if row * th + y < height && x < image_row {
+                    out[y * image_row + x] = v;
+                }
             }
-            8 => {
-                let bytes_per = (plan.bps as usize).div_ceil(8);
-                let limit = tile_row * th * bytes_per;
-                let mut bytes =
-                    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(tile, limit)
-                        .map_err(|_| corrupt("DNG Deflate tile"))?;
-                bytes.resize(limit, 0);
-                if float && plan.predictor != 1 {
-                    // The predictor leaves big-endian samples.
-                    unpredict_float(&mut bytes, tw, bytes_per, plan.predictor)?;
-                    floats(&bytes, plan, tw * th, false, &mut decoded)?;
-                } else if float {
-                    floats(&bytes, plan, tile_row * th, plan.little, &mut decoded)?;
-                } else {
-                    unpack(&bytes, plan.bps, tile_row, th, plan.little, &mut decoded)?;
-                    if plan.predictor == 2 {
-                        // Differences of the pixel before's same sample,
-                        // wrapping at the samples' precision.
-                        let mask = ((1u32 << plan.bps.clamp(1, 16)) - 1) as u16;
-                        for row in decoded.chunks_mut(tile_row) {
-                            for i in spp..row.len() {
-                                row[i] = row[i].wrapping_add(row[i - spp]) & mask;
-                            }
-                        }
+        }
+        Ok(())
+    };
+    let rows = (th * image_row).max(1);
+    if tw * th * spp > PARALLEL_TILE_SAMPLES {
+        let mut decoded = Vec::new();
+        data.chunks_mut(rows)
+            .enumerate()
+            .try_for_each(|b| band(&mut decoded, b))?;
+    } else {
+        data.par_chunks_mut(rows)
+            .enumerate()
+            .try_for_each_init(Vec::new, band)?;
+    }
+    Ok(data)
+}
+
+/// A tile of whole-number samples, `tile_row` a row, in raster order.
+fn int_tile(
+    plan: &DngPlan,
+    tile: &[u8],
+    tile_row: usize,
+    cancel: Cancel<'_>,
+    decoded: &mut Vec<u16>,
+) -> Result<()> {
+    let (th, spp) = (plan.tile[1] as usize, plan.samples as usize);
+    match plan.compression {
+        1 => unpack(tile, plan.bps, tile_row, th, plan.little, decoded)?,
+        8 => {
+            let bytes_per = (plan.bps as usize).div_ceil(8);
+            let mut bytes = inflate(tile, tile_row * th * bytes_per)?;
+            bytes.resize(tile_row * th * bytes_per, 0);
+            unpack(&bytes, plan.bps, tile_row, th, plan.little, decoded)?;
+            if plan.predictor == 2 {
+                // Differences of the pixel before's same sample,
+                // wrapping at the samples' precision.
+                let mask = ((1u32 << plan.bps.clamp(1, 16)) - 1) as u16;
+                for row in decoded.chunks_mut(tile_row) {
+                    for i in spp..row.len() {
+                        row[i] = row[i].wrapping_add(row[i - spp]) & mask;
                     }
                 }
-                &decoded
-            }
-            // Lossless JPEG; some writers (Blackmagic) store DCT JPEG under
-            // the same code.
-            7 if dct::is_dct(tile) => {
-                dct::decode_into(tile, cancel, &mut decoded)?;
-                &decoded
-            }
-            7 => {
-                ljpeg::decode_into(&ljpeg::header(tile)?, tile, cancel, &mut decoded)?;
-                &decoded
-            }
-            c => return Err(Error::Unsupported(format!("DNG compression {c}"))),
-        };
-        for (k, &v) in samples.iter().enumerate() {
-            let (y, x) = (ty + k / tile_row, tx * spp + k % tile_row);
-            if k / tile_row >= th {
-                break;
-            }
-            if y < height && x < image_row {
-                data[y * image_row + x] = v;
             }
         }
+        // Lossless JPEG; some writers (Blackmagic) store DCT JPEG under
+        // the same code.
+        7 if dct::is_dct(tile) => {
+            if dct::decode_into(tile, cancel, decoded)?.components != spp {
+                return Err(corrupt("DNG DCT JPEG tile samples"));
+            }
+        }
+        7 => {
+            ljpeg::decode_into(&ljpeg::header(tile)?, tile, cancel, decoded)?;
+        }
+        // DCT JPEG, a pixel's samples side by side. Its frame is as wide as
+        // the tile, as `place` lays the samples out, and no taller (a last
+        // strip may be shorter); checked before the frame is decoded, so
+        // that a header can't make one tile cost more than its size.
+        LOSSY_JPEG => {
+            let frame = dct::frame_size(tile).ok_or_else(|| corrupt("DNG lossy JPEG tile"))?;
+            if frame.components != spp
+                || frame.width * spp != tile_row
+                || frame.height > plan.tile[1] as usize
+            {
+                return Err(corrupt("DNG lossy JPEG tile size or samples"));
+            }
+            dct::decode_into(tile, cancel, decoded)?;
+        }
+        c => return Err(Error::Unsupported(format!("DNG compression {c}"))),
     }
-    // OpcodeList1 works on the stored image.
-    let mut stored = opcodes::Image {
-        data: &mut data,
-        stride: width,
-        origin: [0, 0],
-        width,
-        height,
-        planes: spp,
-    };
-    opcodes::apply(&plan.opcodes[0], &mut stored, cancel)?;
+    Ok(())
+}
+
+/// A tile of floating-point samples, in raster order.
+fn float_tile(plan: &DngPlan, tile: &[u8], decoded: &mut Vec<f32>) -> Result<()> {
+    let [tw, th] = [plan.tile[0] as usize, plan.tile[1] as usize];
+    let spp = plan.samples as usize;
+    let n = tw * th * spp;
+    match plan.compression {
+        1 => floats(tile, plan.bps, n, plan.little, decoded),
+        8 => {
+            let size = (plan.bps as usize).div_ceil(8);
+            let mut bytes = inflate(tile, n * size)?;
+            bytes.resize(n * size, 0);
+            if plan.predictor == 1 {
+                floats(&bytes, plan.bps, n, plan.little, decoded)
+            } else {
+                // The predictor leaves big-endian samples.
+                unpredict_float(&mut bytes, tw, spp, size, plan.predictor)?;
+                floats(&bytes, plan.bps, n, false, decoded)
+            }
+        }
+        c => Err(Error::Unsupported(format!(
+            "DNG of floating-point samples in compression {c}"
+        ))),
+    }
+}
+
+/// A Deflate (zlib) stream's bytes, at most `limit` of them.
+fn inflate(tile: &[u8], limit: usize) -> Result<Vec<u8>> {
+    miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(tile, limit)
+        .map_err(|_| corrupt("DNG Deflate tile"))
+}
+
+/// Decodes the raw image: every tile into the full stored image, then the
+/// linearization table and levels (see [`Sensor`]'s for which stay levels).
+pub(crate) fn decode(
+    info: &RawInfo,
+    plan: &DngPlan,
+    bytes: &[u8],
+    cancel: Cancel<'_>,
+) -> Result<Sensor> {
+    match read_tiles(plan, bytes, cancel)? {
+        Stored::Int(data) => decode_int(info, plan, data, cancel),
+        Stored::Float(data) => decode_float(info, plan, data, cancel),
+    }
+}
+
+/// Whole-number samples: levels the sensor data can keep stay its levels;
+/// other levels, and opcodes of OpcodeList2, make the samples linear
+/// reference values on a 16-bit scale.
+fn decode_int(
+    info: &RawInfo,
+    plan: &DngPlan,
+    mut data: Vec<u16>,
+    cancel: Cancel<'_>,
+) -> Result<Sensor> {
+    let spp = plan.samples as usize;
+    stored_opcodes(plan, &mut data, cancel)?;
     if !plan.curve.is_empty() {
         let last = plan.curve.len() - 1;
         for v in &mut data {
             *v = plan.curve[usize::from(*v).min(last)];
         }
     }
-    let [left, top] = info.margins;
-    let area = [left, top, info.width, info.height];
+    let area = visible_area(info);
     let whites = whites(plan);
     let rgb_black = rgb_black(plan, &whites);
     if !whole_levels(plan) || !plan.opcodes[1].is_empty() || (spp > 1 && rgb_black.is_none()) {
         linearize(&mut data, plan, area, &whites, cancel)?;
-        // OpcodeList2 works on the linear values of the active area.
-        let mut active = opcodes::Image {
-            data: &mut data,
-            stride: width,
-            origin: [left as usize, top as usize],
-            width: info.width as usize,
-            height: info.height as usize,
-            planes: spp,
-        };
-        opcodes::apply(&plan.opcodes[1], &mut active, cancel)?;
-        // The black pattern, applied, is zeros; linear raw has none.
-        let pattern = match plan.black_dim {
-            Some([rows, cols]) if spp == 1 => (rows, cols, vec![0; (rows * cols) as usize]),
-            _ => (0, 0, Vec::new()),
-        };
-        return Ok(Sensor {
-            width: plan.width,
-            height: plan.height,
-            channels: plan.samples,
-            data,
-            area,
-            black: [0; 4],
-            black_pattern: pattern,
-            white: LINEAR_WHITE,
-            linear_white: [0; 4],
-        });
+        linear_opcodes(info, plan, &mut data, cancel)?;
+        return Ok(linear_sensor(plan, area, data.into(), LINEAR_WHITE));
     }
     let (black, pattern) = match rgb_black {
         Some([r, g, b]) => ([r, g, b, g], (0, 0, Vec::new())),
@@ -772,7 +938,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: plan.samples,
-        data,
+        data: data.into(),
         area,
         black,
         black_pattern: pattern,
@@ -781,10 +947,97 @@ pub(crate) fn decode(
     })
 }
 
+/// Floating-point samples (HDR merges') are always made linear reference
+/// values, 0–1 under black 0 and white 1, in floating point: none of their
+/// precision below white is lost, however many stops it spans. A
+/// LinearizationTable maps 16-bit stored values, so it does not apply to
+/// them.
+fn decode_float(
+    info: &RawInfo,
+    plan: &DngPlan,
+    mut data: Vec<f32>,
+    cancel: Cancel<'_>,
+) -> Result<Sensor> {
+    stored_opcodes(plan, &mut data, cancel)?;
+    let area = visible_area(info);
+    linearize(&mut data, plan, area, &whites(plan), cancel)?;
+    linear_opcodes(info, plan, &mut data, cancel)?;
+    Ok(linear_sensor(plan, area, SensorData::F32(data), 1))
+}
+
+/// The visible area development reads: left, top, width, height.
+fn visible_area(info: &RawInfo) -> [u32; 4] {
+    let [left, top] = info.margins;
+    [left, top, info.width, info.height]
+}
+
+/// OpcodeList1, which works on the stored image.
+fn stored_opcodes<T: opcodes::Sample>(
+    plan: &DngPlan,
+    data: &mut [T],
+    cancel: Cancel<'_>,
+) -> Result<()> {
+    let mut stored = opcodes::Image {
+        data,
+        stride: plan.width as usize,
+        origin: [0, 0],
+        width: plan.width as usize,
+        height: plan.height as usize,
+        planes: plan.samples as usize,
+        linear: false,
+    };
+    opcodes::apply(&plan.opcodes[0], &mut stored, cancel)
+}
+
+/// OpcodeList2, which works on the linear values of the active area.
+fn linear_opcodes<T: opcodes::Sample>(
+    info: &RawInfo,
+    plan: &DngPlan,
+    data: &mut [T],
+    cancel: Cancel<'_>,
+) -> Result<()> {
+    let [left, top] = info.margins;
+    let mut active = opcodes::Image {
+        data,
+        stride: plan.width as usize,
+        origin: [left as usize, top as usize],
+        width: info.width as usize,
+        height: info.height as usize,
+        planes: plan.samples as usize,
+        linear: true,
+    };
+    opcodes::apply(&plan.opcodes[1], &mut active, cancel)
+}
+
+/// Sensor data of linear reference values: black 0 and white `white`. The
+/// black pattern, applied, is zeros; linear raw has none.
+fn linear_sensor(plan: &DngPlan, area: [u32; 4], data: SensorData, white: u32) -> Sensor {
+    let pattern = match plan.black_dim {
+        Some([rows, cols]) if plan.samples == 1 => (rows, cols, vec![0; (rows * cols) as usize]),
+        _ => (0, 0, Vec::new()),
+    };
+    Sensor {
+        width: plan.width,
+        height: plan.height,
+        channels: plan.samples,
+        data,
+        area,
+        black: [0; 4],
+        black_pattern: pattern,
+        white,
+        linear_white: [0; 4],
+    }
+}
+
 /// Each sample's WhiteLevel: the file's (its last value for samples it
-/// gives none), else the bit depth's largest value.
+/// gives none), else the bit depth's largest value, or 1.0 for floating-point
+/// samples (DNG Specification 1.7, WhiteLevel).
 fn whites(plan: &DngPlan) -> Vec<u32> {
-    let depth = ((1u64 << plan.bps.min(16)) - 1) as u32;
+    let depth = if plan.sample_format == 3 {
+        1
+    } else {
+        ((1u64 << plan.bps.min(16)) - 1) as u32
+    };
     (0..plan.samples.max(1) as usize)
         .map(|s| {
             plan.white
@@ -841,14 +1094,15 @@ fn whole_levels(plan: &DngPlan) -> bool {
 /// per sample of a pixel) plus its column's BlackLevelDeltaH and its row's
 /// BlackLevelDeltaV, is subtracted, and the result scaled by 1 /
 /// (the sample's WhiteLevel − its largest black), clipped to 0–1 and stored
-/// as 0–65535. `area` is the active area (left, top, width, height); the
+/// as 0–65535 (whole-number samples) or kept as 0–1 (floating-point ones;
+/// [`Linear`]). `area` is the active area (left, top, width, height); the
 /// deltas are zero outside it.
-fn linearize(
-    data: &mut [u16],
+fn linearize<T: Linear>(
+    data: &mut [T],
     plan: &DngPlan,
     area: [u32; 4],
     whites: &[u32],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     let spp = whites.len();
     let [rows, cols] = plan.black_dim.unwrap_or([1, 1]).map(|v| v as usize);
@@ -867,12 +1121,12 @@ fn linearize(
         if range.is_nan() || range <= 0. {
             return Err(corrupt("DNG white level below its black level"));
         }
-        scale.push(f64::from(LINEAR_WHITE) / range);
+        scale.push(T::WHITE / range);
     }
     let [left, top, w, h] = area.map(|v| v as usize);
     let width = plan.width as usize;
     for (y, row) in data.chunks_mut(width * spp).enumerate() {
-        if y % 64 == 0 && cancel.load(Ordering::Relaxed) {
+        if y % 64 == 0 && cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
         let inside = |i: usize, start: usize, len: usize| i >= start && i < start + len;
@@ -891,19 +1145,52 @@ fn linearize(
             let at = (x + cols - left % cols) % cols * spp;
             for (s, v) in pixel.iter_mut().enumerate() {
                 let black = pattern_row[at + s] + dh + dv;
-                let linear = (f64::from(*v) - black) * scale[s];
-                *v = linear.round().clamp(0., f64::from(LINEAR_WHITE)) as u16;
+                *v = T::linear((v.value() - black) * scale[s]);
             }
         }
     }
     Ok(())
 }
 
-/// `n` floating-point samples of the plan's bits (IEEE half and single
-/// precision; DNG's 24-bit format: sign, 7-bit exponent biased by 63, 16-bit
-/// mantissa), in the given byte order, as levels (`to_level`).
-fn floats(data: &[u8], plan: &DngPlan, n: usize, little: bool, out: &mut Vec<u16>) -> Result<()> {
-    let bps = plan.bps;
+/// A sample [`linearize`] maps to a linear reference value.
+trait Linear: Copy {
+    /// White as a linear value.
+    const WHITE: f64;
+    /// The stored sample.
+    fn value(self) -> f64;
+    /// A linear value (0–`WHITE` in range) as a sample, clipped to the range.
+    fn linear(v: f64) -> Self;
+}
+
+impl Linear for u16 {
+    const WHITE: f64 = LINEAR_WHITE as f64;
+    fn value(self) -> f64 {
+        f64::from(self)
+    }
+    fn linear(v: f64) -> Self {
+        v.round().clamp(0., Self::WHITE) as u16
+    }
+}
+
+impl Linear for f32 {
+    const WHITE: f64 = 1.;
+    fn value(self) -> f64 {
+        f64::from(self)
+    }
+    fn linear(v: f64) -> Self {
+        // NaN (an infinite sample less an infinite black) is 0.
+        if v.is_nan() {
+            0.
+        } else {
+            v.clamp(0., 1.) as f32
+        }
+    }
+}
+
+/// `n` floating-point samples of `bps` bits (IEEE half and single precision;
+/// DNG's 24-bit format: sign, 7-bit exponent biased by 63, 16-bit mantissa),
+/// in the given byte order; NaN is 0. Missing ones are 0.
+fn floats(data: &[u8], bps: u32, n: usize, little: bool, out: &mut Vec<f32>) -> Result<()> {
     let size = match bps {
         16 | 24 | 32 => bps as usize / 8,
         _ => return Err(Error::Unsupported(format!("DNG with {bps}-bit floats"))),
@@ -921,22 +1208,14 @@ fn floats(data: &[u8], plan: &DngPlan, n: usize, little: bool, out: &mut Vec<u16
             3 => fp24([b[0], b[1], b[2]]),
             _ => f32::from_be_bytes(b),
         };
-        out.push(to_level(v, plan.float_scale));
+        out.push(if v.is_nan() { 0. } else { v });
     }
-    out.resize(n, 0);
+    out.resize(n, 0.);
     Ok(())
 }
 
-/// A float as a whole-number level: times `scale`, rounded (linear raw's),
-/// else its integer part, as LibRaw's reading of floating-point mosaics has
-/// it (our measurement).
-fn to_level(v: f32, scale: Option<f64>) -> u16 {
-    match scale {
-        _ if v.is_nan() => 0,
-        Some(k) => (f64::from(v) * k).round().clamp(0., 65535.) as u16,
-        None => v.clamp(0., 65535.) as u16,
-    }
-}
+/// DNG 1.4's compression code for lossy JPEG.
+const LOSSY_JPEG: u32 = 34892;
 
 /// DNG 1.7's compression code for JPEG XL.
 const JPEG_XL: u32 = 52546;
@@ -947,17 +1226,22 @@ const PARALLEL_TILE_SAMPLES: usize = 4 << 20;
 
 /// Decodes JPEG XL tiles into `data`, the stored image: each row of tiles
 /// in parallel (one at a time for tiles over `PARALLEL_TILE_SAMPLES`), a
-/// tile at a time. Integer samples are rounded to levels; floating-point
-/// ones become levels as other floats do (`to_level`).
-fn jpeg_xl(plan: &DngPlan, file: &Bytes, data: &mut [u16], cancel: &AtomicBool) -> Result<()> {
+/// tile at a time, each sample converted by `sample` (integers rounded to
+/// levels, floats kept).
+fn jpeg_xl<T: Copy + Send>(
+    plan: &DngPlan,
+    file: &Bytes,
+    data: &mut [T],
+    sample: impl Fn(f32) -> T + Sync,
+    cancel: Cancel<'_>,
+) -> Result<()> {
     let (width, spp) = (plan.width as usize, plan.samples as usize);
     let [tw, th] = [plan.tile[0] as usize, plan.tile[1] as usize];
     let across = width.div_ceil(tw);
-    let float = plan.sample_format == 3;
-    let band = |(row, band): (usize, &mut [u16])| {
+    let band = |(row, band): (usize, &mut [T])| {
         let rows = band.len() / (width * spp);
         for col in 0..across {
-            if cancel.load(Ordering::Relaxed) {
+            if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
             let &(offset, len) = plan
@@ -975,13 +1259,7 @@ fn jpeg_xl(plan: &DngPlan, file: &Bytes, data: &mut [u16], cancel: &AtomicBool) 
             {
                 let dst = &mut band[(y * width + x0) * spp..][..w * spp];
                 for (d, &v) in dst.iter_mut().zip(src) {
-                    *d = if float {
-                        to_level(v, plan.float_scale)
-                    } else if v.is_nan() {
-                        0
-                    } else {
-                        v.round().clamp(0., 65535.) as u16
-                    };
+                    *d = sample(v);
                 }
             }
         }
@@ -1031,30 +1309,39 @@ fn fp24(b: [u8; 3]) -> f32 {
     }
 }
 
-/// Undoes Adobe's floating-point predictor (TIFF Technical Note 3) on rows
-/// of `width` samples of `size` bytes: each row's bytes are differences of
-/// the byte `factor` positions before, and hold the samples' bytes as planes,
-/// most significant first; the result is big-endian samples. DNG names
-/// predictors 34894–34896 for factors 1, 2 and 4; the mosaics of the only
-/// writer of 34894 in our files (HDRMerge) decode, as LibRaw decodes them,
-/// with differences two bytes apart, the same colour's in a Bayer row.
-fn unpredict_float(bytes: &mut [u8], width: usize, size: usize, predictor: u32) -> Result<()> {
+/// Undoes Adobe's floating-point predictor (TIFF Technical Note 3, and
+/// DNG's 34894 and 34895) on rows of `width` pixels of `spp` samples of `size`
+/// bytes: each row's bytes are differences of the byte `spp × factor`
+/// positions before, and hold the samples' bytes as planes, most significant
+/// first; the result is big-endian samples. The factor is 1 for predictor 3,
+/// 2 for 34894 (FloatingPointX2: HDRMerge's mosaics, whose differences are
+/// two bytes apart, the same color's in a Bayer row) and 4 for 34895
+/// (FloatingPointX4).
+fn unpredict_float(
+    bytes: &mut [u8],
+    width: usize,
+    spp: usize,
+    size: usize,
+    predictor: u32,
+) -> Result<()> {
     let factor = match predictor {
-        34894 | 34895 => 2,
-        34896 => 4,
+        3 => 1,
+        34894 => 2,
+        34895 => 4,
         1 => return Ok(()),
         p => return Err(Error::Unsupported(format!("DNG predictor {p}"))),
-    };
-    let row = width * size;
+    } * spp;
+    let samples = width * spp;
+    let row = samples * size;
     let mut plane = vec![0u8; row];
     for r in bytes.chunks_exact_mut(row) {
         for i in factor..row {
             r[i] = r[i].wrapping_add(r[i - factor]);
         }
         plane.copy_from_slice(r);
-        for x in 0..width {
+        for x in 0..samples {
             for k in 0..size {
-                r[x * size + k] = plane[k * width + x];
+                r[x * size + k] = plane[k * samples + x];
             }
         }
     }
@@ -1096,7 +1383,7 @@ fn unpack(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::atomic::AtomicBool;
+    use rawmakase_cancel::Cancel;
 
     /// An IFD entry: tag, type, count and value bytes.
     type Entry = (u16, u16, u32, Vec<u8>);
@@ -1185,7 +1472,7 @@ pub(crate) mod tests {
 
     fn decode(f: &[u8]) -> crate::Sensor {
         let info = crate::open(f).unwrap();
-        crate::decode(&info, f, &AtomicBool::new(false)).unwrap()
+        crate::decode(&info, f, Cancel::NEVER).unwrap()
     }
 
     /// A fractional BlackLevel (Google's phones, Sigma fp) is not truncated:
@@ -1202,7 +1489,7 @@ pub(crate) mod tests {
             ],
         );
         let s = decode(&with_samples(f, &[63, 64, 543, 1023, 1100]));
-        assert_eq!(s.data, [0, 17, 32742, 65535, 65535]);
+        assert_eq!(s.data.u16s(), [0, 17, 32742, 65535, 65535]);
         assert_eq!((s.black, s.white), ([0; 4], 65535));
         assert_eq!(s.black_pattern, (0, 0, vec![]));
     }
@@ -1232,7 +1519,7 @@ pub(crate) mod tests {
         // 13; row 1 each 5 more; the largest is 20 + 3 + 5 = 28, so
         // (528 − black) × 65535 / 1000.
         assert_eq!(
-            s.data,
+            s.data.u16s(),
             [33292, 33882, 33161, 33751, 32964, 33554, 32833, 33423]
         );
         assert_eq!((s.black, s.white), ([0; 4], 65535));
@@ -1284,7 +1571,7 @@ pub(crate) mod tests {
         let s = decode(&with_samples(f, &[0, 7, 7]));
         // Stored 0 → 3 (OpcodeList1) → 6 (the table); 7 → 14. As linear
         // values (white 14): 6 / 14, then 1.0 × 2 clipped, and 1.0.
-        assert_eq!(s.data, [28086, 65535, 65535]);
+        assert_eq!(s.data.u16s(), [28086, 65535, 65535]);
         assert_eq!((s.black, s.white), ([0; 4], 65535));
         // FixVignetteRadial in OpcodeList2 alone: the levels stay the file's.
         let mut vignette = doubles(&[1., 0., 0., 0., 0.]);
@@ -1292,11 +1579,11 @@ pub(crate) mod tests {
         let list2 = list(&[(3, 0, vignette)]);
         let f = dng(2, 1, &[(51009, 7, len(&list2), list2)]);
         let s = decode(&with_samples(f, &[100, 200]));
-        assert_eq!((s.data, s.white), (vec![100, 200], 65535));
+        assert_eq!((s.data.u16s(), s.white), (&[100, 200][..], 65535));
         assert_eq!(s.black_pattern, (0, 0, vec![]));
         // A list that does not parse is not applied.
         let f = dng(2, 1, &[(51008, 7, 6, list1[..6].to_vec())]);
-        assert_eq!(decode(&with_samples(f, &[0, 1])).data, [0, 1]);
+        assert_eq!(decode(&with_samples(f, &[0, 1])).data.u16s(), [0, 1]);
     }
 
     /// A linear raw DNG's entries: three samples a pixel, interleaved.
@@ -1321,9 +1608,39 @@ pub(crate) mod tests {
         let info = crate::open(&f).unwrap();
         assert!(info.cfa.is_none());
         let s = decode(&with_samples(f, &[1, 2, 3, 4, 5, 6]));
-        assert_eq!((s.channels, s.data), (3, vec![1, 2, 3, 4, 5, 6]));
+        assert_eq!((s.channels, s.data.u16s()), (3, &[1, 2, 3, 4, 5, 6][..]));
         assert_eq!((s.black, s.white), ([10, 20, 30, 20], 4095));
         assert_eq!(s.area, [0, 0, 2, 1]);
+    }
+
+    /// Lossy JPEG (compression 34892), as Adobe DNG Converter wrote lossy
+    /// DNGs before JPEG XL: linear raw in tiles of 8-bit DCT JPEG, YCbCr
+    /// under an Adobe marker, decoded to RGB samples under the file's white.
+    /// A tile whose JPEG frame is not the tile's size is refused.
+    #[test]
+    fn lossy_jpeg_linear_raw_decodes_to_rgb() {
+        use crate::codec::dct::tests::three_component_jpeg;
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut extra = linear_raw();
+        extra.extend([
+            (258, 3, 3, le16s(&[8, 8, 8])),
+            (50717, 3, 3, le16s(&[255, 255, 255])),
+        ]);
+        let jpeg = three_component_jpeg(Some(1), [0, 1, 2]);
+        let f = one_tile_dng([8, 8], [8, 8], 34892, &jpeg, &extra);
+        assert_eq!(
+            crate::open(&f).unwrap().variant,
+            crate::Variant::DngLossyJpeg
+        );
+        let s = decode(&f);
+        assert_eq!((s.channels, s.white), (3, 255));
+        assert_eq!(s.data.u16s(), [135, 129, 131].repeat(64));
+        // A frame narrower than its tile, or taller.
+        for (image, tile) in [([8, 8], [16, 8]), ([8, 4], [8, 4])] {
+            let f = one_tile_dng(image, tile, 34892, &jpeg, &extra);
+            let info = crate::open(&f).unwrap();
+            assert!(crate::decode(&info, &f, Cancel::NEVER).is_err());
+        }
     }
 
     /// A black pattern that differs by position (Samsung's 2 × 2 of three
@@ -1346,7 +1663,7 @@ pub(crate) mod tests {
         assert_eq!(s.channels, 3);
         // Red: (505 − 0) / 1000, (510 − 10) / 1000; green over 1000; blue
         // (1100 − 0) / 2000, (2100 − 100) / 2000.
-        assert_eq!(s.data, [33095, 32768, 36044, 32768, 65535, 65535]);
+        assert_eq!(s.data.u16s(), [33095, 32768, 36044, 32768, 65535, 65535]);
         assert_eq!((s.black, s.white), ([0; 4], 65535));
         assert_eq!(s.black_pattern, (0, 0, vec![]));
     }
@@ -1371,7 +1688,7 @@ pub(crate) mod tests {
         let f = dng(2, 1, &extra);
         let s = decode(&with_samples(f, &[100, 200, 300, 400, 500, 600]));
         // As linear values (white 1000): v × 65.535, blue doubled.
-        assert_eq!(s.data, [6554, 13107, 39322, 26214, 32768, 65535]);
+        assert_eq!(s.data.u16s(), [6554, 13107, 39322, 26214, 32768, 65535]);
     }
 
     /// Linear raw is in its writer's RGB, which only the file's ColorMatrix
@@ -1419,6 +1736,24 @@ pub(crate) mod tests {
         for m in &info.cam_mul[..3] {
             assert!((m - 1.).abs() < 1e-3, "{:?}", info.cam_mul);
         }
+    }
+
+    /// Google's HDR+ states no color space for its preview (issue 1211): it
+    /// is sRGB. Another writer that states none still states none.
+    #[test]
+    fn an_hdr_plus_preview_is_srgb() {
+        let software = |s: &str| {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            vec![(305, 2, v.len() as u32, v)]
+        };
+        let space = |entries: &[Entry]| crate::open(&dng(2, 2, entries)).unwrap().preview_space;
+        assert_eq!(
+            space(&software("HDR+ 1.0.479933560zd")),
+            Some(crate::PreviewSpace::Srgb)
+        );
+        assert_eq!(space(&software("S911BXXS3AWF7")), None);
+        assert_eq!(space(&[]), None);
     }
 
     /// Linear raw's AnalogBalance (relative to green) is reported, and the
@@ -1492,10 +1827,244 @@ pub(crate) mod tests {
         f
     }
 
+    /// A DNG of `width × height` pixels in one `tile` of `tile_size`, coded by
+    /// `compression`, with `extra` entries.
+    fn one_tile_dng(
+        [width, height]: [u32; 2],
+        tile_size: [u32; 2],
+        compression: u16,
+        tile: &[u8],
+        extra: &[Entry],
+    ) -> Vec<u8> {
+        let le16 = |v: u16| v.to_le_bytes().to_vec();
+        let le32 = |v: u32| v.to_le_bytes().to_vec();
+        let file = |at: u32| {
+            let mut e = vec![
+                (259, 3, 1, le16(compression)),
+                (322, 4, 1, le32(tile_size[0])),
+                (323, 4, 1, le32(tile_size[1])),
+                (324, 4, 1, le32(at)),
+                (325, 4, 1, le32(tile.len() as u32)),
+            ];
+            e.extend(extra.iter().cloned());
+            dng(width, height, &e)
+        };
+        let mut f = file(0);
+        f = file(f.len() as u32);
+        f.extend(tile);
+        f
+    }
+
+    /// An image of several rows and columns of tiles, the last of each cut
+    /// short by the image, decodes every sample to its place: the rows of
+    /// tiles are decoded side by side.
+    #[test]
+    fn tiles_land_in_place_across_rows_and_columns() {
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let le32s = |v: &[u32]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let (width, height, size) = (7u32, 5u32, 3u32);
+        let value = |x: u32, y: u32, c: u32| ((y * width + x) * 3 + c + 1) as u16;
+        let (across, down) = (width.div_ceil(size), height.div_ceil(size));
+        let tiles: Vec<Vec<u8>> = (0..down)
+            .flat_map(|ty| (0..across).map(move |tx| (tx, ty)))
+            .map(|(tx, ty)| {
+                let samples: Vec<u16> = (0..size)
+                    .flat_map(|yy| (0..size).map(move |xx| (tx * size + xx, ty * size + yy)))
+                    .flat_map(|(x, y)| {
+                        (0..3).map(move |c| {
+                            if x < width && y < height {
+                                value(x, y, c)
+                            } else {
+                                0
+                            }
+                        })
+                    })
+                    .collect();
+                le16s(&samples)
+            })
+            .collect();
+        let lens: Vec<u32> = tiles.iter().map(|t| t.len() as u32).collect();
+        let mut extra = linear_raw();
+        extra.extend([(50717, 3, 3, le16s(&[65535, 65535, 65535]))]);
+        let file = |at: u32| {
+            let offsets: Vec<u32> = lens
+                .iter()
+                .scan(at, |next, len| {
+                    let here = *next;
+                    *next += len;
+                    Some(here)
+                })
+                .collect();
+            let mut e = vec![
+                (322, 4, 1, le32s(&[size])),
+                (323, 4, 1, le32s(&[size])),
+                (324, 4, lens.len() as u32, le32s(&offsets)),
+                (325, 4, lens.len() as u32, le32s(&lens)),
+            ];
+            e.extend(extra.iter().cloned());
+            dng(width, height, &e)
+        };
+        let mut f = file(0);
+        f = file(f.len() as u32);
+        f.extend(tiles.concat());
+        let s = decode(&f);
+        let want: Vec<u16> = (0..height)
+            .flat_map(|y| (0..width).flat_map(move |x| (0..3).map(move |c| value(x, y, c))))
+            .collect();
+        assert_eq!(s.data.u16s(), &want[..]);
+    }
+
+    /// A 24-stop ramp under a WhiteLevel of 32768, as Lightroom's HDR merges
+    /// store their samples: 32768 down to 2^-9, each with a fraction, every
+    /// value exact in half precision. Red, green and blue of pixel `i`.
+    fn ramp(i: usize) -> [f32; 3] {
+        let v = 2f32.powi(15 - i as i32) * (1. + ((i * 37) % 1024) as f32 / 1024.);
+        [v, v * 0.25, v * 0.5]
+    }
+
+    /// Floating-point linear raw keeps its precision far below white: a
+    /// 24-stop ramp decodes to linear values (white 1) exactly, not rounded
+    /// to a 16-bit scale that ends 16 stops down.
+    #[test]
+    fn floating_point_linear_raw_keeps_24_stops() {
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let samples: Vec<f32> = (0..25).flat_map(ramp).collect();
+        let tile: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut extra = linear_raw();
+        extra.extend([
+            (258, 3, 3, le16s(&[32, 32, 32])),
+            (339, 3, 3, le16s(&[3, 3, 3])),
+            (50717, 3, 3, le16s(&[32768, 32768, 32768])),
+        ]);
+        let f = one_tile_dng([25, 1], [25, 1], 1, &tile, &extra);
+        let s = decode(&f);
+        assert_eq!((s.channels, s.black, s.white), (3, [0; 4], 1));
+        let want: Vec<f32> = samples.iter().map(|v| v / 32768.).collect();
+        assert_eq!(s.data.f32s(), want);
+    }
+
+    /// Floating-point linear raw in Deflate tiles under Adobe's
+    /// floating-point predictor, of each factor (3, 34894 = X2, 34895 = X4):
+    /// a pixel's three samples' bytes are differences of the same sample's
+    /// in the pixel 1, 2 or 4 before. Half floats; the tile is wider than
+    /// the image.
+    #[test]
+    fn predicted_floating_point_linear_raw_decodes() {
+        use miniz_oxide::deflate::compress_to_vec_zlib;
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let half = |v: f32| {
+            let exp = v.log2().floor() as i32;
+            let mantissa = (v / 2f32.powi(exp) - 1.) * 1024.;
+            assert_eq!(mantissa.fract(), 0., "{v} is not a half");
+            (((exp + 15) as u16) << 10) | mantissa as u16
+        };
+        let (tw, th, spp) = (32, 2, 3);
+        for (predictor, factor) in [(3u16, 1), (34894, 2), (34895, 4)] {
+            let mut tile = Vec::new();
+            for y in 0..th {
+                // A row's samples (the image's 25 pixels, then padding), as
+                // byte planes, most significant first, then differenced.
+                let row: Vec<u16> = (0..tw)
+                    .flat_map(|x| match x {
+                        0..25 => ramp(x + y).map(|v| half(v / (1 << y) as f32)),
+                        _ => [0; 3],
+                    })
+                    .collect();
+                let mut planes: Vec<u8> = row.iter().map(|v| (v >> 8) as u8).collect();
+                planes.extend(row.iter().map(|v| *v as u8));
+                let stride = factor * spp;
+                let coded: Vec<u8> = (0..planes.len())
+                    .map(|i| match i.checked_sub(stride) {
+                        Some(j) => planes[i].wrapping_sub(planes[j]),
+                        None => planes[i],
+                    })
+                    .collect();
+                tile.extend(coded);
+            }
+            let mut extra = linear_raw();
+            extra.extend([
+                (258, 3, 3, le16s(&[16, 16, 16])),
+                (317, 3, 1, le16s(&[predictor])),
+                (339, 3, 3, le16s(&[3, 3, 3])),
+                (50717, 3, 3, le16s(&[32768, 32768, 32768])),
+            ]);
+            let f = one_tile_dng(
+                [25, 2],
+                [tw as u32, th as u32],
+                8,
+                &compress_to_vec_zlib(&tile, 6),
+                &extra,
+            );
+            let s = decode(&f);
+            let want: Vec<f32> = (0..2)
+                .flat_map(|y| (0..25).flat_map(move |x| ramp(x + y).map(|v| v / (1 << y) as f32)))
+                .map(|v| v / 32768.)
+                .collect();
+            assert_eq!(s.data.f32s(), want, "predictor {predictor}");
+        }
+    }
+
+    /// OpcodeList2 works on floating-point linear raw's linear values, and
+    /// each opcode leaves them within 0–1, as the specification clips: a gain
+    /// of 2 on blue (plane 2), then of 0.5, halves a blue the first took
+    /// past white and keeps the others.
+    #[test]
+    fn floating_point_linear_raw_takes_opcodes() {
+        use super::opcodes::tests::{doubles, floats, list, longs};
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let gain = |g: f32| {
+            let mut gains = longs(&[0, 0, 1, 2, 2, 1, 1, 1, 1, 1]);
+            gains.extend(doubles(&[1., 1., 0., 0.]));
+            gains.extend(longs(&[1]));
+            gains.extend(floats(&[g]));
+            (9, 1, gains)
+        };
+        let list2 = list(&[gain(2.), gain(0.5)]);
+        let samples = [0.125f32, 0.25, 0.375, 0.5, 0.625, 0.75];
+        let tile: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut extra = linear_raw();
+        extra.extend([
+            (258, 3, 3, le16s(&[32, 32, 32])),
+            (339, 3, 3, le16s(&[3, 3, 3])),
+            (51009, 7, list2.len() as u32, list2),
+        ]);
+        let s = decode(&one_tile_dng([2, 1], [2, 1], 1, &tile, &extra));
+        assert_eq!(s.data.f32s(), [0.125, 0.25, 0.375, 0.5, 0.625, 0.5]);
+    }
+
+    /// A floating-point mosaic (HDRMerge's) keeps the fractions of its
+    /// samples: they become linear values under its levels, (v − black) /
+    /// (white − black), clipped to 0–1, not their integer parts.
+    #[test]
+    fn floating_point_mosaics_keep_their_fractions() {
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let samples = [2047.5f32, 2048.25, 15488., 20000.];
+        let tile: Vec<u8> = samples.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f = one_tile_dng(
+            [4, 1],
+            [4, 1],
+            1,
+            &tile,
+            &[
+                (258, 3, 1, le16s(&[32])),
+                (339, 3, 1, le16s(&[3])),
+                (50714, 3, 1, le16s(&[2047])),
+                (50717, 3, 1, le16s(&[15488])),
+            ],
+        );
+        let s = decode(&f);
+        assert_eq!((s.channels, s.black, s.white), (1, [0; 4], 1));
+        let scale = 1. / 13441.;
+        assert_eq!(
+            s.data.f32s(),
+            [(0.5 * scale) as f32, (1.25 * scale) as f32, 1., 1.]
+        );
+    }
+
     /// Lightroom's HDR merges are linear raw of floats in lossy JPEG XL
-    /// tiles, under a WhiteLevel of 32768 (issue 525): they decode, scaled
-    /// to 16 bits under it, the sun's values as libjxl's djxl has them
-    /// (32004.6, 648.59 and 390.81 in red), not gamut mapped or overflowed.
+    /// tiles, under a WhiteLevel of 32768 (issue 525): they decode, as
+    /// floats under it, the sun's values as libjxl's djxl has them (32004.6,
+    /// 648.59 and 390.81 in red), not gamut mapped or overflowed.
     #[test]
     fn lossy_floating_point_jpeg_xl_linear_raw_decodes() {
         let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
@@ -1513,31 +2082,21 @@ pub(crate) mod tests {
         let info = crate::open(&f).unwrap();
         assert_eq!(info.variant, crate::variant::Variant::DngJpegXl);
         let s = decode(&f);
-        assert_eq!((s.channels, s.white, s.black), (3, 65535, [0; 4]));
+        assert_eq!((s.channels, s.white, s.black), (3, 1, [0; 4]));
         for (x, y, djxl) in [(16, 16, 32004.6), (2, 3, 648.59), (30, 28, 390.81)] {
-            let got = f64::from(s.data[(y * 32 + x) * 3]);
-            let want = djxl * 2.;
+            let got = f64::from(s.data.f32s()[(y * 32 + x) * 3]);
+            let want = djxl / 32768.;
             assert!(
-                (got - want).abs() <= want * 1e-3 + 1.,
+                (got - want).abs() <= want * 1e-3,
                 "({x}, {y}): {got}, {want}"
             );
         }
     }
 
-    /// Floating-point linear raw under Adobe's predictor, and data of
-    /// interleaved rows or columns, are refused, not decoded wrongly.
+    /// Data of interleaved rows or columns is refused, not decoded wrongly.
     #[test]
-    fn predicted_float_linear_raw_and_interleaving_are_refused() {
+    fn interleaving_is_refused() {
         let le16 = |v: u16| v.to_le_bytes().to_vec();
-        let mut float = linear_raw();
-        float.extend([
-            (258, 3, 1, le16(32)),
-            (259, 3, 1, le16(8)),
-            (317, 3, 1, le16(34894)),
-            (339, 3, 1, le16(3)),
-        ]);
-        let error = crate::open(&dng(2, 1, &float)).unwrap_err().to_string();
-        assert!(error.contains("predicted floating-point"), "{error}");
         for tag in [50975, 52547] {
             let error = crate::open(&dng(2, 2, &[(tag, 3, 1, le16(2))]))
                 .unwrap_err()
@@ -1559,14 +2118,87 @@ pub(crate) mod tests {
             for x in 0..8u32 {
                 let at = ((y * 8 + x) * 3) as usize;
                 let want = [x * 8191 + y * 3, y * 16000 + x, 65535 - x * 7000].map(|v| v as u16);
-                assert_eq!(s.data[at..at + 3], want, "({x}, {y})");
+                assert_eq!(s.data.u16s()[at..at + 3], want, "({x}, {y})");
             }
         }
     }
 
+    /// `f` with a transparency mask (NewSubFileType `kind`: 4 the raw
+    /// image's, 5 a preview's) chained after its last directory: an
+    /// uncompressed strip of one 8-bit sample a pixel, `width` × `height`.
+    fn with_mask(mut f: Vec<u8>, kind: u32, width: u32, height: u32, mask: &[u8]) -> Vec<u8> {
+        let le16 = |v: u16| v.to_le_bytes().to_vec();
+        let le32 = |v: u32| v.to_le_bytes().to_vec();
+        let mut ifd = u32::from_le_bytes(f[4..8].try_into().unwrap()) as usize;
+        let next = loop {
+            let count = u16::from_le_bytes([f[ifd], f[ifd + 1]]) as usize;
+            let next = ifd + 2 + 12 * count;
+            match u32::from_le_bytes(f[next..next + 4].try_into().unwrap()) {
+                0 => break next,
+                at => ifd = at as usize,
+            }
+        };
+        let strip_at = f.len() as u32;
+        f.extend(mask);
+        f.resize(f.len() + f.len() % 2, 0);
+        let at = f.len() as u32;
+        f[next..next + 4].copy_from_slice(&le32(at));
+        let entries: [(u16, u16, Vec<u8>); 9] = [
+            (254, 4, le32(kind)),
+            (256, 4, le32(width)),
+            (257, 4, le32(height)),
+            (258, 3, le16(8)),
+            (259, 3, le16(1)),
+            (262, 3, le16(4)),
+            (273, 4, le32(strip_at)),
+            (278, 4, le32(height)),
+            (279, 4, le32(mask.len() as u32)),
+        ];
+        f.extend(le16(entries.len() as u16));
+        for (tag, kind, v) in entries {
+            f.extend(le16(tag));
+            f.extend(le16(kind));
+            f.extend(le32(1));
+            f.extend(v.iter().copied().chain([0; 4]).take(4));
+        }
+        f.extend([0; 4]);
+        f
+    }
+
+    /// A panorama's transparency mask (Lightroom's, over the corners its
+    /// stitch leaves empty) is read beside the image as coverage per stored
+    /// pixel, past a preview's mask that comes first; one that doesn't fit
+    /// the image is passed over, and the image still opens.
+    #[test]
+    fn a_transparency_mask_is_read_as_coverage() {
+        let le16s = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+        let mut extra = linear_raw();
+        extra.push((50717, 3, 3, le16s(&[4095, 4095, 4095])));
+        let f = with_samples(dng(3, 2, &extra), &[100; 18]);
+        let preview = with_mask(f.clone(), 5, 2, 1, &[0, 0]);
+        let masked = with_mask(preview, 4, 3, 2, &[0, 255, 128, 255, 255, 0]);
+        let info = crate::open(&masked).unwrap();
+        let coverage = crate::transparency(&info, &masked, Cancel::NEVER).unwrap();
+        assert_eq!(coverage, Some(vec![0, 255, 128, 255, 255, 0]));
+        assert_eq!(
+            decode(&masked).data.u16s(),
+            decode(&f).data.u16s(),
+            "the image is as before"
+        );
+
+        let none = crate::open(&f).unwrap();
+        assert_eq!(crate::transparency(&none, &f, Cancel::NEVER).unwrap(), None);
+        let wrong = with_mask(f, 4, 2, 2, &[0; 4]);
+        let info = crate::open(&wrong).unwrap();
+        assert_eq!(
+            crate::transparency(&info, &wrong, Cancel::NEVER).unwrap(),
+            None
+        );
+    }
+
     /// Linear raw of one sample (monochrome sensors, film scanners) opens
     /// without a CFA as a monochrome image of one sample a pixel, its levels
-    /// kept as the sensor's. Its colour is neutral whatever the file or the
+    /// kept as the sensor's. Its color is neutral whatever the file or the
     /// camera table says: camera RGB is linear sRGB (an identity to sRGB,
     /// daylight 1) and it has no white balance as shot.
     #[test]
@@ -1601,7 +2233,7 @@ pub(crate) mod tests {
             assert!((v - 1.).abs() < 1e-4, "{:?}", info.cam_xyz);
         }
         let s = decode(&with_samples(f, &[220, 8301]));
-        assert_eq!((s.channels, s.data), (1, vec![220, 8301]));
+        assert_eq!((s.channels, s.data.u16s()), (1, &[220, 8301][..]));
         assert_eq!((s.black, s.white), ([220; 4], 16383));
         // A CFA DNG of one sample is still a mosaic.
         assert!(!crate::open(&dng(2, 2, &extra[1..])).unwrap().monochrome);
@@ -1765,7 +2397,7 @@ pub(crate) mod tests {
             ],
         );
         let s = decode(&with_samples(f, &[63, 700]));
-        assert_eq!(s.data, [63, 700]);
+        assert_eq!(s.data.u16s(), [63, 700]);
         assert_eq!((s.black, s.white), ([64; 4], 1023));
     }
 
@@ -1777,15 +2409,19 @@ pub(crate) mod tests {
         // 24-bit: 1.5 is exponent 63, mantissa 0x8000.
         assert_eq!(super::fp24([63, 0x80, 0]), 1.5);
         assert_eq!(super::fp24([0x80 | 64, 0, 0]), -2.);
-        // A mosaic's integer part; linear raw's scaled and rounded.
-        assert_eq!(super::to_level(2358.53, None), 2358);
-        assert_eq!(super::to_level(-1., None), 0);
-        assert_eq!(super::to_level(f32::NAN, None), 0);
-        assert_eq!(super::to_level(1e9, None), 65535);
-        assert_eq!(super::to_level(0.75, Some(2.)), 2);
-        assert_eq!(super::to_level(0.2, Some(2.)), 0);
-        assert_eq!(super::to_level(f32::NAN, Some(2.)), 0);
-        assert_eq!(super::to_level(1e9, Some(2.)), 65535);
+        // Kept as they are, NaN as 0; linear values clipped to 0–1.
+        let mut out = Vec::new();
+        let bytes: Vec<u8> = [2358.53f32, -1., f32::NAN]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        super::floats(&bytes, 32, 4, true, &mut out).unwrap();
+        assert_eq!(out, [2358.53, -1., 0., 0.]);
+        use super::Linear;
+        assert_eq!(<f32 as Linear>::linear(1e9), 1.);
+        assert_eq!(<f32 as Linear>::linear(-0.5), 0.);
+        assert_eq!(<f32 as Linear>::linear(f64::NAN), 0.);
+        assert_eq!(<f32 as Linear>::linear(0.25), 0.25);
     }
 
     #[test]
@@ -1803,7 +2439,7 @@ pub(crate) mod tests {
             }
             bytes.extend(coded);
         }
-        super::unpredict_float(&mut bytes, 2, 2, 34894).unwrap();
+        super::unpredict_float(&mut bytes, 2, 1, 2, 34894).unwrap();
         let back: Vec<u16> = bytes
             .as_chunks::<2>()
             .0
@@ -1816,12 +2452,70 @@ pub(crate) mod tests {
     /// GoPro's GPRs code their tiles in VC5 (compression 9): they open, with
     /// their header facts, and only their sensor data is unsupported.
     #[test]
+    fn nikon_fuji_and_pentax_dngs_propagate_camera_look() {
+        // 1. Nikon DNG: Adobe\0MakN containing Nikon\0 TIFF with 0x0023 v0310.
+        let mut pc = b"0310\x00\x01\x02\x03MONOCHROME".to_vec();
+        pc.resize(28, 0);
+        let mut nikon_note = b"Nikon\0\x02\x10\0\0MM\0\x2a\0\0\0\x08".to_vec();
+        nikon_note.extend(1u16.to_be_bytes());
+        nikon_note.extend(0x0023u16.to_be_bytes());
+        nikon_note.extend(7u16.to_be_bytes());
+        nikon_note.extend((pc.len() as u32).to_be_bytes());
+        nikon_note.extend(26u32.to_be_bytes());
+        nikon_note.extend(0u32.to_be_bytes());
+        nikon_note.extend(&pc);
+        let mut nikon_priv = b"Adobe\0MakN".to_vec();
+        nikon_priv.extend((nikon_note.len() as u32 + 6).to_be_bytes());
+        nikon_priv.extend(b"MM\0\0\x01\0");
+        nikon_priv.extend(&nikon_note);
+        let nikon_dng = dng(4, 2, &[(50740, 1, nikon_priv.len() as u32, nikon_priv)]);
+        assert_eq!(
+            crate::open(&nikon_dng).unwrap().camera_look.as_deref(),
+            Some("Monochrome")
+        );
+
+        // 2. Fujifilm DNG: Adobe\0MakN containing FUJIFILM maker note with FilmMode 0x1401 = Classic Chrome.
+        let mut fuji_note = b"FUJIFILM".to_vec();
+        fuji_note.extend(12u32.to_le_bytes());
+        fuji_note.extend(1u16.to_le_bytes());
+        fuji_note.extend(0x1401u16.to_le_bytes());
+        fuji_note.extend(3u16.to_le_bytes());
+        fuji_note.extend(1u32.to_le_bytes());
+        fuji_note.extend(0x0600u16.to_le_bytes());
+        fuji_note.extend([0, 0]);
+        let mut fuji_priv = b"Adobe\0MakN".to_vec();
+        fuji_priv.extend((fuji_note.len() as u32 + 6).to_be_bytes());
+        fuji_priv.extend(b"II\0\0\0\0");
+        fuji_priv.extend(&fuji_note);
+        let fuji_dng = dng(4, 2, &[(50740, 1, fuji_priv.len() as u32, fuji_priv)]);
+        assert_eq!(
+            crate::open(&fuji_dng).unwrap().camera_look.as_deref(),
+            Some("Classic Chrome")
+        );
+
+        // 3. Pentax / Ricoh DNG: PENTAX \0II maker note in DNGPrivateData with ImageTone 0x004F = Positive Film.
+        let mut pentax_priv = b"PENTAX \0II".to_vec();
+        pentax_priv.extend(1u16.to_le_bytes());
+        pentax_priv.extend(0x004fu16.to_le_bytes());
+        pentax_priv.extend(3u16.to_le_bytes());
+        pentax_priv.extend(1u32.to_le_bytes());
+        pentax_priv.extend(262u16.to_le_bytes());
+        pentax_priv.extend([0, 0]);
+        pentax_priv.extend(0u32.to_le_bytes());
+        let pentax_dng = dng(4, 2, &[(50740, 1, pentax_priv.len() as u32, pentax_priv)]);
+        assert_eq!(
+            crate::open(&pentax_dng).unwrap().camera_look.as_deref(),
+            Some("Positive Film")
+        );
+    }
+
+    #[test]
     fn vc5_dngs_open_but_do_not_decode() {
         let f = dng(4, 2, &[(259, 3, 1, 9u16.to_le_bytes().to_vec())]);
         let info = crate::open(&f).unwrap();
         assert_eq!(info.variant, crate::Variant::DngVc5);
         assert_eq!([info.width, info.height], [4, 2]);
-        let error = crate::decode(&info, &f, &AtomicBool::new(false)).unwrap_err();
+        let error = crate::decode(&info, &f, Cancel::NEVER).unwrap_err();
         assert!(
             matches!(&error, crate::Error::Unsupported(m) if m.contains("VC5")),
             "{error}"
@@ -1863,27 +2557,23 @@ pub(crate) mod tests {
         };
         let decode = |f: Vec<u8>| {
             let info = crate::open(&f).unwrap();
-            crate::decode(&info, &f, &AtomicBool::new(false))
-                .unwrap()
-                .data
+            crate::decode(&info, &f, Cancel::NEVER).unwrap().data
         };
-        // Little-endian floats with no predictor keep the file's byte order.
-        let floats: Vec<u8> = [1f32, 2., 100., 2358.53]
+        // Little-endian floats with no predictor keep the file's byte order
+        // and their fractions (under the default white, 1.0).
+        let floats: Vec<u8> = [0.5f32, 0.25, 2f32.powi(-20), 0.123_456_7]
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        assert_eq!(decode(file(32, 3, 1, &floats)), [1, 2, 100, 2358]);
+        assert_eq!(
+            decode(file(32, 3, 1, &floats)).f32s(),
+            [0.5, 0.25, 2f32.powi(-20), 0.123_456_7]
+        );
         // 8-bit horizontal differences wrap at 8 bits: 250, then +10 is 4.
-        assert_eq!(decode(file(8, 1, 2, &[250, 10, 0, 1])), [250, 4, 4, 5]);
-    }
-
-    #[test]
-    fn decodes_a_small_dng() {
-        let f = dng(4, 2, &[]);
-        let info = crate::open(&f).unwrap();
-        assert_eq!((info.width, info.height), (4, 2));
-        let s = crate::decode(&info, &f, &AtomicBool::new(false)).unwrap();
-        assert_eq!(s.data, vec![0; 8]);
+        assert_eq!(
+            decode(file(8, 1, 2, &[250, 10, 0, 1])).u16s(),
+            [250, 4, 4, 5]
+        );
     }
 
     #[test]
@@ -1909,7 +2599,7 @@ pub(crate) mod tests {
         for extra in cases {
             let f = dng(4, 2, &extra);
             if let Ok(info) = crate::open(&f) {
-                let _ = crate::decode(&info, &f, &AtomicBool::new(false));
+                let _ = crate::decode(&info, &f, Cancel::NEVER);
             }
         }
     }

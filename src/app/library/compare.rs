@@ -6,8 +6,8 @@
 use super::grid::filter_caption;
 use super::stage::MARGIN;
 use super::{Action, Library};
-use crate::app::design::{Tone, inset, space, text};
-use crate::app::theme;
+use crate::app::ui::design::{Tone, inset, space, text};
+use crate::app::ui::theme;
 use crate::catalog::PhotoId;
 use eframe::egui::{self, Rect, Vec2};
 
@@ -50,9 +50,19 @@ impl Compare {
 }
 
 impl Library {
-    #[cfg(test)]
     pub(crate) fn compare_open(&self) -> bool {
         self.compare.open
+    }
+    /// Compare's select and candidate, and which is active, for the keyboard
+    /// shortcut pins.
+    // The pins don't run on Windows (`shell::workspace`).
+    #[cfg(all(test, not(target_os = "windows")))]
+    pub(in crate::app) fn compared(&self) -> (Option<PhotoId>, Option<PhotoId>, &'static str) {
+        (
+            self.compare.select,
+            self.compare.candidate,
+            self.compare.active.name(),
+        )
     }
     /// C: the active photo as the select, beside the next photo selected
     /// with it, or else the next one shown.
@@ -60,7 +70,7 @@ impl Library {
         let Some(select) = self
             .selection
             .active
-            .or_else(|| self.visible.first().map(|i| self.session.photos[*i].id))
+            .or_else(|| self.visible.first().map(|i| self.session.photos()[*i].id))
         else {
             return;
         };
@@ -83,12 +93,12 @@ impl Library {
         let at = self
             .visible
             .iter()
-            .position(|i| self.session.photos[*i].id == select);
+            .position(|i| self.session.photos()[*i].id == select);
         let after = |id: &PhotoId| {
             let position = self
                 .visible
                 .iter()
-                .position(|i| self.session.photos[*i].id == *id);
+                .position(|i| self.session.photos()[*i].id == *id);
             position > at
         };
         let candidate = others
@@ -116,7 +126,7 @@ impl Library {
         let ids: Vec<PhotoId> = self
             .visible
             .iter()
-            .map(|i| self.session.photos[*i].id)
+            .map(|i| self.session.photos()[*i].id)
             .collect();
         let from = from.filter(|id| ids.contains(id)).unwrap_or(select);
         let mut at = ids.iter().position(|id| *id == from)? as isize;
@@ -196,7 +206,7 @@ impl Library {
     /// Shift, the candidate moves on.
     pub(crate) fn edit_compared(
         &mut self,
-        edit: crate::app::photo_metadata::Edit,
+        edit: crate::app::library::photo_metadata::Edit,
         advance: bool,
     ) -> anyhow::Result<()> {
         let Some(id) = self.compare.id(self.compare.active) else {
@@ -226,7 +236,7 @@ impl Library {
     fn is_shown(&self, id: PhotoId) -> bool {
         self.visible
             .iter()
-            .any(|i| self.session.photos[*i].id == id)
+            .any(|i| self.session.photos()[*i].id == id)
     }
     /// Keeps Compare to the selection and the photos shown. A selection
     /// another command changed (undo, a menu, a new virtual copy) is
@@ -261,7 +271,7 @@ impl Library {
             self.compare.select = self.compare.candidate.take();
         }
         if self.compare.select.is_none() {
-            self.compare.select = self.visible.first().map(|i| self.session.photos[*i].id);
+            self.compare.select = self.visible.first().map(|i| self.session.photos()[*i].id);
         }
         let select = self.compare.select?;
         if self.compare.candidate.is_none() {
@@ -305,30 +315,37 @@ impl Library {
         }
         self.sync_compare_selection();
     }
-    pub(super) fn compare_keys(&mut self, presses: &[super::selection::Press]) {
-        use egui::Key;
+    pub(super) fn compare_keys(
+        &mut self,
+        keys: &crate::app::shell::keymap::FrameKeys,
+        presses: &[crate::app::shell::keymap::Press],
+    ) {
+        use crate::app::shell::commands::registry::bindings as b;
         for press in presses {
             // B, Cmd+B and Cmd+Shift+B, for the active photo, once per press.
-            if press.key == Key::B {
-                if !press.repeat {
-                    let ids = self.selection.active.into_iter().collect();
-                    self.quick_key(press.modifiers, ids)
-                }
+            if let Some(command) =
+                super::selection::quick_command(keys, press, &super::selection::QUICK_COMPARE)
+            {
+                let ids = self.selection.active.into_iter().collect();
+                self.quick_key(command, ids)
+            } else if keys.is(press, &b::COMPARE_PREVIOUS) {
+                self.step_candidate(-1)
+            } else if keys.is(press, &b::COMPARE_NEXT) {
+                self.step_candidate(1)
+            } else if keys.is(press, &b::COMPARE_MAKE_SELECT) {
+                self.make_select()
+            } else if keys.is(press, &b::COMPARE_SWAP) {
+                self.swap_compare()
+            } else if keys.is(press, &b::COMPARE_CLOSE) {
+                self.close_compare()
+            } else if keys.is(press, &b::COMPARE_LOUPE) {
+                self.open_loupe()
+            } else if keys.is(press, &b::COMPARE_SURVEY) {
+                self.open_survey()
+            } else {
                 continue;
             }
-            if press.modifiers.command || press.modifiers.alt {
-                continue;
-            }
-            match press.key {
-                Key::ArrowLeft => self.step_candidate(-1),
-                Key::ArrowRight => self.step_candidate(1),
-                Key::ArrowUp if !press.repeat => self.make_select(),
-                Key::ArrowDown if !press.repeat => self.swap_compare(),
-                Key::Escape => self.close_compare(),
-                Key::E | Key::Enter => self.open_loupe(),
-                Key::N if !press.modifiers.any() => self.open_survey(),
-                _ => {}
-            }
+            keys.take_press(press);
         }
     }
     /// Compare in place of the grid: the two photos, with a toolbar.

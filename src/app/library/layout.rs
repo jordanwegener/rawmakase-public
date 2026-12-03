@@ -1,12 +1,15 @@
-//! The Library's layout kept across launches: its view, filter bar, sort,
-//! grid and whether folders show their subfolders' photos (see `app::session::LibraryLayout`). Each setting is saved under a
-//! stable key, so renaming one in the interface keeps what was saved.
+//! The Library's layout kept across launches and when the catalog is read
+//! again: its view, filter bar (with the Metadata filter's choices, strip and
+//! columns), sort, grid and whether folders show their subfolders' photos
+//! (see [`LibraryLayout`]). Each setting is saved under a stable key, so
+//! renaming one in the interface keeps what was saved.
 use super::Library;
 use super::cell::Style;
+use super::facets::Attribute;
 use super::filter::{FileType, Kind, Label, RatingOp};
 use super::sort::Sort;
 use super::views::View;
-use crate::app::session::LibraryLayout;
+use crate::app::preferences::session::LibraryLayout;
 
 /// A setting saved by key.
 trait Keyed: Copy + PartialEq + Default + 'static {
@@ -46,6 +49,8 @@ impl Keyed for Sort {
             Self::FileName => "file_name",
             Self::Extension => "extension",
             Self::AspectRatio => "aspect_ratio",
+            // Never kept: it is a collection's, kept with the collection.
+            Self::Custom => "custom",
         }
     }
 }
@@ -110,8 +115,9 @@ impl Library {
         let filters = &self.filters;
         LibraryLayout {
             view: self.view().key().into(),
-            sort: filters.sort.key().into(),
-            reverse: filters.reverse,
+            // The folders' order, not the collection shown's.
+            sort: self.folder_sort.map_or(filters.sort, |f| f.0).key().into(),
+            reverse: self.folder_sort.map_or(filters.reverse, |f| f.1),
             cell_style: self.cell_style.key().into(),
             thumb_size: Some(self.thumb_size),
             query: filters.query.clone(),
@@ -124,14 +130,38 @@ impl Library {
             hide_file_type_filter: filters.hide_file_type_filter,
             filters_off: !filters.enabled,
             subfolders_hidden: !self.subfolders_shown,
+            metadata: filters
+                .metadata
+                .iter()
+                .filter(|(_, chosen)| !chosen.is_empty())
+                .map(|(attribute, chosen)| {
+                    (attribute.key().into(), chosen.iter().cloned().collect())
+                })
+                .collect(),
+            metadata_strip: self.metadata_bar.open,
+            metadata_columns: self
+                .metadata_bar
+                .columns()
+                .iter()
+                .map(|a| a.key().into())
+                .collect(),
+            keyword_paths: true,
+            keyword_set: self.keyword_sets.kept().0,
+            keyword_slots: self.keyword_sets.kept().1,
         }
     }
     /// Returns to a layout kept from last time, after the source and
     /// selection are restored, so a Loupe, Compare or Survey has its photos.
     pub(crate) fn apply_layout(&mut self, layout: &LibraryLayout) {
+        // A collection shown keeps its own order; the folders' comes back
+        // when it is left.
+        let sort = (Sort::from_key(&layout.sort), layout.reverse);
+        if self.folder_sort.is_some() {
+            self.folder_sort = Some(sort);
+        } else {
+            (self.filters.sort, self.filters.reverse) = sort;
+        }
         let filters = &mut self.filters;
-        filters.sort = Sort::from_key(&layout.sort);
-        filters.reverse = layout.reverse;
         filters.query = layout.query.clone();
         filters.flags = layout
             .flags
@@ -146,6 +176,22 @@ impl Library {
         filters.file_type = FileType::from_key(&layout.file_type);
         filters.set_file_type_visible(!layout.hide_file_type_filter);
         filters.enabled = !layout.filters_off;
+        // An attribute this version doesn't know is left out.
+        filters.metadata = layout
+            .metadata
+            .iter()
+            .filter_map(|(key, chosen)| {
+                let chosen: std::collections::BTreeSet<_> = chosen.iter().cloned().collect();
+                Some((Attribute::from_key(key)?, chosen)).filter(|(_, c)| !c.is_empty())
+            })
+            .collect();
+        self.metadata_bar.open = layout.metadata_strip;
+        self.metadata_bar.set_columns(&layout.metadata_columns);
+        if !layout.keyword_paths {
+            self.translate_kept_keyword_names();
+        }
+        self.keyword_sets
+            .restore(layout.keyword_set.clone(), &layout.keyword_slots);
         self.cell_style = Style::from_key(&layout.cell_style);
         if let Some(size) = layout.thumb_size.filter(|s| (110. ..=360.).contains(s)) {
             self.thumb_size = size;
@@ -162,7 +208,7 @@ impl Library {
             && self.selection.active.is_some_and(|id| {
                 self.visible
                     .iter()
-                    .any(|i| self.session.photos[*i].id == id)
+                    .any(|i| self.session.photos()[*i].id == id)
             })
         {
             self.set_view(view);

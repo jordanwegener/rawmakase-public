@@ -13,6 +13,15 @@
 mod sql;
 #[cfg(test)]
 mod tests;
+/// Failures tests inject into the upgrade, on this thread.
+#[cfg(test)]
+pub(in crate::catalog) mod faults {
+    thread_local! {
+        /// The upgrade's backup fails, as on a full disk.
+        pub(in crate::catalog) static FAIL_BACKUP: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+    }
+}
 #[cfg(test)]
 mod value_tests;
 
@@ -26,33 +35,53 @@ pub use sql::assert_shape;
 pub(in crate::catalog) use sql::{Sql, SqliteSql, sql, sqlite_sql};
 
 /// Marks a file as a RAWmakase catalog (`PRAGMA application_id`).
-const APPLICATION_ID: i64 = 0x4f4d4152;
-/// The catalog format version (`PRAGMA user_version`) new catalogs get; older
-/// releases check it too. Version 2 may hold raster mask data, which a release
-/// that cannot read it must not open and rewrite. Version 3 holds edits rendered by
-/// the one engine, which releases before it would render with operators they no
-/// longer choose.
-pub(in crate::catalog) const VERSION: i64 = 3;
-/// The first version, still read and written as it is until a catalog is upgraded.
+pub(in crate::catalog) const APPLICATION_ID: i64 = 0x4f4d4152;
+/// The first catalog format version (`PRAGMA user_version`) holding only edits
+/// rendered by the one engine, which releases before it would render with
+/// operators they no longer choose; older releases check the version too. Version 2
+/// may hold raster mask data, which a release that cannot read it must not open and
+/// rewrite. Catalogs below it lose the settings that chose an engine or operator
+/// when they are upgraded.
+pub(in crate::catalog) const ONE_ENGINE: i64 = 3;
+/// The first version, the oldest this release opens; it is upgraded as it opens.
 pub(in crate::catalog) const FIRST_VERSION: i64 = 1;
-/// The first version that may hold raster masks.
-pub(in crate::catalog) const RASTER_MASKS: i64 = 2;
-/// The first version that may hold Lensfun lens choices (an edit, a History state or
-/// a snapshot naming a Lensfun lens), which releases before Lensfun would read as an
-/// Adobe profile without a name and save without it. A catalog is raised to it by the
-/// first write that stores one ([`Catalog::write_recipes`]); others stay at
-/// [`VERSION`], which those releases open.
-///
-/// [`Catalog::write_recipes`]: super::Catalog
-pub(in crate::catalog) const LENSFUN: i64 = 4;
-/// The newest version this release opens.
-pub(in crate::catalog) const NEWEST: i64 = LENSFUN;
-/// The newest version the releases before the one engine open.
+/// The first version that could hold Lensfun lens choices (an edit, a History state
+/// or a snapshot naming a Lensfun lens), which releases before Lensfun would read as
+/// an Adobe profile without a name and save without it. This release no longer
+/// writes it; tests use it to check that each earlier release refused the next
+/// format.
 #[cfg(test)]
-pub(in crate::catalog) const BEFORE_ONE_ENGINE: i64 = 2;
+pub(in crate::catalog) const LENSFUN: i64 = 4;
+/// The first version that could hold AI Denoise settings, which releases before it
+/// would render without AI Denoise. Kept for tests, as [`LENSFUN`] is.
+#[cfg(test)]
+pub(in crate::catalog) const AI_DENOISE: i64 = 5;
+/// The first version that could hold HDR edits, which releases before it would
+/// render as SDR. Kept for tests, as [`LENSFUN`] is.
+#[cfg(test)]
+pub(in crate::catalog) const HDR: i64 = 6;
+/// The first version that stores each camera profile and Lensfun calibration once,
+/// in `recipe_assets`, and has stored recipes, History states and snapshots name
+/// them by content id: releases before it would read such a recipe as damaged.
+/// Every catalog below it is upgraded to it when it opens
+/// ([`Opener::open`](super::Opener::open)), and new ones are created at it.
+///
+/// It is also the first that may hold generated spots (an edit, a History state or
+/// a snapshot with a generated patch) or Color Range area samples (dragged boxes,
+/// stored as `{"area": ...}`), which releases before them can't render and would
+/// drop when saving. No release opened version 7 before generated spots, so
+/// neither needs a version of its own. Earlier version-7 builds can't read such a
+/// recipe (a `Generate` mode and `patch` field, or an area sample object in place
+/// of `[L, a, b]`): one in the edit or its History protects the edit, and one in
+/// a snapshot leaves that snapshot out of the list; either way its rows stay as
+/// stored, never dropped.
+pub(in crate::catalog) const PROFILE_ASSETS: i64 = 7;
+/// The newest version this release opens, and the one it creates and upgrades
+/// catalogs to.
+pub(in crate::catalog) const NEWEST: i64 = PROFILE_ASSETS;
 
 /// Whether a release that opens versions up to `newest` opens a catalog of
-/// `version`: this one with [`VERSION`], an earlier one with its own (the check is
+/// `version`: this one with [`NEWEST`], an earlier one with its own (the check is
 /// the same in every release).
 pub(in crate::catalog) fn opens(version: i64, newest: i64) -> bool {
     (FIRST_VERSION..=newest).contains(&version)
@@ -78,13 +107,14 @@ impl Db {
         // fault is an in-process panic, so a commit only has to reach the
         // operating system. `synchronous=FULL` (SQLite's default, and what a
         // shipping catalog uses below) flushes every statement; on NTFS that
-        // flush is most of the Windows fault-matrix time. `cfg(test)` is off
-        // when this crate is compiled as a dependency, so the app's tests
-        // and the shipping binary stay `FULL`.
-        #[cfg(test)]
+        // flush is most of the Windows fault-matrix time, and of the app's
+        // tests that build catalogs, which turn on `unsynced-commits` as a
+        // dev-dependency feature. A shipping build has neither and stays
+        // `FULL`.
+        #[cfg(any(test, feature = "unsynced-commits"))]
         db.execute_batch("PRAGMA synchronous=OFF;")?;
         db.execute_batch(&format!(
-            "PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version={VERSION};"
+            "PRAGMA application_id={APPLICATION_ID}; PRAGMA user_version={NEWEST};"
         ))?;
         db.execute_batch(include_str!("../schema.sql"))?;
         Ok(())
@@ -107,11 +137,11 @@ impl Db {
             "Unsupported RAWmakase catalog version; file left unchanged"
         );
         db.busy_timeout(Duration::from_secs(5))?;
-        // See `create`: this crate's unit tests skip the durability flush.
-        // Split so a shipping open cannot compile the OFF pragma.
-        #[cfg(test)]
+        // See `create`: tests skip the durability flush. Split so a shipping
+        // open cannot compile the OFF pragma.
+        #[cfg(any(test, feature = "unsynced-commits"))]
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=OFF;")?;
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "unsynced-commits")))]
         db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;")?;
         Ok(Self {
             backend: Backend::Sqlite(db),
@@ -125,24 +155,22 @@ impl Db {
             .query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?)
     }
 
-    /// Upgrades a catalog of an earlier version to `target` ([`VERSION`] or
-    /// [`LENSFUN`]), after writing a consistent copy of it to `backup` (a path nothing
-    /// exists at). The copy is SQLite's own (`VACUUM INTO`), not a copy of the live
-    /// file, and is checked before the upgrade commits. `migrate` brings the stored
-    /// rows of a catalog before [`VERSION`] up to date and `then` writes what needed
-    /// the upgrade, both in the upgrade's transaction: when either fails, nothing is
-    /// changed and the backup stays. On a catalog already at `target` or later, only
-    /// `then` runs, as a [`write`](Self::write).
-    pub(in crate::catalog) fn upgrade<R>(
+    /// Upgrades a catalog of an earlier version to `target`, after writing a
+    /// consistent copy of it to `backup` (a path nothing exists at). The copy is
+    /// SQLite's own (`VACUUM INTO`), not a copy of the live file, and is checked
+    /// before anything is written. Then one immediate transaction gives the catalog
+    /// the tables added since, runs `migrate` with the version found and raises the
+    /// version: when any of it fails, nothing is changed and the backup stays. A
+    /// catalog already at `target` or later is left as it is.
+    pub(in crate::catalog) fn upgrade(
         &mut self,
         target: i64,
         backup: &Path,
-        migrate: impl FnOnce(&mut Write<'_>) -> Result<()>,
-        then: impl FnOnce(&mut Write<'_>) -> Result<R>,
-    ) -> Result<R> {
-        debug_assert!((VERSION..=NEWEST).contains(&target));
+        migrate: impl FnOnce(&mut Write<'_>, i64) -> Result<()>,
+    ) -> Result<()> {
+        debug_assert!((ONE_ENGINE..=NEWEST).contains(&target));
         if self.version()? >= target {
-            return self.write(then);
+            return Ok(());
         }
         let Backend::Sqlite(db) = &mut self.backend;
         ensure!(
@@ -152,20 +180,31 @@ impl Db {
         );
         if let Err(error) = copy_into(db, backup) {
             let _ = std::fs::remove_file(backup);
-            return Err(error.context("Could not back up the catalog; it was not upgraded"));
+            let size = std::fs::metadata(path_of(db)).map_or(0, |m| m.len());
+            return Err(error.context(format!(
+                "Could not back up the catalog before upgrading it; it was left unchanged. \
+                 The backup needs about {} free beside it",
+                megabytes(size)
+            )));
         }
         // The upgrade is one immediate transaction that rechecks what it read.
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let found = tx.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?;
         if found < target {
-            if found < VERSION {
-                migrate(&mut Write { db: &tx })?;
-            }
+            // The tables added since, before any row is touched; created in the
+            // transaction, so a failure leaves the file as it was.
+            tx.execute_batch(include_str!("../schema.sql"))?;
+            migrate(&mut Write { db: &tx }, found)?;
             tx.execute_batch(&format!("PRAGMA user_version={target}"))?;
         }
-        let result = then(&mut Write { db: &tx })?;
         tx.commit()?;
-        Ok(result)
+        Ok(())
+    }
+
+    /// Gives the disk back the space deleted and rewritten rows leave in the file.
+    pub(in crate::catalog) fn vacuum(&mut self) -> Result<()> {
+        self.connection().execute_batch("VACUUM")?;
+        Ok(())
     }
 
     /// Writes a consistent copy of the catalog, every row and its format as
@@ -283,14 +322,41 @@ impl Db {
         lightroom: &Path,
         f: impl FnOnce(&mut LightroomWrite<'_>) -> Result<R>,
     ) -> Result<R> {
+        self.with_attached(lightroom, "lr", TransactionBehavior::Deferred, f)
+    }
+
+    /// Runs `f` in one immediate write with another RAWmakase catalog at
+    /// `catalog` attached as `src`, for Import from Another Catalog. Taking
+    /// the write lock from the start avoids deferred read-to-write lock
+    /// upgrades that fail without waiting on `busy_timeout`. It is detached
+    /// again when `f` returns, fails or panics.
+    pub(in crate::catalog) fn with_catalog<R>(
+        &mut self,
+        catalog: &Path,
+        f: impl FnOnce(&mut LightroomWrite<'_>) -> Result<R>,
+    ) -> Result<R> {
+        self.with_attached(catalog, "src", TransactionBehavior::Immediate, f)
+    }
+
+    fn with_attached<R>(
+        &mut self,
+        path: &Path,
+        alias: &'static str,
+        behavior: TransactionBehavior,
+        f: impl FnOnce(&mut LightroomWrite<'_>) -> Result<R>,
+    ) -> Result<R> {
         match &mut self.backend {
             Backend::Sqlite(db) => {
                 // SQLite attaches only outside a transaction.
-                db.execute("ATTACH DATABASE ? AS lr", [lightroom.to_string_lossy()])?;
-                let attached = Attached { db };
-                let tx = attached.db.transaction()?;
+                db.execute(
+                    &format!("ATTACH DATABASE ? AS {alias}"),
+                    [path.to_string_lossy()],
+                )?;
+                let attached = Attached { db, alias };
+                let tx = attached.db.transaction_with_behavior(behavior)?;
                 let result = f(&mut LightroomWrite {
                     write: Write { db: &tx },
+                    alias,
                 })?;
                 tx.commit()?;
                 drop(attached);
@@ -298,10 +364,47 @@ impl Db {
             }
         }
     }
+
+    /// Writes a consistent copy of the catalog at `source` to `path` (where
+    /// nothing exists), as [`Db::copy_to`] does, without writing to
+    /// `source`: it is opened read-only, so one a crash left mid-write is
+    /// refused rather than rolled back. It must be a catalog this release
+    /// reads.
+    pub(in crate::catalog) fn copy_file(source: &Path, path: &Path) -> Result<()> {
+        ensure!(!path.exists(), "A file already exists: {}", path.display());
+        let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        ensure!(
+            db.query_row("PRAGMA application_id", [], |r| r.get::<_, i64>(0))? == APPLICATION_ID,
+            "Not a RAWmakase catalog"
+        );
+        ensure!(
+            opens(
+                db.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0))?,
+                NEWEST
+            ),
+            "Unsupported RAWmakase catalog version"
+        );
+        copy_into(&db, path)
+    }
+}
+
+/// The file `db` is, as SQLite names it.
+fn path_of(db: &Connection) -> std::path::PathBuf {
+    db.path().map(std::path::PathBuf::from).unwrap_or_default()
+}
+
+/// `bytes` as people read a file's size.
+fn megabytes(bytes: u64) -> String {
+    format!("{:.0} MB", (bytes as f64 / 1e6).ceil())
 }
 
 /// SQLite's consistent copy of `db` at `path`, checked to be an intact catalog.
 fn copy_into(db: &Connection, path: &Path) -> Result<()> {
+    #[cfg(test)]
+    if faults::FAIL_BACKUP.with(std::cell::Cell::get) {
+        anyhow::bail!("disk full (injected)");
+    }
     // SQLite takes the name as text; a path that is not valid UTF-8 cannot be
     // passed to it unchanged, and a changed one would put the copy elsewhere.
     let name = path
@@ -331,6 +434,10 @@ impl super::Catalog {
     pub fn db_for_tests(&self) -> &Connection {
         self.db.connection()
     }
+    /// The SQLite connection, for tests that hook into it.
+    pub fn db_mut_for_tests(&mut self) -> &mut Connection {
+        self.db.connection_mut()
+    }
     /// Makes every write of descriptive metadata fail, as on a full disk.
     pub fn fail_metadata_writes(&self) -> Result<()> {
         self.db_for_tests().execute_batch(
@@ -341,16 +448,19 @@ impl super::Catalog {
     }
 }
 
-/// Detaches the Lightroom catalog when dropped, whatever happened.
+/// Detaches the attached database when dropped, whatever happened.
 struct Attached<'a> {
     db: &'a mut Connection,
+    alias: &'static str,
 }
 
 impl Drop for Attached<'_> {
     fn drop(&mut self) {
         // Nothing to do if it fails: the connection is dropped with the
         // catalog, and a later attach would report it.
-        let _ = self.db.execute_batch("DETACH DATABASE lr");
+        let _ = self
+            .db
+            .execute_batch(&format!("DETACH DATABASE {}", self.alias));
     }
 }
 
@@ -390,8 +500,10 @@ fn query<T: FromRow>(
 }
 
 /// `params` as rusqlite binds them.
-fn params_of<'a>(params: &'a [&'a dyn ToValue]) -> rusqlite::ParamsFromIter<Vec<Param<'a>>> {
-    rusqlite::params_from_iter(params.iter().map(|p| Param(*p)).collect::<Vec<_>>())
+fn params_of<'a>(
+    params: &'a [&'a dyn ToValue],
+) -> rusqlite::ParamsFromIter<impl Iterator<Item = Param<'a>> + 'a> {
+    rusqlite::params_from_iter(params.iter().map(|p| Param(*p)))
 }
 
 /// Implements [`Reads`] for a type with a `db: &Connection` field.
@@ -421,6 +533,13 @@ impl Db {
             Backend::Sqlite(db) => db,
         }
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn connection_mut(&mut self) -> &mut Connection {
+        match &mut self.backend {
+            Backend::Sqlite(db) => db,
+        }
+    }
 }
 
 /// A consistent view for several reads (see [`Db::snapshot`]).
@@ -442,6 +561,21 @@ pub(in crate::catalog) struct Write<'db> {
 impl Write<'_> {
     fn connection(&self) -> &Connection {
         self.db
+    }
+
+    /// The file's size and the bytes inside it that deleted rows left free
+    /// (including this transaction's), which [`Db::vacuum`] would give back.
+    pub(in crate::catalog) fn space(&self) -> Result<(i64, i64)> {
+        let pragma = |name: &str| -> Result<i64> {
+            Ok(self
+                .db
+                .query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))?)
+        };
+        let page = pragma("page_size")?;
+        Ok((
+            pragma("page_count")? * page,
+            pragma("freelist_count")? * page,
+        ))
     }
 
     /// Runs `sql`; returns how many rows it changed.
@@ -491,9 +625,11 @@ impl Write<'_> {
 }
 
 /// A write with a Lightroom catalog attached as `lr` (see
-/// [`Db::with_lightroom`]): the only place [`SqliteSql`] runs.
+/// [`Db::with_lightroom`]), or another RAWmakase catalog as `src` (see
+/// [`Db::with_catalog`]): the only place [`SqliteSql`] runs.
 pub(in crate::catalog) struct LightroomWrite<'db> {
     write: Write<'db>,
+    alias: &'static str,
 }
 
 impl<'db> LightroomWrite<'db> {
@@ -524,14 +660,22 @@ impl<'db> LightroomWrite<'db> {
         query(self.write.db, sql.text(), params, None)
     }
 
-    /// Whether the attached Lightroom catalog has table `name`.
-    pub(in crate::catalog) fn has_table(&self, name: &str) -> Result<bool> {
+    /// Whether table `table` of the attached catalog has column `column`.
+    pub(in crate::catalog) fn has_column(&self, table: &str, column: &str) -> Result<bool> {
         Ok(!self
             .read_sqlite::<i64>(
-                sqlite_sql!("SELECT 1 FROM lr.sqlite_master WHERE type='table' AND name=?"),
-                &[&name],
+                sqlite_sql!("SELECT 1 FROM pragma_table_info(?, ?) WHERE name=?"),
+                &[&table, &self.alias, &column],
             )?
             .is_empty())
+    }
+    /// Whether the attached catalog has table `name`.
+    pub(in crate::catalog) fn has_table(&self, name: &str) -> Result<bool> {
+        let query = match self.alias {
+            "lr" => sqlite_sql!("SELECT 1 FROM lr.sqlite_master WHERE type='table' AND name=?"),
+            _ => sqlite_sql!("SELECT 1 FROM src.sqlite_master WHERE type='table' AND name=?"),
+        };
+        Ok(!self.read_sqlite::<i64>(query, &[&name])?.is_empty())
     }
 }
 
@@ -547,6 +691,15 @@ impl Row<'_> {
     }
     /// Column `index`, read as `T`.
     pub(in crate::catalog) fn get<T: FromValue>(&self, index: usize) -> Result<T> {
+        self.visit(index, |value| Ok(T::from_value(value)?))
+    }
+    /// Calls `f` with column `index` as a borrowed [`ValueRef`], so a caller
+    /// that only looks at the bytes need not copy them.
+    pub(in crate::catalog) fn visit<R>(
+        &self,
+        index: usize,
+        f: impl FnOnce(ValueRef<'_>) -> Result<R>,
+    ) -> Result<R> {
         let value = match self.row.get_ref(index)? {
             rusqlite::types::ValueRef::Null => ValueRef::Null,
             rusqlite::types::ValueRef::Integer(i) => ValueRef::Integer(i),
@@ -554,7 +707,7 @@ impl Row<'_> {
             rusqlite::types::ValueRef::Text(bytes) => ValueRef::Text(bytes),
             rusqlite::types::ValueRef::Blob(bytes) => ValueRef::Blob(bytes),
         };
-        T::from_value(value).with_context(|| format!("column {index}"))
+        f(value).with_context(|| format!("column {index}"))
     }
 }
 

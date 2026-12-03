@@ -29,7 +29,7 @@ impl std::fmt::Display for DetectError {
     }
 }
 
-/// A pupil's ellipse in image space (see [`super::RedEyeOp`]).
+/// A pupil's ellipse in image space (see [`RedEyeOp`](crate::model::red_eye::RedEyeOp)).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Pupil {
     pub center: [f32; 2],
@@ -42,7 +42,7 @@ pub struct Pupil {
 pub enum Glow {
     /// Red: scored by the log ratio of red to the larger of green and blue.
     Red,
-    /// Any colour brighter than the eye around it (an animal's eye shine): scored by
+    /// Any color brighter than the eye around it (an animal's eye shine): scored by
     /// the log of the largest channel.
     Bright,
 }

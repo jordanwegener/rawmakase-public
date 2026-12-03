@@ -1,46 +1,92 @@
-//! RAWmakase's domain APIs and desktop application.
+//! RAWmakase's desktop application and command line, composed over the workspace's
+//! domain crates.
 //!
-//! Start with [`raw`] for decoding and native color management, [`camera_profiles`]
-//! for DCP transforms, and [`develop`] for recipes and rendering. [`xmp`] translates
-//! Adobe settings; [`presets`] manages reusable native and XMP presets.
+//! The crates' modules are re-exported at this root, so paths read the same on
+//! either side: what an edit is, as values ([`model`], [`camera_profiles`], [`lens`],
+//! [`optics`], [`storage`]…, crates/rawmakase-model); the file formats and presets
+//! over them, and which edit a photo develops with ([`xmp`], [`presets`],
+//! [`raw_defaults`], [`edits`], crates/rawmakase-interop); the catalog ([`catalog`],
+//! crates/rawmakase-catalog); rendering ([`develop`], crates/rawmakase-engine);
+//! opening and decoding photos with RAWmakase's own RAW decoders and color
+//! management ([`raw`], [`photo`], [`color_management`], crates/rawmakase-decode);
+//! and exports ([`export`], crates/rawmakase-export).
 //!
-//! [`storage`] owns file identity and paths, [`catalog`] owns legacy sidecar import,
-//! the photo database, edits and Lightroom import, and [`export`] writes finished images.
-//! [`app`] composes these APIs into the desktop editor; [`comparison`] provides
-//! reference-image validation and [`platform`] isolates OS integration.
+//! AI Denoise's service, shared by the app and the command line, is [`ai_denoise`]
+//! (crates/rawmakase-denoise), with `ai_denoise::pack`, the files its model pack holds.
+//!
+//! `edit_session` (crates/rawmakase-editing) keeps an open photo's edits, history
+//! and saved state together.
+//!
+//! This crate's own modules compose those APIs: [`app`] is the desktop editor,
+//! `catalog_session` holds the open catalog, [`comparison`] provides
+//! reference-image validation and `platform` isolates OS integration.
 //!
 //! The repository's `docs/code-map.md` maps implementation files and runtime flows,
 //! and `docs/architecture.md` records ownership rules. This library exists for the
 //! RAWmakase binary, its examples and its tests; it is not a stable public API.
-// The values a photo's edit is made of, built on their own (crates/rawmakase-model).
-// The catalog and which edit a photo develops with (crates/rawmakase-catalog).
-pub use rawmakase_catalog::{catalog, edits};
+// The catalog (crates/rawmakase-catalog).
+pub use rawmakase_catalog::catalog;
 // Rendering (crates/rawmakase-engine).
 pub use rawmakase_engine::develop;
 // Developing and writing exports, with their watermarks (crates/rawmakase-export).
 pub use rawmakase_export::{export, watermark};
-// RAW decoding, colour management, demosaicing, opening and decoding a photo
-// (crates/rawmakase-decode).
-pub use rawmakase_decode::{
-    camera_look, color_management, decode_cache, decode_dump, fingerprint, half_check, photo, raw,
+// RAW decoding, color management, demosaicing, opening and decoding a photo
+// (crates/rawmakase-decode), and its development tools. Its `ai::denoise` is
+// reached by its crate path: this crate's own `ai_denoise` is the service.
+pub use rawmakase_decode::ai::cache as ai_cache;
+pub use rawmakase_decode::dev::{decode_dump, fingerprint, half_check};
+pub use rawmakase_decode::{camera_look, color_management, decode_cache, libraries, photo, raw};
+pub(crate) use rawmakase_decode::{decode, editable_preview, file_info, raster};
+// AI Denoise's service, shared by the app and the command line, and the model pack
+// it runs (crates/rawmakase-denoise).
+pub use rawmakase_denoise as ai_denoise;
+// What is downloaded on request (crates/rawmakase-install): model packs, and
+// Lensfun's lens database, which the command line's `lensfun` installs too.
+pub use rawmakase_install::lensfun as lensfun_install;
+pub(crate) use rawmakase_install::models as model_install;
+// The library other apps link (crates/rawmakase-core), which the command line's
+// `render` and `render-batch` are written over; the desktop never uses it.
+pub use rawmakase_core as library;
+// The edit session, apart from the window (crates/rawmakase-editing).
+pub(crate) use rawmakase_editing as edit_session;
+// File formats and presets over the model, and which edit a photo develops with
+// (crates/rawmakase-interop).
+pub use rawmakase_interop::{
+    edits, exif, export_settings, import, jpeg, keyword_sets, lr_develop, presets, raw_defaults,
+    xmp,
 };
-pub(crate) use rawmakase_decode::{decode, raster};
-// File formats and presets over the model (crates/rawmakase-interop).
-pub use rawmakase_interop::{exif, export_settings, jpeg, lr_develop, presets, raw_defaults, xmp};
+// The values a photo's edit is made of, built on their own (crates/rawmakase-model).
 pub(crate) use rawmakase_model::time;
 pub use rawmakase_model::{
-    camera_data, camera_profiles, cameras, color, dng, ids, lens, metadata, model, optics,
-    rendered, storage, tiff, xml,
+    camera_data, camera_profiles, cameras, collection_rules, color, dng, ids, lens, metadata,
+    model, optics, rendered, storage, tiff, xml,
 };
 pub mod app;
+pub mod catalog_command;
 pub(crate) mod catalog_session;
 pub mod comparison;
+pub mod denoise_command;
 pub mod diagnostics;
-pub(crate) mod edit_session;
-pub mod lensfun_install;
+pub mod environment;
+pub mod merge_command;
+pub mod merge_hdr;
+pub mod merge_pano;
+pub mod pano_command;
 pub(crate) mod platform;
+pub mod render_command;
+pub mod thumbnail;
 /// For headless commands: whether a path's volume is mounted.
 pub use platform::volume::mounted as volume_mounted;
+/// For `rawmakase extensions remove`: deletes the keys extension `id` left
+/// in the system's credential store when it was removed, opening the store
+/// only when there are some.
+pub fn delete_forgotten_keys(data_dir: &std::path::Path, id: &str) -> anyhow::Result<()> {
+    platform::credentials::delete_forgotten_keys(
+        platform::credentials::system_store,
+        &rawmakase_extensions::store::Store::new(data_dir),
+        id,
+    )
+}
 pub mod updates;
 
 #[cfg(test)]

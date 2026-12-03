@@ -1,9 +1,10 @@
 //! The companion and name rules on their own.
+use super::super::PhotoId;
 use super::companions::{self, Companions, readers};
 use super::conflicts::{Destination, Names, Taken};
 use super::disk::Real;
-use crate::storage::fsops::{Folding, NameRules};
-use std::collections::HashSet;
+use crate::fsops::{Folding, NameRules};
+use std::collections::HashMap;
 use std::ffi::OsString;
 
 fn names(list: &[&str]) -> Vec<OsString> {
@@ -147,7 +148,7 @@ fn a_name_is_taken_on_disk_or_in_the_catalog() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("A.NEF"), b"").unwrap();
     let listing = names(&["A.NEF"]);
-    let catalog: HashSet<String> = ["b.nef".to_string()].into();
+    let catalog: HashMap<String, PhotoId> = [("b.nef".to_string(), PhotoId(1))].into();
     let exact = Names(NameRules {
         case: Folding::Exact,
         normalization: Folding::Exact,
@@ -195,7 +196,7 @@ mod scanned {
         photo != name && name.to_str().is_some() && names_of(photo).contains(&caseless(name))
     }
 
-    pub fn readers<'a>(companion: &OsStr, names: &'a [OsString]) -> Vec<&'a OsString> {
+    pub(super) fn readers<'a>(companion: &OsStr, names: &'a [OsString]) -> Vec<&'a OsString> {
         let Some(wanted) = companion.to_str().map(|s| caseless(OsStr::new(s))) else {
             return Vec::new();
         };
@@ -234,7 +235,7 @@ mod scanned {
         })
     }
 
-    pub fn of(
+    pub(super) fn of(
         photo: &OsStr,
         names: &[OsString],
         same_file: &dyn Fn(&OsStr, &OsStr) -> bool,
@@ -252,7 +253,7 @@ mod scanned {
         (carried, shared)
     }
 
-    pub fn arrival_conflict(
+    pub(super) fn arrival_conflict(
         photo: &OsStr,
         carried: &[OsString],
         projected: &[OsString],

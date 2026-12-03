@@ -25,7 +25,7 @@ use super::names::{FileName, Stem};
 use super::plan::{Family, Files, Item, PhotoRow, refuse_twice};
 use super::{FileOp, FileOpError, Plan, Refusal, Skip, Skipped};
 use crate::export_settings::{NameContext, NameFields, NameTemplate};
-use crate::storage::fsops::{self, FileId, FsError};
+use crate::fsops::{self, FileId, FsError};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -260,7 +260,7 @@ fn conflicts(
             let from = key(m.source.file_name().unwrap_or_default());
             sources.insert((dir.clone(), from));
             if let Some(to) = m.destination.as_deref().and_then(Path::file_name) {
-                *taken.entry((dir.clone(), key(to))).or_default() += 1;
+                *taken.entry((dir, key(to))).or_default() += 1;
             }
             ids.insert(m.id);
         }

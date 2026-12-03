@@ -2,8 +2,8 @@
 //! [`fsops`] calls they make, behind one trait, so tests inject failures
 //! and crashes at any step and record which folders were synced. The real
 //! one is [`Real`]; nothing else implements it outside tests.
+use crate::fsops::{self, ContentHash, CopyError, Entry, FileId, FsError};
 use crate::storage::Identity;
-use crate::storage::fsops::{self, ContentHash, CopyError, Entry, FileId, FsError};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -14,6 +14,17 @@ pub(super) trait Disk {
     fn list(&self, dir: &Path) -> Result<Vec<OsString>, FsError>;
     fn identity(&self, path: &Path) -> anyhow::Result<Identity>;
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError>;
+    /// Renames a photo's file `from` to `to` within its volume, a member of
+    /// a journalled item whose recovery calls [`Disk::settle_rename`]: by a
+    /// placeholder where the volume can't rename exclusively (ntfs-3g,
+    /// [`fsops::rename_reserving`]).
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.rename(from, to)
+    }
+    /// Removes the placeholder a [`Disk::rename_file`] of `from` to `to`
+    /// left, cut short ([`fsops::settle_rename`]); changes nothing
+    /// otherwise.
+    fn settle_rename(&self, from: &Path, to: &Path) -> Result<(), FsError>;
     fn create_dir(&self, path: &Path) -> Result<(), FsError>;
     fn sync_dir(&self, dir: &Path) -> Result<(), FsError>;
     /// `path` with every link on the way resolved.
@@ -61,7 +72,9 @@ pub(super) trait Disk {
     fn hash_prefix(&self, path: &Path, len: u64) -> Result<ContentHash, FsError>;
     /// When `path` was made.
     fn created(&self, path: &Path) -> Result<std::time::SystemTime, FsError>;
-    /// Removes a partial copy, which its caller proves its own.
+    /// Removes a partial copy, which its caller proves its own, or a file
+    /// the user confirmed deleting permanently, which its caller has just
+    /// found still the file planned.
     fn remove_file(&self, path: &Path) -> Result<(), FsError>;
     /// Removes an empty folder a copy made, which its caller proves its own.
     fn remove_dir(&self, path: &Path) -> Result<(), FsError>;
@@ -82,6 +95,12 @@ impl Disk for Real {
     }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
         fsops::rename_exclusive(from, to)
+    }
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        fsops::rename_reserving(from, to)
+    }
+    fn settle_rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        fsops::settle_rename(from, to)
     }
     fn create_dir(&self, path: &Path) -> Result<(), FsError> {
         fsops::create_dir(path)
@@ -267,7 +286,7 @@ pub(super) struct Listed<'a> {
 }
 
 impl<'a> Listed<'a> {
-    pub fn new(disk: &'a dyn Disk) -> Self {
+    pub(super) fn new(disk: &'a dyn Disk) -> Self {
         Self {
             disk,
             listings: RefCell::default(),
@@ -299,6 +318,12 @@ impl Disk for Listed<'_> {
     }
     fn rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
         self.changes(self.disk.rename(from, to))
+    }
+    fn rename_file(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.changes(self.disk.rename_file(from, to))
+    }
+    fn settle_rename(&self, from: &Path, to: &Path) -> Result<(), FsError> {
+        self.changes(self.disk.settle_rename(from, to))
     }
     fn create_dir(&self, path: &Path) -> Result<(), FsError> {
         self.changes(self.disk.create_dir(path))

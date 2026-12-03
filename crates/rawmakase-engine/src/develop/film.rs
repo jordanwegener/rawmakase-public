@@ -2,14 +2,16 @@
 //! Spatial diffusion is a finite three-box filter; no external assets or kernels.
 use crate::{model::film::FilmEffects, rendered::Rendered};
 use anyhow::{Result, ensure};
+use rawmakase_cancel::Cancel;
 use rayon::prelude::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(test)]
+use std::sync::atomic::AtomicBool;
 mod compression;
 mod grain;
 
 /// Rendering revision participates in stored preview identity.
 pub fn texture_fingerprint() -> u64 {
-    0x7075_626c_6963_0001
+    0x7075_626c_6963_0002
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum View {
@@ -27,12 +29,54 @@ impl View {
         }
     }
 }
-fn check(cancel: &AtomicBool) -> Result<()> {
-    ensure!(!cancel.load(Ordering::Relaxed), "Render superseded");
+fn check(cancel: Cancel<'_>) -> Result<()> {
+    cancel.check("Render superseded")?;
     Ok(())
 }
-fn luminance(p: [f32; 3]) -> f32 {
-    p[0] * 0.2126 + p[1] * 0.7152 + p[2] * 0.0722
+/// Encoded RGB domain used by the finishing stages. HDR has ProPhoto primaries
+/// and an extended sRGB transfer, matching the HDR sharpening stage.
+#[derive(Clone, Copy)]
+pub(crate) enum Space {
+    Sdr(crate::color::OutputSpace),
+    Hdr,
+}
+impl Space {
+    fn primaries(self) -> crate::color::OutputSpace {
+        match self {
+            Self::Sdr(s) => s,
+            Self::Hdr => crate::color::OutputSpace::ProPhoto,
+        }
+    }
+    fn luminance(self, p: [f32; 3]) -> f32 {
+        self.primaries().luminance(p)
+    }
+    fn weights(self) -> [f64; 3] {
+        if matches!(self, Self::Sdr(crate::color::OutputSpace::Srgb)) {
+            [0.2126, 0.7152, 0.0722]
+        } else {
+            std::array::from_fn(|i| {
+                let mut p = [0.; 3];
+                p[i] = 1.;
+                f64::from(self.luminance(p))
+            })
+        }
+    }
+    fn tint(self, tint: [f32; 3]) -> [f32; 3] {
+        match self {
+            Self::Sdr(space) => space.from_srgb(tint),
+            Self::Hdr => crate::color::mul(
+                self.primaries().from_linear_srgb(),
+                tint.map(crate::color::srgb_decode),
+            )
+            .map(|v| crate::color::srgb_encode(v.max(0.))),
+        }
+    }
+    fn bound(self, value: f32) -> f32 {
+        match self {
+            Self::Sdr(_) => value.clamp(0., 1.),
+            Self::Hdr => value.max(0.),
+        }
+    }
 }
 fn ramp(value: f32, cutoff: f32) -> f32 {
     if cutoff >= 1. {
@@ -70,7 +114,7 @@ fn blur(
     [w, h]: [u32; 2],
     radius: u32,
     passes: u32,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     if radius == 0 || passes == 0 {
         return check(cancel);
@@ -191,7 +235,8 @@ pub(crate) fn apply_region(
     f: FilmEffects,
     r: Region,
     view: View,
-    cancel: &AtomicBool,
+    space: Space,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     check(cancel)?;
     let Region {
@@ -233,8 +278,8 @@ pub(crate) fn apply_region(
         return Ok(());
     }
     let mut next = im.clone();
-    compression::apply(&mut next.pixels, f, cancel)?;
-    diffusion(&mut next, f, full, view, cancel)?;
+    compression::apply_in(&mut next.pixels, f, space, cancel)?;
+    diffusion(&mut next, f, full, view, space, cancel)?;
     let pad = if view == View::Image {
         grain::halo(f, full)
     } else {
@@ -255,7 +300,16 @@ pub(crate) fn apply_region(
     );
     if view == View::Image {
         let size = [next.width, next.height];
-        grain::apply(&mut next.pixels, size, full, [left, top], f, scale, cancel)?;
+        grain::apply_in(
+            &mut next.pixels,
+            size,
+            full,
+            [left, top],
+            f,
+            scale,
+            space,
+            cancel,
+        )?;
     }
     check(cancel)?;
     *im = crop(next, [x - left, y - top, w, h]);
@@ -266,7 +320,8 @@ fn diffusion(
     f: FilmEffects,
     full: [u32; 2],
     view: View,
-    cancel: &AtomicBool,
+    space: Space,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
     let d = Diffusion::new(f, full);
     let size = [im.width, im.height];
@@ -285,7 +340,8 @@ fn diffusion(
         let mut near: Vec<_> = source
             .par_iter()
             .map(|p| {
-                let gate = ramp(luminance(*p), cutoff).powf(1. + 2. * f.halation_source_limiter);
+                let gate =
+                    ramp(space.luminance(*p), cutoff).powf(1. + 2. * f.halation_source_limiter);
                 p.map(|v| v * gate)
             })
             .collect();
@@ -293,15 +349,16 @@ fn diffusion(
         let mut far = near.clone();
         blur(&mut near, size, d.near, 3, cancel)?;
         blur(&mut far, size, d.far, 3, cancel)?;
-        let tint = [
+        let tint = space.tint([
             1.,
             0.12 + 0.72 * f.halation_hue,
             0.04 + 0.15 * f.halation_hue,
-        ];
+        ]);
         let gain = f.halation_amount * (1. + 4. * f.halation_amplify * f.halation_amplify);
         added.par_iter_mut().enumerate().for_each(|(i, out)| {
             let background = f.halation_background_gain
-                + (1. - f.halation_background_gain) * (1. - luminance(source[i]).clamp(0., 1.));
+                + (1. - f.halation_background_gain)
+                    * (1. - space.luminance(source[i]).clamp(0., 1.));
             for k in 0..3 {
                 let field = near[i][k] + (far[i][k] - near[i][k]) * f.halation_global_diffusion;
                 out[k] = gain * background * tint[k] * field;
@@ -315,7 +372,7 @@ fn diffusion(
         let mut glow: Vec<_> = source
             .par_iter()
             .map(|p| {
-                let l = luminance(*p);
+                let l = space.luminance(*p);
                 let gate = ramp(l, cutoff) + 0.03 * (1. - f.bloom_source_limiter) * l;
                 p.map(|v| v * gate)
             })
@@ -324,8 +381,8 @@ fn diffusion(
         blur(&mut glow, size, d.bloom, 3, cancel)?;
         let gain = f.bloom_amount * (0.5 + 3.5 * f.bloom_amplify * f.bloom_amplify);
         added.par_iter_mut().enumerate().for_each(|(i, out)| {
-            let gray = luminance(glow[i]);
-            let l = luminance(source[i]).clamp(0., 1.);
+            let gray = space.luminance(glow[i]);
+            let l = space.luminance(source[i]).clamp(0., 1.);
             let protection = 1. - f.bloom_protection * l * l;
             for (k, v) in out.iter_mut().enumerate() {
                 let c = gray + (glow[i][k] - gray) * f.bloom_saturation;
@@ -340,7 +397,7 @@ fn diffusion(
         .for_each(|(pixel, light)| {
             *pixel = std::array::from_fn(|k| {
                 if view == View::Image {
-                    (pixel[k] + light[k]).clamp(0., 1.)
+                    space.bound(pixel[k] + light[k])
                 } else {
                     light[k].clamp(0., 1.)
                 }
@@ -351,6 +408,23 @@ fn diffusion(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn apply_region(
+        im: &mut Rendered,
+        f: FilmEffects,
+        r: Region,
+        view: View,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        super::apply_region(
+            im,
+            f,
+            r,
+            view,
+            Space::Sdr(crate::color::OutputSpace::Srgb),
+            Cancel::new(cancel),
+        )
+    }
+
     #[test]
     fn zero_highlights_cutoff_keeps_clipped_white_finite() {
         let mut im = Rendered {
@@ -390,6 +464,100 @@ mod tests {
             assert_eq!(im.pixels, vec![[1.; 3]], "halation={halation}");
         }
     }
+    #[test]
+    fn hdr_diffusion_keeps_headroom_and_typed_cancellation_is_atomic() {
+        let f = FilmEffects {
+            halation_amount: 0.4,
+            bloom_amount: 0.3,
+            ..Default::default()
+        };
+        let original = Rendered {
+            width: 9,
+            height: 7,
+            pixels: vec![[2.; 3]; 63],
+        };
+        let region = || Region {
+            full: [9, 7],
+            origin: [0, 0],
+            output: [0, 0, 9, 7],
+            scale: [1.; 2],
+        };
+        let mut im = original;
+        super::apply_region(&mut im, f, region(), View::Image, Space::Hdr, Cancel::NEVER).unwrap();
+        assert!(im.pixels.iter().flatten().all(|v| v.is_finite() && *v > 1.));
+        let before = im.clone();
+        let flag = AtomicBool::new(true);
+        let error = super::apply_region(
+            &mut im,
+            f,
+            region(),
+            View::Image,
+            Space::Hdr,
+            Cancel::new(&flag),
+        )
+        .unwrap_err();
+        assert!(error.is::<rawmakase_cancel::Cancelled>());
+        assert_eq!(im.pixels, before.pixels);
+    }
+
+    #[test]
+    fn every_export_space_keeps_neutral_grain_and_valid_light() {
+        for output in crate::color::OutputSpace::ALL {
+            let space = Space::Sdr(output);
+            let mut im = Rendered {
+                width: 23,
+                height: 17,
+                pixels: vec![[0.6; 3]; 23 * 17],
+            };
+            let f = FilmEffects {
+                grain_amount: 0.5,
+                grain_color: 0.,
+                grain_resolution: 1.,
+                ..Default::default()
+            };
+            super::apply_region(
+                &mut im,
+                f,
+                Region {
+                    full: [23, 17],
+                    origin: [0, 0],
+                    output: [0, 0, 23, 17],
+                    scale: [1.; 2],
+                },
+                View::Image,
+                space,
+                Cancel::NEVER,
+            )
+            .unwrap();
+            assert!(im.pixels.iter().all(|p| p[0] == p[1] && p[1] == p[2]));
+            let f = FilmEffects {
+                halation_amount: 0.6,
+                bloom_amount: 0.4,
+                ..Default::default()
+            };
+            super::apply_region(
+                &mut im,
+                f,
+                Region {
+                    full: [23, 17],
+                    origin: [0, 0],
+                    output: [0, 0, 23, 17],
+                    scale: [1.; 2],
+                },
+                View::Image,
+                space,
+                Cancel::NEVER,
+            )
+            .unwrap();
+            assert!(
+                im.pixels
+                    .iter()
+                    .flatten()
+                    .all(|v| v.is_finite() && (0. ..=1.).contains(v))
+            );
+        }
+    }
+
     fn scene() -> Rendered {
         let mut im = Rendered {
             width: 128,
@@ -422,7 +590,7 @@ mod tests {
     fn boxes_preserve_constants_even_when_the_radius_exceeds_the_image() {
         for radius in [1, 5, 100] {
             let mut p = vec![[0.3, 0.7, 0.1]; 35];
-            blur(&mut p, [7, 5], radius, 3, &AtomicBool::new(false)).unwrap();
+            blur(&mut p, [7, 5], radius, 3, Cancel::NEVER).unwrap();
             assert!(p.iter().all(|v| {
                 v.iter()
                     .zip([0.3, 0.7, 0.1])

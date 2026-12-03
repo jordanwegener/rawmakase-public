@@ -17,7 +17,7 @@ use crate::io::{Bytes, Order};
 use crate::sensor::Sensor;
 use crate::variant::{Plan, Variant};
 use crate::vendor::hasselblad;
-use std::sync::atomic::AtomicBool;
+use rawmakase_cancel::Cancel;
 
 /// Phocus's private data, in FFF files only.
 const PHOCUS: u16 = 0xc519;
@@ -160,7 +160,7 @@ pub(crate) fn decode(
     info: &RawInfo,
     plan: &FffPlan,
     bytes: &[u8],
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<Sensor> {
     let mut data = crate::io::zeroed(crate::io::samples(plan.width, plan.height, 1)?)?;
     let (at, size) = plan.data;
@@ -186,7 +186,7 @@ pub(crate) fn decode(
         width: plan.width,
         height: plan.height,
         channels: 1,
-        data,
+        data: data.into(),
         area: [left, top, info.width, info.height],
         black: [plan.black; 4],
         black_pattern: (0, 0, Vec::new()),
@@ -199,6 +199,7 @@ pub(crate) fn decode(
 mod tests {
     use super::*;
     use crate::container::test_tiff::{E, ascii, dir, long, offsets, short, tiff};
+    use std::sync::atomic::AtomicBool;
 
     const LE: Order = Order::Little;
 
@@ -239,7 +240,7 @@ mod tests {
 
     fn decode(file: &[u8]) -> Result<(RawInfo, Sensor)> {
         let info = crate::open(file)?;
-        let sensor = crate::decode(&info, file, &AtomicBool::new(false))?;
+        let sensor = crate::decode(&info, file, Cancel::NEVER)?;
         Ok((info, sensor))
     }
 
@@ -259,17 +260,17 @@ mod tests {
         let words: Vec<u8> = (1u16..=8).flat_map(|v| v.to_le_bytes()).collect();
         let (info, s) = decode(&fff("Hasselblad X1D", 1, &words, false)).unwrap();
         assert_eq!(info.variant, Variant::FffUncompressed);
-        assert_eq!(s.data, [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(s.data.u16s(), [1, 2, 3, 4, 5, 6, 7, 8]);
         // Black as the file says, white as Adobe DNG Converter takes it.
         assert_eq!((s.black, s.white), ([256; 4], 62914));
-        // The body's name, and its colour's from the maker note (none here).
+        // The body's name, and its color's from the maker note (none here).
         assert_eq!(
             (info.make.as_str(), info.model.as_str()),
             ("Hasselblad", "X1D-50c")
         );
         let (info, s) = decode(&fff("Hasselblad X2D 100C", 7, &coded(), true)).unwrap();
         assert_eq!(info.variant, Variant::FffCompressed);
-        assert_eq!(s.data, [0x8000; 8]);
+        assert_eq!(s.data.u16s(), [0x8000; 8]);
         assert_eq!(adobe_white(32767), 31456);
     }
 
@@ -286,13 +287,13 @@ mod tests {
         ] {
             let info = crate::open(&file).unwrap();
             assert_eq!(
-                crate::decode(&info, &file, &AtomicBool::new(true)).unwrap_err(),
+                crate::decode(&info, &file, Cancel::new(&AtomicBool::new(true))).unwrap_err(),
                 Error::Cancelled
             );
             for end in 0..file.len() {
                 let _ = decode(&file[..end]);
             }
-            let mut noisy = file.clone();
+            let mut noisy = file;
             for (i, b) in noisy.iter_mut().enumerate().skip(8) {
                 *b ^= (i * 7919 % 251) as u8;
             }

@@ -1,14 +1,16 @@
 //! File operations (#370, planned in #556): the one owner of changing where
 //! a photo is, on disk and in the catalog. A request is planned against a
-//! snapshot ([`plan`]), confirmed by the user ([`Plan::confirm`]), executed
+//! snapshot ([`plan`](fn@plan)), confirmed by the user ([`Plan::confirm`]), executed
 //! item by item under the catalog's operation lock with every disk step
-//! journalled first ([`execute`]), and anything a crash cut short is
-//! decided from the journal and the disk ([`recover`]).
+//! journalled first ([`execute`](fn@execute)), and anything a crash cut short is
+//! decided from the journal and the disk ([`recover`](fn@recover)).
 //!
 //! What it guarantees:
-//! - No byte of an original is lost or overwritten. A file leaves its path
-//!   only by an exclusive rename on its volume or by the system Trash;
-//!   nothing is replaced. A folder is made only where nothing has its name,
+//! - No byte of an original is lost or overwritten, except by
+//!   [`FileOp::DeletePhotos`], which the user confirms as permanent, for
+//!   photos on a drive with no Trash. A file
+//!   leaves its path only by an exclusive rename on its volume, by the
+//!   system Trash, or by that deletion; nothing is replaced. A folder is made only where nothing has its name,
 //!   and never deleted.
 //! - A photo moved to another volume is copied, never renamed across: into
 //!   a hidden partial copy made where nothing had its name, hashed as it is
@@ -39,7 +41,7 @@
 //!   copy, which has the same bytes.
 //!
 //! Policy (which photos and files an operation takes, what it refuses) is
-//! here; the file system calls are `storage::fsops`, reached through the
+//! here; the file system calls are `rawmakase_fs`'s, reached through the
 //! [`disk`] seam, and the Trash is the app's, passed in as a [`Trash`].
 mod companions;
 mod conflicts;
@@ -47,8 +49,10 @@ mod copy;
 mod disk;
 mod execute;
 mod folder;
+mod import;
 mod journal;
 mod lock;
+mod merge;
 mod names;
 mod plan;
 mod preconditions;
@@ -61,8 +65,15 @@ mod tree_trash;
 
 pub use execute::execute;
 pub use folder::folder_name_problem;
+pub(in crate::catalog) use import::reserved as reserved_for_import;
+pub use import::{
+    DateFolders, Duplicate, ExtensionCase, ImportMetadata, ImportOutcome, ImportPlan,
+    ImportRequest, ImportSource, Organize, PlannedPhoto, ScannedFile, execute_import,
+    import_companions, plan_import, scan_file, suspected_duplicates,
+};
 pub use journal::OperationId;
-pub(in crate::catalog) use lock::opening;
+pub(in crate::catalog) use lock::{OperationLock, opening, try_acquire_for_sidecar};
+pub use merge::{Collisions, Duplicates, Hashing, MergeChoice, MergeCounts, MergeWith};
 pub use names::{NameProblem, photo_name_problem};
 pub use plan::plan;
 pub use recover::{
@@ -101,6 +112,13 @@ pub enum FileOp {
     /// Puts masters' files, with the companions only they read, in the
     /// system Trash; then their rows, copies included, leave the catalog.
     TrashPhotos { photos: Vec<PhotoId> },
+    /// Deletes masters' files, with the companions only they read, outright
+    /// (#1273): they don't go to the Trash, and nothing can bring them
+    /// back. Only for photos whose drive has no Trash (an SMB share, or a
+    /// drive the system Trash says can't take them), as Move to Trash
+    /// can't take those; then their rows, copies included, leave the
+    /// catalog. Planned only by [`plan_with_trash`].
+    DeletePhotos { photos: Vec<PhotoId> },
     /// Makes folder `name` below logical folder `parent` of `root` (which
     /// the catalog may have no folder of its own for), on disk and in the
     /// catalog; then moves `then_move` into it, as [`Self::MovePhotos`].
@@ -133,6 +151,32 @@ pub enum FileOp {
         folder: String,
         to_root: RootId,
         parent: String,
+    },
+    /// Moves several folders, each at its root and logical path, into
+    /// logical folder `parent` of `to_root` in one run, each as
+    /// [`Self::MoveFolder`] moves one and journalled as its own item. The
+    /// set is checked whole first: a folder inside another of them, a root
+    /// folder (which moves only on its own) or a destination that is gone
+    /// refuse them all. A folder whose own move is refused stays where it
+    /// is, the others going without it; one that turns out not to move when
+    /// its turn comes stays too, and the run goes on with the next.
+    MoveFolders {
+        folders: Vec<(RootId, String)>,
+        to_root: RootId,
+        parent: String,
+    },
+    /// Moves several folders (or one), each at its root and logical path,
+    /// out of their roots into directory `dir`, beside the catalog's roots
+    /// (the folder a drive's root folders are in): each becomes a root of
+    /// the catalog, named as it is, its catalog folders keeping their ids.
+    /// On the same drive by one rename, onto another by a copy of its whole
+    /// tree. Checked as [`Self::MoveFolders`] is: a folder that can't go
+    /// stays, and one whose name a root folder of the catalog has there may
+    /// be merged with it. A folder of a root nested in another can't go,
+    /// nor one into a directory inside a root.
+    MoveFoldersBeside {
+        folders: Vec<(RootId, String)>,
+        dir: PathBuf,
     },
     /// Moves root folder `root` into logical folder `parent` of another
     /// root, `to_root` (#586), with every catalog folder of it: on its
@@ -186,9 +230,17 @@ pub enum Refusal {
     /// A link, a junction or a mount point is between its root folder and
     /// it, or it is one itself.
     NotPlain(PathBuf),
-    /// Another photo of the catalog is the same file: a second root or
-    /// folder over the same directory, a duplicate row or a hard link.
-    Shared,
+    /// Another photo of the catalog, whose file is at this path, is the same
+    /// file: a second root or folder over the same directory, a duplicate
+    /// row, or, for the Trash, another name of a hard-linked file.
+    Shared(PathBuf),
+    /// Its file has another name (a hard link), which may be outside the
+    /// catalog, and it would be moved or renamed. The Trash takes it.
+    HardLinked,
+    /// Its file has another name (a hard link), and the file of another
+    /// photo of the catalog, at this path, can't be looked at to tell
+    /// whether it is that name.
+    LinkUnchecked(PathBuf),
     /// It was chosen twice, as the same file through another photo.
     Twice,
     /// Its volume is read-only.
@@ -219,6 +271,11 @@ pub enum Refusal {
     /// tell apart: any but a local APFS, HFS+, ext, XFS, Btrfs, NTFS, FAT or
     /// exFAT one (a network share, FUSE, ReFS…).
     FileIdsUnproven,
+    /// Its drive has no Trash, so Move to Trash can't take it; Delete
+    /// Permanently can.
+    NoTrash,
+    /// Its drive has a Trash, so it isn't deleted permanently.
+    HasTrash,
 }
 
 impl fmt::Display for Skip {
@@ -243,7 +300,19 @@ impl fmt::Display for Refusal {
                 "{} is a link or another volume inside its folder.",
                 p.display()
             ),
-            Self::Shared => f.write_str("Another photo in the catalog is the same file."),
+            Self::Shared(p) => write!(
+                f,
+                "Another photo in the catalog, {}, is the same file.",
+                p.display()
+            ),
+            Self::LinkUnchecked(p) => write!(
+                f,
+                "Its file has a second name on its drive (a hard link), and RAWmakase can't check whether another photo in the catalog, {}, is the same file.",
+                p.display()
+            ),
+            Self::HardLinked => f.write_str(
+                "Its file has a second name on its drive (a hard link), so RAWmakase doesn't move or rename it.",
+            ),
             Self::Twice => f.write_str("The same file was chosen twice."),
             Self::ReadOnly => f.write_str("Its volume is read-only."),
             Self::Protected => f.write_str("It is in the Trash or in RAWmakase's own folders."),
@@ -265,6 +334,10 @@ impl fmt::Display for Refusal {
             Self::FileIdsUnproven => f.write_str(
                 "Moving photos to or from this kind of drive (network drives other than SMB shares, and others) isn't available yet. Copy them in Finder, then use Synchronize Folder.",
             ),
+            Self::NoTrash => f.write_str("Its drive has no Trash."),
+            Self::HasTrash => {
+                f.write_str("Its drive has a Trash; Move to Trash puts it there instead.")
+            }
         }
     }
 }
@@ -297,8 +370,19 @@ pub struct Summary {
     /// Whether another computer uses the catalog, whose copies of the files
     /// don't move with them.
     pub other_computers: bool,
-    /// The folder it makes, by name.
+    /// The folder it makes, renames or moves, by name: when it is one.
     pub folder: Option<String>,
+    /// The folders it renames or moves, by name, in order.
+    pub folders: Vec<String>,
+    /// How many of [`Self::folders`] are copied to another drive (see
+    /// [`Self::across`]); the others are renamed on their own.
+    pub folders_across: usize,
+    /// Of several folders moved together, those that stay where they are,
+    /// by name, with why: the others move without them.
+    pub stays: Vec<(String, String)>,
+    /// The folders whose name a folder there has, which are merged with it
+    /// when the user chooses to ([`Plan::choose`]), with what each holds.
+    pub merges: Vec<MergeCounts>,
     /// The photos' file names and the names they are given, in order.
     pub renames: Vec<(String, String)>,
     /// What it copies to another drive, when the destination is on one.
@@ -361,10 +445,13 @@ pub struct Plan {
     kind: journal::Kind,
     /// The folder it makes before its moves, if any.
     create: Option<folder::NewFolder>,
-    /// The folder it renames, if it renames one.
-    tree: Option<tree::TreeMove>,
+    /// The folders it renames or moves, in order: one, or several moved
+    /// together.
+    trees: Vec<tree::TreeMove>,
     /// The folder it puts in the Trash, if it trashes one.
     trash_tree: Option<tree_trash::TrashTree>,
+    /// The folders it may merge with folders of their names.
+    merges: merge::Merges,
     items: Vec<plan::Item>,
     skipped: Vec<Skipped>,
     summary: Summary,
@@ -383,11 +470,12 @@ impl Plan {
     }
     /// Every catalog photo the plan would change.
     pub fn photos(&self) -> Vec<PhotoId> {
-        self.items
+        let mut photos: Vec<PhotoId> = self
+            .items
             .iter()
             .flat_map(|i| i.preconditions.rows.iter().copied())
             .chain(
-                self.tree
+                self.trees
                     .iter()
                     .flat_map(|t| t.state.photos.iter().copied()),
             )
@@ -396,22 +484,50 @@ impl Plan {
                     .iter()
                     .flat_map(|t| t.state.photos.iter().copied()),
             )
-            .collect()
+            .collect();
+        if let Some(choice) = self.merges.choice {
+            for m in &self.merges.moves {
+                let (moves, trash) = m.chosen(choice);
+                photos.extend(m.trees.iter().flat_map(|t| t.state.photos.iter().copied()));
+                photos.extend(
+                    moves
+                        .into_iter()
+                        .chain(trash.into_iter().map(|(item, _)| item))
+                        .flat_map(|i| i.preconditions.rows.iter().copied()),
+                );
+            }
+        }
+        photos
     }
-    /// How many items it runs: each family, and the folder it makes,
-    /// renames or puts in the Trash.
+    /// How many items it runs: each family, the folder it makes or puts
+    /// in the Trash, each it renames or moves, and of each merge its
+    /// folders, photos and the folder it empties.
     pub fn steps(&self) -> usize {
+        let merges: usize = match self.merges.choice {
+            Some(choice) => self
+                .merges
+                .moves
+                .iter()
+                .map(|m| {
+                    let (moves, trash) = m.chosen(choice);
+                    m.trees.len() + moves.len() + trash.len() + 1
+                })
+                .sum(),
+            None => 0,
+        };
         self.items.len()
             + usize::from(self.create.is_some())
-            + usize::from(self.tree.is_some())
+            + self.trees.len()
             + usize::from(self.trash_tree.is_some())
+            + merges
     }
     /// Whether there is anything to do.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
             && self.create.is_none()
-            && self.tree.is_none()
+            && self.trees.is_empty()
             && self.trash_tree.is_none()
+            && (self.merges.choice.is_none() || self.merges.moves.is_empty())
     }
     /// The user's confirmation, which only the confirming dialog's action
     /// gives: it enforces the order of plan, confirm, execute, not that a
@@ -547,9 +663,43 @@ fn size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
-/// Plans `op` in `catalog` on this computer, as [`plan`] does, with the
+/// Plans `op` in `catalog` on this computer, as [`plan_with_trash`] does,
+/// stopping once `cancel` is set. A move of folders where folders of their
+/// names are compares the files they hold with those there, counting the
+/// bytes read in `hashing`.
+pub fn plan_watched(
+    catalog: &super::Catalog,
+    op: FileOp,
+    trash: &dyn Trash,
+    cancel: rawmakase_cancel::Cancel<'_>,
+    hashing: &Hashing,
+) -> Result<Plan, FileOpError> {
+    let watch = merge::Watch {
+        cancel,
+        hashing: Some(hashing),
+    };
+    match op {
+        op @ (FileOp::MoveFolder { .. }
+        | FileOp::MoveFolders { .. }
+        | FileOp::MoveFoldersBeside { .. }) => plan::plan_as(
+            catalog,
+            op,
+            &disk::Real,
+            Some(trash),
+            plan::new_batch()?,
+            watch,
+        ),
+        op => plan_with_trash(catalog, op, trash),
+    }
+}
+
+/// Plans `op` in `catalog` on this computer, as [`plan`](fn@plan) does, with the
 /// `trash` it would run with: the only way to plan [`FileOp::TrashFolder`],
-/// which refuses a drive `trash` says has none.
+/// which refuses a drive `trash` says has none, and
+/// [`FileOp::DeletePhotos`], which takes only photos on such a drive.
+/// [`FileOp::TrashPhotos`] planned so leaves out the photos on such a
+/// drive ([`Refusal::NoTrash`]), which it would otherwise find only when
+/// it runs.
 pub fn plan_with_trash(
     catalog: &super::Catalog,
     op: FileOp,
@@ -567,6 +717,8 @@ pub enum ItemResult {
     Moved { to: FolderId },
     /// Its files are in the Trash and its rows left the catalog.
     Trashed,
+    /// Its files are deleted permanently and its rows left the catalog.
+    Deleted,
     /// Its files are renamed: the photo is named `name` now.
     Renamed { name: String },
     /// The folder is renamed, with the catalog's folders below it; their
@@ -579,12 +731,14 @@ pub enum ItemResult {
     Created { folder: FolderId },
     /// Nothing changed, for this reason when there is one.
     Unchanged(Option<String>),
-    /// It is unfinished and waits for the user (see [`recover`]).
+    /// It is unfinished and waits for the user (see [`recover`](fn@recover)).
     NeedsRecovery(String),
     /// The user left it unfinished.
     Kept,
-    /// Its thread stopped before it finished; [`recover`] decides it.
+    /// Its thread stopped before it finished; [`recover`](fn@recover) decides it.
     Interrupted,
+    /// Its photos were copied and added to the catalog (Import Photos).
+    Imported,
 }
 
 /// One item's outcome.
@@ -601,6 +755,8 @@ pub struct ItemOutcome {
     /// Of a folder put in the Trash, what it also took that was added after
     /// it was checked, when that can be read.
     pub note: Option<String>,
+    /// Of a folder renamed or moved, its root and the logical path it had.
+    pub folder: Option<(RootId, String)>,
 }
 
 /// An original a move to another drive left at its source.
@@ -618,7 +774,7 @@ pub struct KeptOriginal {
 pub struct Outcome {
     pub items: Vec<ItemOutcome>,
     /// Why the run stopped early, when the catalog couldn't be written: the
-    /// items after it are untouched. Only [`execute`] knows it.
+    /// items after it are untouched. Only [`execute`](fn@execute) knows it.
     pub stopped: Option<String>,
 }
 
@@ -636,15 +792,27 @@ mod arrive_tests;
 #[cfg(test)]
 mod batch_tests;
 #[cfg(test)]
+mod beside_tests;
+#[cfg(test)]
 mod copy_tests;
 #[cfg(test)]
+mod delete_tests;
+#[cfg(test)]
+mod editable_preview_tests;
+#[cfg(test)]
 mod folder_tests;
+#[cfg(test)]
+mod import_tests;
 #[cfg(test)]
 mod journal_tests;
 #[cfg(test)]
 mod lock_tests;
 #[cfg(test)]
+mod merge_tests;
+#[cfg(test)]
 mod move_folder_tests;
+#[cfg(test)]
+mod move_folders_tests;
 #[cfg(test)]
 mod move_root_tests;
 #[cfg(test)]

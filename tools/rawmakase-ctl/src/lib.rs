@@ -2,11 +2,15 @@
 //!
 //! RAWmakase listens on a loopback socket and announces it in `control.json` in
 //! its data folder (see `rawmakase_protocol::Endpoint`, and
-//! src/app/automation/socket.rs for the app's side). Each command here is one
+//! src/app/shell/automation/socket.rs for the app's side). Each command here is one
 //! request; the app answers once a frame has handled it. The app's own
 //! `rawmakase control` and MCP server use this crate too.
+#![forbid(unsafe_code)]
+// Every public item says what it is for: this crate is a contract other crates
+// and clients build on.
+#![warn(missing_docs)]
 use clap::{Parser, Subcommand};
-use rawmakase_protocol::request::{MAX_TICKS, Module, Press};
+use rawmakase_protocol::request::{CollectionKind, MAX_TICKS, Module, Press};
 use rawmakase_protocol::{Endpoint, PROTOCOL, Request, Target};
 use serde_json::{Value, json};
 use std::{
@@ -28,8 +32,9 @@ macro_rules! out {
 /// The device's dials and buttons, as mapped with probe.py.
 const CONTROLS: &str = include_str!("../../loupedeck/controls.json");
 
+/// The command line: the app's data folder, what to print, and one command.
 #[derive(Parser)]
-#[command(version, about)]
+#[command(version, about, long_about = None)]
 pub struct Cli {
     /// RAWmakase's data folder, where it leaves control.json
     /// [default: $RAWMAKASE_DATA_DIR, else the app's own default]
@@ -68,6 +73,39 @@ enum Command {
         offset: usize,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        /// Only photos captured on this day, month or year: 2026-09-25,
+        /// 2026-09 or 2026
+        #[arg(long, value_name = "DATE")]
+        captured: Option<String>,
+    },
+    /// List collection sets, collections and smart collections with their
+    /// ids, parents and photo counts
+    Collections,
+    /// Make a collection, with the photos given in it, or with --set a
+    /// collection set; one undoable step. Prints the new collection and its id.
+    CreateCollection {
+        name: String,
+        /// Catalog photo ids to put in the collection, as `photos` lists them
+        #[arg(conflicts_with = "set")]
+        photo_ids: Vec<i64>,
+        /// The collection set to make it in, by id; the top level otherwise
+        #[arg(long, value_name = "SET_ID")]
+        parent: Option<i64>,
+        /// Make a collection set, which holds collections, not photos
+        #[arg(long)]
+        set: bool,
+    },
+    /// Add catalog photos to a collection; files on disk are not touched
+    AddToCollection {
+        collection_id: i64,
+        #[arg(required = true)]
+        photo_ids: Vec<i64>,
+    },
+    /// Take photos out of a collection; they stay in the catalog and on disk
+    RemoveFromCollection {
+        collection_id: i64,
+        #[arg(required = true)]
+        photo_ids: Vec<i64>,
     },
     /// List develop presets with their ids, groups and fit for the open photo
     Presets {
@@ -101,6 +139,9 @@ enum Command {
         path: PathBuf,
         #[arg(long)]
         max_edge: Option<u32>,
+        /// The color space; sRGB when left out. ProPhoto RGB needs a TIFF path.
+        #[arg(long, value_enum)]
+        color_space: Option<ColorSpace>,
         #[arg(long)]
         no_wait: bool,
         #[arg(long, default_value_t = 120)]
@@ -172,6 +213,16 @@ enum Command {
     Develop,
     /// List the Loupedeck's dial and button names
     Controls,
+}
+
+/// The color space `export` writes in.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ColorSpace {
+    Srgb,
+    /// Adobe RGB (1998)
+    AdobeRgb,
+    /// ProPhoto RGB, 16-bit TIFF only
+    Prophoto,
 }
 
 /// Which previews `build-previews` builds.
@@ -252,11 +303,15 @@ pub fn default_data_dir() -> PathBuf {
     rawmakase_protocol::paths::data_dir()
 }
 
+/// The running app's socket, as its `control.json` announces it.
 pub struct Connection {
     port: u16,
     token: String,
+    adapter: Option<String>,
 }
 impl Connection {
+    /// The app's endpoint, read from `control.json` in its data folder `dir`; an
+    /// error saying how to start it when there is none.
     pub fn read(dir: &std::path::Path) -> Result<Self, String> {
         let path = Endpoint::path(dir);
         let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -271,12 +326,25 @@ impl Connection {
         Ok(Self {
             port: endpoint.port,
             token: endpoint.token,
+            adapter: None,
         })
+    }
+    /// Names the control adapter sending every request, as
+    /// `<extension>/<adapter>` (`rawmakase.mcp/mcp`). The app then refuses
+    /// them with `adapter_disabled` while that adapter's extension is
+    /// disabled. It identifies the sender cooperatively; the token still
+    /// decides who may control the app.
+    pub fn with_adapter(mut self, adapter: impl Into<String>) -> Self {
+        self.adapter = Some(adapter.into());
+        self
     }
     /// Sends a request and returns the app's state after it.
     pub fn request(&self, mut request: Value) -> Result<Value, String> {
         request["token"] = self.token.clone().into();
         request["protocol"] = PROTOCOL.into();
+        if let Some(adapter) = &self.adapter {
+            request["adapter"] = adapter.clone().into();
+        }
         static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = format!(
             "{}-{}",
@@ -356,10 +424,42 @@ fn commands(command: &Command) -> Result<Vec<Request>, String> {
             query,
             offset,
             limit,
+            captured,
         } => vec![Request::Photos {
             query: Some(query.clone()),
             offset: Some(*offset as u64),
             limit: Some(*limit as u64),
+            captured: captured.clone(),
+        }],
+        Command::Collections => vec![Request::Collections],
+        Command::CreateCollection {
+            name,
+            photo_ids,
+            parent,
+            set,
+        } => vec![Request::CreateCollection {
+            kind: if *set {
+                CollectionKind::Set
+            } else {
+                CollectionKind::Collection
+            },
+            name: name.clone(),
+            parent_id: *parent,
+            photo_ids: photo_ids.clone(),
+        }],
+        Command::AddToCollection {
+            collection_id,
+            photo_ids,
+        } => vec![Request::AddToCollection {
+            collection_id: *collection_id,
+            photo_ids: photo_ids.clone(),
+        }],
+        Command::RemoveFromCollection {
+            collection_id,
+            photo_ids,
+        } => vec![Request::RemoveFromCollection {
+            collection_id: *collection_id,
+            photo_ids: photo_ids.clone(),
         }],
         Command::Presets { group } => vec![Request::Presets {
             group: group.clone(),
@@ -387,9 +487,19 @@ fn commands(command: &Command) -> Result<Vec<Request>, String> {
                 PreviewSize::OneToOne => rawmakase_protocol::request::PreviewKind::OneToOne,
             },
         }],
-        Command::Export { path, max_edge, .. } => vec![Request::Export {
+        Command::Export {
+            path,
+            max_edge,
+            color_space,
+            ..
+        } => vec![Request::Export {
             path: absolute(path)?,
             max_edge: *max_edge,
+            color_space: color_space.map(|s| match s {
+                ColorSpace::Srgb => rawmakase_protocol::request::ColorSpace::Srgb,
+                ColorSpace::AdobeRgb => rawmakase_protocol::request::ColorSpace::AdobeRgb,
+                ColorSpace::Prophoto => rawmakase_protocol::request::ColorSpace::Prophoto,
+            }),
         }],
         Command::Preview { path, max_edge, .. } => vec![Request::Preview {
             path: absolute(path)?,
@@ -492,6 +602,8 @@ fn wait_loaded(connection: &Connection, id: Option<i64>, seconds: u64) -> Result
     }
 }
 
+/// Runs `cli`'s command against the running app and prints the answer; `controls`
+/// prints the device's mapping without asking the app.
 pub fn run(cli: Cli) -> Result<(), String> {
     if let Command::Controls = cli.command {
         for (title, section, key) in [
@@ -579,6 +691,10 @@ pub fn run(cli: Cli) -> Result<(), String> {
     match &cli.command {
         Command::Capabilities
         | Command::Photos { .. }
+        | Command::Collections
+        | Command::CreateCollection { .. }
+        | Command::AddToCollection { .. }
+        | Command::RemoveFromCollection { .. }
         | Command::Presets { .. }
         | Command::Preset { .. }
         | Command::Job { .. }
@@ -650,6 +766,7 @@ mod tests {
             (vec!["rawmakase-ctl", "job", "1"], "job"),
             (vec!["rawmakase-ctl", "presets"], "presets"),
             (vec!["rawmakase-ctl", "build-previews"], "build_previews"),
+            (vec!["rawmakase-ctl", "collections"], "collections"),
             (
                 vec!["rawmakase-ctl", "build-previews", "--kind", "one-to-one"],
                 "build_previews",
@@ -749,6 +866,45 @@ mod tests {
     }
 
     #[test]
+    fn collection_commands_become_requests() {
+        let parse = |args: &[&str]| {
+            let mut all = vec!["rawmakase-ctl"];
+            all.extend_from_slice(args);
+            requests(&Cli::try_parse_from(all).unwrap().command).unwrap()
+        };
+        assert_eq!(
+            parse(&["photos", "--captured", "2026-09-25"]),
+            [
+                json!({"cmd": "photos", "query": "", "offset": 0, "limit": 100, "captured": "2026-09-25"})
+            ]
+        );
+        assert_eq!(
+            parse(&["create-collection", "--set", "Kansai trip"]),
+            [json!({"cmd": "create_collection", "kind": "set", "name": "Kansai trip"})]
+        );
+        assert_eq!(
+            parse(&["create-collection", "09-25", "--parent", "4", "7", "8"]),
+            [
+                json!({"cmd": "create_collection", "kind": "collection", "name": "09-25",
+                    "parent_id": 4, "photo_ids": [7, 8]})
+            ]
+        );
+        assert_eq!(
+            parse(&["add-to-collection", "5", "7", "8"]),
+            [json!({"cmd": "add_to_collection", "collection_id": 5, "photo_ids": [7, 8]})]
+        );
+        assert_eq!(
+            parse(&["remove-from-collection", "5", "8"]),
+            [json!({"cmd": "remove_from_collection", "collection_id": 5, "photo_ids": [8]})]
+        );
+        // A set takes no photos, and a change names at least one.
+        assert!(
+            Cli::try_parse_from(["rawmakase-ctl", "create-collection", "--set", "a", "7"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["rawmakase-ctl", "add-to-collection", "5"]).is_err());
+    }
+
+    #[test]
     fn dial_turns_are_relative_cc_values() {
         assert_eq!(dial_values(1), [1]);
         assert_eq!(dial_values(-1), [127]);
@@ -773,6 +929,30 @@ mod tests {
         assert_eq!(
             requests(&cli.command).unwrap(),
             [json!({"cmd": "set", "param": "exposure", "value": 0.5})]
+        );
+    }
+
+    /// `export --color-space` is forwarded to the socket by its names; without it
+    /// the request leaves the space out, which means sRGB.
+    #[test]
+    fn export_forwards_its_color_space() {
+        let path = std::env::temp_dir().join("e.tif");
+        let path = path.to_str().unwrap();
+        let cli = Cli::try_parse_from(["rawmakase-ctl", "export", path]).unwrap();
+        assert_eq!(
+            requests(&cli.command).unwrap(),
+            [json!({"cmd": "export", "path": path})]
+        );
+        for name in ["srgb", "adobe-rgb", "prophoto"] {
+            let cli = Cli::try_parse_from(["rawmakase-ctl", "export", path, "--color-space", name])
+                .unwrap();
+            assert_eq!(
+                requests(&cli.command).unwrap(),
+                [json!({"cmd": "export", "path": path, "color_space": name})]
+            );
+        }
+        assert!(
+            Cli::try_parse_from(["rawmakase-ctl", "export", path, "--color-space", "p3"]).is_err()
         );
     }
 }

@@ -48,13 +48,13 @@ use super::tree_copy::{Entry, walk};
 use super::{
     BatchId, FileOpError, Plan, Summary, Trash, TrashError, TrashReceipt, TrashSupport, TreeCounts,
 };
-use crate::storage::fsops::{EntryKind, FileId, VolumeKind};
+use crate::fsops::{EntryKind, FileId, VolumeKind};
 use anyhow::{Context, Result};
+use rawmakase_cancel::Cancel;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// What a folder Trash item journals (as its `preconditions`). Every field
 /// added later must default when absent, so this release's journal reads
@@ -126,7 +126,7 @@ pub(super) const MAY_BE_IN_TRASH: &str = "it may be in the Trash";
 const SYSTEM_FILES: [&str; 3] = [".ds_store", "thumbs.db", "desktop.ini"];
 
 /// Whether `rel`, a file of the tree, is one the system writes on its own.
-fn exempt(rel: &Path) -> bool {
+pub(super) fn exempt(rel: &Path) -> bool {
     rel.file_name()
         .and_then(OsStr::to_str)
         .is_some_and(|n| SYSTEM_FILES.contains(&n.to_ascii_lowercase().as_str()))
@@ -154,12 +154,55 @@ pub(super) fn plan(
     folder: &str,
     batch: BatchId,
 ) -> Result<Plan, FileOpError> {
-    let refuse = |why: &str| FileOpError::Destination(why.to_string());
     if folder.is_empty() {
-        return Err(refuse(ROOT));
+        return Err(FileOpError::Destination(ROOT.into()));
     }
     known(catalog, root, folder)?;
-    let computer = &catalog.computer.id;
+    plan_known(catalog, disk, trash, root, folder, batch)
+}
+
+/// Plans putting the folder at logical path `folder` of `root` in `trash`
+/// once a merge emptied it ([`super::merge`]): as [`plan`] does, but for a
+/// folder the catalog may have no folder of its own at or below any more
+/// (its folders moved whole into the folder it was merged with). `None`
+/// when it holds anything but the files the system writes on its own: a
+/// photo of the catalog, any other file, or a folder, which is one the
+/// merge left where it is (the catalog doesn't know it, or a file there has
+/// its name); or when it can't go to the Trash. The folders merged into it
+/// are planned first, deepest first, so those emptied are gone by then.
+pub(super) fn plan_emptied(
+    catalog: &Catalog,
+    disk: &dyn Disk,
+    trash: &dyn Trash,
+    root: RootId,
+    folder: &str,
+    batch: BatchId,
+) -> Option<TrashTree> {
+    if folder.is_empty() {
+        return None;
+    }
+    let plan = plan_known(catalog, disk, trash, root, folder, batch).ok()?;
+    let tree = plan.trash_tree?;
+    let empty = tree.state.photos.is_empty()
+        && tree.state.folders.iter().all(|(_, l)| l == folder)
+        && tree
+            .entries
+            .iter()
+            .all(|e| e.rel.as_os_str().is_empty() || (e.identity.is_some() && exempt(&e.rel)));
+    empty.then_some(tree)
+}
+
+/// [`plan`], for a folder whose root is known.
+fn plan_known(
+    catalog: &Catalog,
+    disk: &dyn Disk,
+    trash: &dyn Trash,
+    root: RootId,
+    folder: &str,
+    batch: BatchId,
+) -> Result<Plan, FileOpError> {
+    let refuse = |why: &str| FileOpError::Destination(why.to_string());
+    let computer = &catalog.opener.computer.id;
     let db = &catalog.db;
     let (anchor, from_path) = logical_anchored(db, computer, root, folder)?
         .ok_or_else(|| refuse("The folder is offline or missing."))?;
@@ -181,7 +224,10 @@ pub(super) fn plan(
         _ => listed.clone(),
     };
     let spellings = [&listed, &source];
-    if spellings.iter().any(|s| super::plan::protected(s)) {
+    if spellings
+        .iter()
+        .any(|s| super::plan::protected(&catalog.opener, s))
+    {
         return Err(refuse(PROTECTED));
     }
     if spellings.iter().any(|s| holds_own(catalog, s)) {
@@ -266,8 +312,9 @@ pub(super) fn plan(
         computer: computer.clone(),
         kind: Kind::TrashFolder,
         create: None,
-        tree: None,
+        trees: Vec::new(),
         trash_tree: Some(planned),
+        merges: Default::default(),
         items: Vec::new(),
         skipped: Vec::new(),
         summary,
@@ -351,7 +398,7 @@ impl TrashTreeState {
     /// resolves elsewhere, a folder in it has a location of its own,
     /// something else of the catalog is inside it, or a family in it
     /// changed. `None` when everything holds.
-    pub fn check(&self, db: &impl Reads, computer: &str) -> Result<Option<String>> {
+    pub(super) fn check(&self, db: &impl Reads, computer: &str) -> Result<Option<String>> {
         if super::tree::subtree(db, self.root, &self.from)? != self.folders {
             return Ok(Some(CHANGED.into()));
         }
@@ -496,9 +543,9 @@ pub(super) fn run(
     catalog: &mut Catalog,
     planned: &TrashTree,
     involved: bool,
-    cancel: &AtomicBool,
+    cancel: Cancel<'_>,
 ) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return Ok(());
     }
     let state = &planned.state;
@@ -545,14 +592,14 @@ pub(super) fn run(
     };
     let item = journal::item(&catalog.db, id)?.context("the journalled item is gone")?;
     // b. Exactly as planned, right before the Trash.
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return set(catalog, ItemState::NoChange, "Stopped.");
     }
     if let Some(why) = changed(cx.disk, planned, &item) {
         return set(catalog, ItemState::NoChange, &why);
     }
     // The walk takes no Stop: asked again once it is done.
-    if cancel.load(Ordering::Relaxed) {
+    if cancel.is_cancelled() {
         return set(catalog, ItemState::NoChange, "Stopped.");
     }
     // c. One Trash call, by its name as used, or the other spelling of the
@@ -786,7 +833,7 @@ enum Found {
 }
 
 impl ReceiptSeen {
-    pub fn of(disk: &dyn Disk, item: &Item) -> Self {
+    pub(super) fn of(disk: &dyn Disk, item: &Item) -> Self {
         let Some(at) = item.members.first().and_then(|m| m.receipt.clone()) else {
             return Self {
                 at: None,

@@ -7,27 +7,6 @@ use std::{
 };
 use tempfile::{NamedTempFile, PersistError};
 
-/// Per-user data: ~/Library/Application Support/RAWmakase on macOS,
-/// %APPDATA%\RAWmakase on Windows, and $XDG_DATA_HOME/rawmakase (default
-/// ~/.local/share/rawmakase) elsewhere. RAWMAKASE_DATA_DIR overrides all of them.
-pub use rawmakase_protocol::paths::data_dir;
-use rawmakase_protocol::paths::{home, xdg_data_home};
-
-/// This computer's own data folder, never synced: the platform default even
-/// when RAWMAKASE_DATA_DIR points elsewhere (a shared or synced folder), and
-/// Windows's local rather than roaming AppData.
-pub fn local_data_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home().join("Library/Application Support/RAWmakase")
-    } else if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA")
-            .map(|p| PathBuf::from(p).join("RAWmakase"))
-            .unwrap_or_else(|| home().join(".local/share/rawmakase"))
-    } else {
-        xdg_data_home().join("rawmakase")
-    }
-}
-
 /// What persisting does when the destination already exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Replace {
@@ -50,10 +29,22 @@ pub fn stage(
     dir: &Path,
     write: impl FnOnce(&mut NamedTempFile) -> Result<()>,
 ) -> Result<NamedTempFile> {
-    let mut file = NamedTempFile::new_in(dir)?;
+    let mut file = staging_file(dir)?;
     write(&mut file)?;
     file.as_file().sync_all()?;
     Ok(file)
+}
+/// An empty temporary file in `dir`, for a file to be renamed into place there.
+///
+/// Its name doesn't start with a dot: iCloud Drive sets the hidden flag on dot
+/// files in a synced folder, and the flag stays when the file is renamed, so
+/// the finished file would be hidden in Finder (#1084). The `.partial`
+/// extension keeps it out of imports and watched folders.
+pub fn staging_file(dir: &Path) -> io::Result<NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix("rawmakase-")
+        .suffix(".partial")
+        .tempfile_in(dir)
 }
 /// Renames a file from [`stage`] to `path`, in the same folder, durably.
 pub fn persist(staged: NamedTempFile, path: &Path, replace: Replace) -> Result<()> {
@@ -61,7 +52,14 @@ pub fn persist(staged: NamedTempFile, path: &Path, replace: Replace) -> Result<(
         Replace::Overwrite => staged.persist(path),
         Replace::NoClobber => persist_noclobber(staged, path),
     }
-    .map_err(|e| e.error)?;
+    .map_err(|e| match e.error.kind() {
+        // Another writer took the name since the caller looked: the
+        // destination exists, as it would have when the caller looked.
+        io::ErrorKind::AlreadyExists if replace == Replace::NoClobber => {
+            crate::error::Exists::from_error(e.error.into()).into()
+        }
+        _ => anyhow::Error::from(e.error),
+    })?;
     sync_dir(parent_dir(path))
 }
 /// [`NamedTempFile::persist_noclobber`], also on drives that support neither
@@ -191,7 +189,7 @@ pub fn list_raws(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 /// Camera RAW extensions RAWmakase opens as RAW files, lower case.
-pub const RAW_EXTENSIONS: [&str; 28] = [
+pub(super) const RAW_EXTENSIONS: [&str; 28] = [
     "3fr", "arw", "cr2", "cr3", "crw", "dcr", "dng", "erf", "fff", "gpr", "iiq", "k25", "kdc",
     "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf",
     "srw", "x3f",
@@ -210,16 +208,6 @@ pub fn is_raw(p: &Path) -> bool {
             .is_some_and(|v| RAW_EXTENSIONS.iter().any(|ext| v.eq_ignore_ascii_case(ext)))
 }
 
-/// Search locations for user-installed assets, including the legacy Linux location.
-pub fn asset_dirs() -> Vec<PathBuf> {
-    let mut dirs = vec![data_dir()];
-    let standard = xdg_data_home().join("rawmakase");
-    if !dirs.contains(&standard) {
-        dirs.push(standard);
-    }
-    dirs
-}
-
 /// A bare filename is relative to the current directory, not an empty directory.
 pub fn parent_dir(path: &Path) -> &Path {
     path.parent()
@@ -229,7 +217,94 @@ pub fn parent_dir(path: &Path) -> &Path {
 
 #[cfg(test)]
 mod tests {
+    /// The file managers' thumbnailer (packaging/linux/rawmakase.thumbnailer)
+    /// lists, by shared-mime-info's names, every RAW the decoders open, and
+    /// nothing else: a RAW extension added here without its MIME type, or one
+    /// listed there that RAWmakase doesn't open, fails.
+    #[test]
+    fn the_thumbnailer_lists_every_raw_type_it_opens() {
+        // shared-mime-info's type for each extension (freedesktop.org.xml),
+        // `None` for the RAWs left out: Sigma's Foveon X3Fs, which RAWmakase
+        // doesn't decode (README), and GoPro's GPRs, which it doesn't decode
+        // either and have no type.
+        const TYPES: [(&str, Option<&str>); 28] = [
+            ("3fr", Some("image/x-hasselblad-3fr")),
+            ("arw", Some("image/x-sony-arw")),
+            ("cr2", Some("image/x-canon-cr2")),
+            ("cr3", Some("image/x-canon-cr3")),
+            ("crw", Some("image/x-canon-crw")),
+            ("dcr", Some("image/x-kodak-dcr")),
+            ("dng", Some("image/x-adobe-dng")),
+            ("erf", Some("image/x-epson-erf")),
+            ("fff", Some("image/x-hasselblad-fff")),
+            ("gpr", None),
+            ("iiq", Some("image/x-phaseone-iiq")),
+            ("k25", Some("image/x-kodak-k25")),
+            ("kdc", Some("image/x-kodak-kdc")),
+            ("mef", Some("image/x-mamiya-mef")),
+            ("mos", Some("image/x-leaf-mos")),
+            ("mrw", Some("image/x-minolta-mrw")),
+            ("nef", Some("image/x-nikon-nef")),
+            ("nrw", Some("image/x-nikon-nrw")),
+            ("orf", Some("image/x-olympus-orf")),
+            ("pef", Some("image/x-pentax-pef")),
+            ("raf", Some("image/x-fuji-raf")),
+            ("raw", Some("image/x-panasonic-rw")),
+            ("rw2", Some("image/x-panasonic-rw2")),
+            // Leica's RWL is a Panasonic RW2 by another name.
+            ("rwl", Some("image/x-panasonic-rw2")),
+            ("sr2", Some("image/x-sony-sr2")),
+            ("srf", Some("image/x-sony-srf")),
+            ("srw", Some("image/x-samsung-srw")),
+            ("x3f", None),
+        ];
+        let mut extensions: Vec<&str> = TYPES.iter().map(|(e, _)| *e).collect();
+        extensions.sort_unstable();
+        let mut raws = super::RAW_EXTENSIONS.to_vec();
+        raws.sort_unstable();
+        assert_eq!(
+            extensions, raws,
+            "a RAW extension without its MIME type here"
+        );
+        let mut wanted: Vec<&str> = TYPES.iter().filter_map(|(_, t)| *t).collect();
+        wanted.sort_unstable();
+        wanted.dedup();
+        let entry = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../packaging/linux/rawmakase.thumbnailer"),
+        )
+        .unwrap();
+        let mut listed: Vec<&str> = entry
+            .lines()
+            .find_map(|l| l.strip_prefix("MimeType="))
+            .expect("a MimeType line")
+            .split(';')
+            .filter(|t| !t.is_empty())
+            .collect();
+        listed.sort_unstable();
+        assert_eq!(listed, wanted);
+        assert_eq!(entry.lines().next(), Some("[Thumbnailer Entry]"));
+        assert!(
+            entry
+                .lines()
+                .any(|l| l == "Exec=rawmakase thumbnail --size %s %i %o"),
+            "{entry}"
+        );
+    }
     use super::*;
+    /// A file another writer put at the name before a staged one is kept is
+    /// left alone, and the refusal says the destination exists.
+    #[test]
+    fn keeping_a_file_where_one_appeared_meanwhile_is_refused_as_existing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("out.jpg");
+        let staged = staging_file(dir.path())?;
+        fs::write(&path, b"theirs")?;
+        let e = persist(staged, &path, Replace::NoClobber).unwrap_err();
+        assert!(e.is::<crate::error::Exists>(), "{e:#}");
+        assert_eq!(fs::read(&path)?, b"theirs");
+        Ok(())
+    }
     #[test]
     fn a_raw_is_known_by_its_extension_in_any_case_unless_hidden() {
         for name in ["A.NEF", "a.nef", "A.Nef", "dir.x/B.DNG", "C.cr3", "D.X3F"] {
@@ -277,6 +352,14 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+    /// iCloud Drive marks a dot file in a synced folder hidden, and renaming keeps the
+    /// flag, so a file staged as a dot file can land hidden (#1084).
+    #[test]
+    fn a_staged_file_is_not_a_dot_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = stage(dir.path(), |f| Ok(f.write_all(b"x")?)).unwrap();
+        assert!(!is_hidden(file.path()), "{}", file.path().display());
     }
     #[test]
     #[cfg(unix)]

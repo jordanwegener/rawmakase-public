@@ -1,15 +1,16 @@
 //! Accept worker results at a single generation-checked boundary.
-use super::messages::Topic;
-use super::{
+use crate::app::Module;
+use crate::app::develop::before_after::Side;
+use crate::app::shell::messages::Topic;
+use crate::app::{
     Editor,
     worker::{self, Event, LoadedHeader, Pane, RenderStage, TaskKind},
 };
-use crate::app::Module;
 use crate::export_settings::ExportOptions;
 use eframe::egui;
 
 impl Editor {
-    pub(super) fn events(&mut self, ctx: &egui::Context) {
+    pub(in crate::app) fn events(&mut self, ctx: &egui::Context) {
         // A Point Color sample stops as soon as its tab is no longer where the photo is
         // edited (the Library, Before, another tab), whichever way that happened.
         if self.document.point_color_pick.is_running() && !self.point_color_tab_shown() {
@@ -17,6 +18,7 @@ impl Editor {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                Event::ProfileDownloaded { id, result } => self.profile_downloaded(id, result),
                 Event::CatalogWorking(message) => {
                     self.catalog_work = Some(message);
                 }
@@ -37,6 +39,10 @@ impl Editor {
                 Event::FileOnDiskPicked(photo, file) => {
                     self.activity.finish_dialog();
                     self.start_find_on_disk(photo, file);
+                }
+                Event::CatalogImportPicked(source) => {
+                    self.activity.finish_dialog();
+                    self.start_catalog_import(source, ctx);
                 }
                 Event::FolderSyncApplied(result) => {
                     self.catalog_work = None;
@@ -60,6 +66,12 @@ impl Editor {
                 }
                 Event::RenamePlanned(planned) => self.rename_planned(*planned),
                 Event::FileOpDone(batch, done) => self.file_op_done(batch, *done),
+                Event::ImportVolumes(dialog, drives) => self.import_drives(dialog, drives),
+                Event::ImportFound(found) => self.import_found(*found),
+                Event::ImportScanned(scanned) => self.import_scanned(*scanned),
+                Event::ImportThumbnail(thumbnail) => self.import_thumbnail(*thumbnail),
+                Event::ImportPlanned(planned) => self.import_planned(*planned),
+                Event::ImportDone(run, done) => self.import_done(run, *done),
                 Event::FileOpsRecovered(catalog, recovered) => {
                     self.file_ops_recovered(catalog, *recovered)
                 }
@@ -68,7 +80,7 @@ impl Editor {
                 }
                 Event::CatalogExported(result) => self.catalog_exported(*result),
                 Event::FolderQuestion(question) => {
-                    self.modal = Some(super::Modal::FolderQuestion(*question))
+                    self.modal = Some(crate::app::Modal::FolderQuestion(*question))
                 }
 
                 Event::SystemProbed { generation, system } => {
@@ -76,13 +88,17 @@ impl Editor {
                 }
                 Event::Monitor(p) => {
                     self.activity.finish_dialog();
-                    self.view.monitor = super::monitor::MonitorProfile::Custom(p);
+                    self.view.monitor = crate::app::preferences::monitor::MonitorProfile::Custom(p);
                     let _ = self.save_session();
                     self.schedule();
                 }
                 Event::DecodeCacheFolder(folder) => {
                     self.activity.finish_dialog();
                     self.move_decode_cache(Some(folder));
+                }
+                Event::ExternalEditor(program) => {
+                    self.activity.finish_dialog();
+                    self.add_external_editor(program);
                 }
                 Event::PresetLoad(p) => {
                     self.activity.finish_dialog();
@@ -95,27 +111,26 @@ impl Editor {
                             preset,
                             self.document.edit.recipe(),
                             m,
+                            &self.libraries.lensfun,
                         ))
                     });
                     match loaded {
-                        Ok(r) => {
-                            let old = self.document.edit.replace(r);
-                            // Before the step is taken, as the Presets panel does.
-                            self.ensure_analysis();
-                            self.commit_edit(old.clone(), None);
-                        }
+                        Ok(r) => self.replace_edit(r, None),
                         Err(e) => self.messages.fail(e.to_string()),
                     }
                 }
-                Event::Auto { id, kind, result } if id == self.load.id() => {
-                    self.auto_ready(kind, result)
-                }
+                Event::Auto {
+                    id,
+                    kind,
+                    result,
+                    holder_in_crop,
+                } if id == self.document.load_id() => self.auto_ready(kind, result, holder_in_crop),
                 Event::PointColorSample {
                     id,
                     generation,
                     sampled,
                     result,
-                } if id == self.load.id()
+                } if id == self.document.load_id()
                     && self.document.point_color_pick.is_running()
                     && self.document.point_color_pick.id() == generation =>
                 {
@@ -126,7 +141,7 @@ impl Editor {
                     generation,
                     sampled,
                     result,
-                } if id == self.load.id()
+                } if id == self.document.load_id()
                     && self.document.targeted_pick.is_running()
                     && self.document.targeted_pick.id() == generation =>
                 {
@@ -137,33 +152,44 @@ impl Editor {
                     generation,
                     analysed,
                     result,
-                } if id == self.load.id() => self.upright_ready(generation, &analysed, result),
+                } if id == self.document.load_id() => {
+                    self.upright_ready(generation, &analysed, result)
+                }
                 Event::CameraLook {
                     id,
                     generation,
                     profile,
                     result,
-                } if id == self.load.id() => self.camera_look_ready(generation, profile, result),
+                } if id == self.document.load_id() => {
+                    self.camera_look_ready(generation, profile, result)
+                }
                 Event::CameraThumbnail {
                     id,
                     generation,
                     result,
-                } if id == self.load.id() => self.camera_thumbnail_ready(ctx, generation, result),
+                } if id == self.document.load_id() => {
+                    self.camera_thumbnail_ready(ctx, generation, result)
+                }
                 Event::Straighten {
                     id,
                     generation,
                     analysed,
                     result,
-                } if id == self.load.id() => {
+                } if id == self.document.load_id() => {
                     self.auto_straighten_ready(generation, &analysed, result)
                 }
                 Event::Selection(done) => self.selection_done(*done),
-                Event::ModelInstalled(pack, result) => {
-                    self.selection.models.of_mut(pack).finished(&result);
-                    if result.as_ref().err().is_some_and(|e| e == "Cancelled") {
+                Event::MaskPrepared(prepared) => self.mask_prepared(*prepared),
+                Event::RetouchPrepared(prepared) => self.retouch_prepared(*prepared),
+                Event::AiRemoved(done) => self.ai_remove_done(*done),
+                Event::AiDenoise(update) => self.ai_denoise_update(*update),
+                Event::AiDenoiseStored(path) => self.ai_result_stored(&path),
+                Event::ModelInstalled(result) => {
+                    self.ai_denoise_model.finished(&result);
+                    if matches!(result, Err(crate::model_install::InstallError::Cancelled)) {
                         self.messages.note("Model download cancelled");
                     } else {
-                        self.model_installed(pack, result);
+                        self.model_installed(result);
                     }
                 }
                 Event::Lensfun {
@@ -175,15 +201,12 @@ impl Editor {
                         self.messages.say(level, said);
                     }
                 }
-                Event::ModelRemoved(pack, result) => {
-                    self.selection.models.of_mut(pack).removed(result.is_ok());
+                Event::ModelRemoved(result) => {
+                    self.ai_denoise_model.removed();
                     match result {
-                        Ok(()) => self.messages.done("Selection model removed"),
+                        Ok(()) => self.messages.done("AI Denoise model removed"),
                         Err(e) => self.messages.fail(format!("Model not removed: {e}")),
                     }
-                }
-                Event::CatalogUpgraded { generation, result } => {
-                    self.catalog_upgraded(generation, result)
                 }
                 Event::XmpLibrary { scan, library } => self.presets_scanned(scan, library),
                 Event::PresetScanFailed { scan, error } => self.preset_scan_failed(scan, error),
@@ -192,7 +215,9 @@ impl Editor {
                     profiles,
                     errors,
                     groups,
-                } if id == self.load.id() => {
+                    imported,
+                } if id == self.document.load_id() => {
+                    let before = self.document.edit.recipe().clone();
                     self.document.profiles = profiles;
                     self.document.profile_errors = errors;
                     self.document.profile_groups = groups;
@@ -200,10 +225,14 @@ impl Editor {
                     self.refresh_preset_support();
                     if let Some(text) = self.document.pending_lightroom.take() {
                         self.apply_lightroom_edits(&text);
-                        // The Lightroom edit is the starting point, not an unsaved change.
-                        self.document.edit.save_state_mut().saved();
+                    }
+                    if imported {
+                        let current = self.unchanged_current_photo(&before);
+                        self.refresh_library_defaults_preserving(current);
                     }
                 }
+                // Profiles imported for a photo no longer open: none keeps its preview.
+                Event::Profiles { imported: true, .. } => self.refresh_library_defaults(),
                 Event::Import(kind, paths) => {
                     self.activity.finish_dialog();
                     self.import(kind, paths, ctx);
@@ -212,7 +241,16 @@ impl Editor {
                     self.onboarding_scanned(generation, *found)
                 }
                 Event::Imported(summary) => self.imported(*summary, ctx),
+                Event::ProfilesManaged(done) => self.profiles_managed(*done),
+                Event::RawDefaultProfiles(listed) => self.raw_default_profiles_ready(*listed),
                 Event::Synced(result) => self.synced(*result),
+                Event::PresetsExported(result) => {
+                    self.activity.finish_dialog();
+                    match result {
+                        Ok(done) => self.messages.done(done),
+                        Err(e) => self.messages.fail(e),
+                    }
+                }
                 Event::PresetSave(p) => {
                     self.activity.finish_dialog();
                     let m = self.document.metadata.clone().unwrap_or_default();
@@ -221,9 +259,11 @@ impl Editor {
                         Err(e) => self.messages.fail(e.to_string()),
                     }
                 }
-                Event::Header(header) if header.id == self.load.id() => self.header_ready(*header),
+                Event::Header(header) if header.id == self.document.load_id() => {
+                    self.header_ready(*header)
+                }
                 Event::StandIn(stand_in) => self.stand_in_ready(ctx, *stand_in),
-                Event::Embedded { id, image: im } if id == self.load.id() => {
+                Event::Embedded { id, image: im } if id == self.document.load_id() => {
                     // The stored preview, which shows the edit, stays until the
                     // first render.
                     if self.preview.stand_in.is_some() {
@@ -252,16 +292,26 @@ impl Editor {
                         [im.width(), im.height()],
                         im.as_raw(),
                         Some(navigator),
+                        None,
                     );
                     self.preview.embedded = true;
-                    self.preview.mode = super::state::TextureMode::Whole;
-                    // Uncropped, so it is placed by the photo's crop once that is known.
+                    self.preview.mode = crate::app::develop::state::TextureMode::Whole;
+                    // Placed by the photo's crop once that is known: the whole frame
+                    // until then, or the camera's own crop when the JPEG is of that
+                    // (`viewport::embedded_frame`).
                     self.preview.crop = Some([0., 0., 1., 1.]);
+                    self.preview.straighten = None;
                     self.preview.status = "Camera preview • developing RAW…".into();
                 }
-                Event::Ready { id, full, status } if id == self.load.id() => {
+                Event::Ready {
+                    id,
+                    full,
+                    file,
+                    status,
+                } if id == self.document.load_id() => {
                     self.document.set_image(full);
-                    self.load.finish(id);
+                    self.document.image_file = file;
+                    self.document.finish_load(id);
                     // An Upright mode chosen before the photo decoded still needs analysing.
                     self.ensure_analysis();
                     if !self.document.edit.save_state().is_protected() {
@@ -282,7 +332,16 @@ impl Editor {
                     stage,
                     ..
                 } if id == self.preview.before.task.id() => {
-                    self.before_rendered(ctx, preview, stage, id);
+                    self.side_rendered(Side::Before, ctx, preview, stage, id);
+                }
+                Event::Rendered {
+                    id,
+                    pane: Pane::Reference,
+                    preview,
+                    stage,
+                    ..
+                } if id == self.preview.reference.task.id() => {
+                    self.side_rendered(Side::Reference, ctx, preview, stage, id);
                 }
                 Event::Rendered {
                     id,
@@ -300,6 +359,7 @@ impl Editor {
                     histogram,
                     thumbnail,
                     samples,
+                    scope,
                     stage,
                     status,
                 } => {
@@ -307,12 +367,26 @@ impl Editor {
                         continue;
                     };
                     self.preview.showing(id);
-                    let region = matches!(request.mode, super::state::TextureMode::Region(_));
-                    // A region's own histogram would describe only what is
-                    // visible; the whole photo's follows as `Histogram`.
-                    if !region {
-                        self.preview.histogram = *histogram;
+                    if let Some(recipe) = &request.recipe {
+                        self.view.masking.render_shown(recipe);
                     }
+                    let region = matches!(
+                        request.mode,
+                        crate::app::develop::state::TextureMode::Region(_)
+                    );
+                    // A region's own histogram would describe only what is
+                    // visible; the whole photo's follows as `Histogram`, with its
+                    // vectorscope frame. A Sharpening Alt view is drawn from a
+                    // stripped recipe and leaves the edit's measurements alone.
+                    if !region && !request.sharpening_view {
+                        self.preview.histogram = *histogram;
+                        self.keep_scope_frame(request.recipe.as_ref(), scope);
+                    }
+                    let orientation = request
+                        .recipe
+                        .as_ref()
+                        .map(crate::app::develop::state::Orientation::of);
+                    let straighten = request.recipe.as_ref().map(|r| r.straighten);
                     match preview {
                         worker::Preview::Pixels {
                             image,
@@ -324,47 +398,77 @@ impl Editor {
                             [image.width, image.height],
                             &display_rgb,
                             navigator,
+                            orientation,
                         ),
                         worker::Preview::Texture {
                             id,
                             size,
                             navigator,
-                        } => self.set_presented(region, (id, size), navigator),
+                            hdr,
+                        } => self.set_presented(region, (id, size), navigator, hdr, orientation),
                     }
                     // Pixels asked for by a hover or loupe that has since ended are
                     // not kept.
-                    self.preview.keep_samples(region, samples);
-                    self.preview.samples_recipe = request.recipe;
+                    if !request.sharpening_view {
+                        self.preview.keep_samples(region, samples);
+                        self.preview.samples_recipe = request.recipe;
+                    }
                     self.preview.mode = request.mode;
-                    if !region {
+                    self.preview.region_frame = request.frame;
+                    if region {
+                        self.preview.region_straighten = straighten;
+                    } else {
                         self.preview.crop = Some(request.crop);
+                        self.preview.straighten = straighten;
                     }
                     if stage != RenderStage::Draft {
+                        if request.full_size {
+                            self.start_neighbour_prefetch();
+                        }
                         self.preview.task.finish(id);
                         // The thumbnail is cached under the current edit: an earlier
                         // render an edit overtook shows, but was not rendered with it.
-                        if let Some(small) = thumbnail
-                            && id == self.preview.task.id()
-                        {
-                            self.refresh_library_thumbnail(ctx, small);
+                        if id == self.preview.task.id() {
+                            match thumbnail {
+                                Some(small) => {
+                                    self.refresh_library_thumbnail(ctx, small, request.ai);
+                                }
+                                None => self.ask_library_thumbnail(),
+                            }
                         }
                     }
                     self.preview.status = status;
                     self.messages.settle(Topic::Render);
                 }
-                Event::Histogram { id, histogram } if self.preview.request(id).is_some() => {
-                    self.preview.histogram = *histogram;
+                Event::Histogram {
+                    id,
+                    histogram,
+                    scope,
+                } => {
+                    if let Some(request) = self.preview.request(id)
+                        && !request.sharpening_view
+                    {
+                        self.preview.histogram = *histogram;
+                        self.keep_scope_frame(request.recipe.as_ref(), scope);
+                    }
                 }
                 Event::Failed {
                     id,
                     task: TaskKind::Load,
                     error,
-                } if id == self.load.id() => {
+                } if id == self.document.load_id() => {
                     self.document.failed = Some(error.clone());
                     self.messages.fail_on(Topic::Load, error);
-                    self.load.finish(id);
-                    // No render is coming to take over from the stored preview.
+                    self.document.finish_load(id);
+                    // No render is coming to take over from the stored preview,
+                    // or from the camera's: the photo shows it couldn't be opened.
                     self.preview.stand_in = None;
+                    if self.preview.embedded {
+                        self.preview.texture = None;
+                        self.preview.navigator = None;
+                        self.preview.embedded = false;
+                        self.preview.status.clear();
+                    }
                 }
                 Event::Failed {
                     id,
@@ -372,14 +476,16 @@ impl Editor {
                     error,
                 } if id == self.preview.task.id() => {
                     self.messages.fail_on(Topic::Render, error);
+                    // The render's work is over, as when it is shown.
+                    if self.preview.pending.full_size {
+                        self.start_neighbour_prefetch();
+                    }
                     self.preview.task.finish(id);
                     self.preview.stand_in = None;
-                    // A failed render on the GPU retires Before's textures too: render
-                    // Before again, not the edit that failed.
-                    let before = &mut self.preview.before;
-                    if before.texture.is_none() && before.region.is_none() {
-                        before.forget_job();
-                        self.schedule_before();
+                    // A failed render on the GPU retires the sides' textures too:
+                    // render them again, not the edit that failed.
+                    if self.forget_retired_sides(None) {
+                        self.schedule_sides();
                     }
                 }
                 Event::Failed {
@@ -387,13 +493,14 @@ impl Editor {
                     task: TaskKind::Render(Pane::Before),
                     error,
                 } if id == self.preview.before.task.id() => {
-                    self.messages.warn(format!("Before: {error}"));
-                    self.preview.before.task.finish(id);
-                    // A failed render on the GPU retires the edit's textures too: render
-                    // the edit again. Before keeps its failed job, so it is not retried.
-                    if self.preview.texture.is_none() && self.preview.region.is_none() {
-                        self.schedule();
-                    }
+                    self.side_failed(Side::Before, id, &error);
+                }
+                Event::Failed {
+                    id,
+                    task: TaskKind::Render(Pane::Reference),
+                    error,
+                } if id == self.preview.reference.task.id() => {
+                    self.side_failed(Side::Reference, id, &error);
                 }
                 Event::Failed {
                     id,
@@ -402,81 +509,105 @@ impl Editor {
                 } if id == self.preview.magnifier.task.id() => {
                     self.messages.warn(format!("Magnifier: {error}"));
                     self.preview.magnifier.task.finish(id);
-                    // A failed render on the GPU retires the edit's textures too: render
-                    // the edit again. The magnifier keeps its failed job, so it is not
-                    // retried until the pointer moves.
-                    if self.preview.texture.is_none() && self.preview.region.is_none() {
-                        self.schedule();
-                    }
+                    // A failed render on the GPU retires the edit's and the sides'
+                    // textures too: render them again. The magnifier keeps its failed
+                    // job, so it is not retried until the pointer moves.
+                    self.render_retired(None);
                 }
                 Event::RendererReset(retired) => {
                     self.preview.forget_presented();
                     drop(retired);
                 }
                 Event::DialogClosed => {
+                    self.catalog_work = None;
                     self.activity.finish_dialog();
                 }
+                Event::Extensions(done) => self.extension_done(*done),
+                Event::MergeHdr(done) => self.merge_hdr_done(*done),
+                Event::MergePano(done) => self.merge_pano_done(*done),
+                Event::EditIn(added) => self.edit_added(*added),
+                Event::EditInLooked(looked) => self.sent_looked(*looked),
+                Event::EditInChanged(paths) => self.sent_changed(paths),
+                Event::EditInUnwatched(paths) => self.sent_unwatched(paths),
+                Event::EditInLaunched(launched) => self.editor_launched(*launched),
+                Event::PhotoExported {
+                    ticket,
+                    index,
+                    outcome,
+                } => self.photo_exported(ticket, index, &outcome),
                 Event::BatchExported { ticket, outcomes } => self.batch_exported(ticket, outcomes),
                 _ => {}
             }
         }
     }
-    /// Whether the catalog `l`, opened again after a synchronization, still
-    /// has the photo open in Develop: where its file was found moved, there.
-    fn keeps_open_photo(&self, l: &super::library::Library) -> bool {
-        let Some((id, path)) = &self.relink_open else {
-            return false;
-        };
-        self.document.catalog_photo == Some(*id)
-            && self
-                .library
-                .as_ref()
-                .is_some_and(|old| old.session.catalog.location() == l.session.catalog.location())
-            && l.photo(*id)
-                .is_some_and(|p| path.as_ref().is_none_or(|path| &p.path == path))
+    /// A catalog arrived (opened, or read again after adding or relinking a folder), or
+    /// failed to.
+    pub(in crate::app) fn catalog_ready(
+        &mut self,
+        result: Result<Box<crate::app::library::Library>, String>,
+    ) {
+        self.catalog_arrived(result, None);
     }
-    pub(super) fn catalog_ready(&mut self, result: Result<Box<super::library::Library>, String>) {
+    /// The catalog read again after a synchronization, `follow` naming the photo open in
+    /// Develop and where its file was found moved: it stays open where the catalog still
+    /// lists it there (see [`crate::app::catalog::keeps_open_photo`]).
+    pub(in crate::app) fn catalog_arrived(
+        &mut self,
+        result: Result<Box<crate::app::library::Library>, String>,
+        follow: Option<crate::app::catalog::Follow>,
+    ) {
         self.activity.finish_dialog();
         // Folder locations may have changed with it.
         self.save_computer_name();
         self.preferences.locations = None;
         match result {
-            Ok(mut l) if self.keeps_open_photo(&l) => {
+            Ok(mut l)
+                if crate::app::catalog::keeps_open_photo(
+                    follow.as_ref(),
+                    self.document.catalog_photo,
+                    self.library.as_ref().is_some_and(|old| {
+                        old.session.catalog().location() == l.session.catalog().location()
+                    }),
+                    |id| l.photo(id).map(|p| p.path.clone()),
+                ) =>
+            {
                 // After a synchronization the open photo stays open, its
                 // edit, History and pending save kept; where its file was
                 // found moved, the document follows it.
-                let (_, path) = self.relink_open.take().expect("kept");
+                let (_, path) = follow.expect("kept");
                 if let Some(path) = path {
                     self.document.relink(path);
                 }
                 self.onboarding.catalog_error = None;
                 self.messages.absorb(&mut l.messages);
-                l.set_defaults(self.raw_defaults.clone());
+                l.set_defaults(self.preview_defaults());
                 let selected = self.document.catalog_photo;
+                if self
+                    .library
+                    .as_ref()
+                    .is_some_and(|old| old.sidecar_manual_running())
+                {
+                    self.messages.warn("Save Metadata to Files was interrupted");
+                }
                 self.library = Some(l);
                 if let (Some(library), Some(id)) = (&mut self.library, selected) {
-                    library.apply_layout(&self.saved_layout);
+                    library.apply_layout(self.session.layout());
                     library.select(Some(id));
                 }
                 let _ = self.save_session();
             }
             Ok(mut l) => {
-                self.relink_open = None;
                 self.onboarding.catalog_error = None;
-                self.load.invalidate();
                 // The photo being left is Previous, as when moving between photos.
                 if let Some(settings) = self.current_settings() {
                     self.previous_settings = Some(settings);
                 }
-                self.messages.document_closed();
-                self.document.reset(None);
-                self.preview.clear_document();
-                self.presets.clear_document();
-                self.view.clear_document();
+                self.close_document();
                 self.selection.clear_catalog();
+                self.ai_remove.clear_document();
                 if !l.messages.line().is_empty() {
                     self.messages.absorb(&mut l.messages);
-                } else if l.session.photos.is_empty() {
+                } else if l.session.photos().is_empty() {
                     self.messages
                         .note("Catalog ready. Add a folder of photos to begin.");
                 } else {
@@ -485,42 +616,55 @@ impl Editor {
                 // Commands never cross catalogs; reloading this one (after
                 // adding or relinking a folder) keeps them.
                 let reloaded = self.library.as_ref().is_some_and(|old| {
-                    old.session.catalog.location() == l.session.catalog.location()
+                    old.session.catalog().location() == l.session.catalog().location()
                 });
                 if !reloaded {
                     // A folder chosen for removal belongs to the catalog left.
-                    if matches!(self.modal, Some(super::Modal::RemoveFolder(_))) {
+                    if matches!(self.modal, Some(crate::app::Modal::RemoveFolder(_))) {
                         self.modal = None;
                     }
                     self.undo_log.clear();
                     // Photo ids belong to their catalog, and so does the reference.
                     self.clear_reference();
                 }
-                l.set_defaults(self.raw_defaults.clone());
+                l.set_defaults(self.preview_defaults());
                 // A catalog opened (not read again) may have file
                 // operations a crash left unfinished.
                 if !reloaded {
-                    self.recover_files_later(l.session.catalog.location().clone());
+                    self.recover_files_later(l.session.catalog().location().clone());
+                }
+                if self
+                    .library
+                    .as_ref()
+                    .is_some_and(|old| old.sidecar_manual_running())
+                {
+                    self.messages.warn("Save Metadata to Files was interrupted");
                 }
                 self.library = Some(l);
                 self.module = Module::Library;
                 // On launch, return to the folder, photo and module of last time.
-                let restore = self.restore.take();
+                let restore = self.waiting.take_restore();
                 if let Some(library) = &mut self.library {
-                    if let Some(place) = &restore {
-                        library.restore_source(&place.source, place.photo);
+                    if let Some(restore) = &restore {
+                        library.restore_source(&restore.place.source, restore.place.photo);
                     }
                     // The Library as it was shown, on launch and when this
                     // catalog is loaded again (a folder added or relinked);
                     // another catalog starts with every photo shown.
                     if restore.is_some() || reloaded {
-                        library.apply_layout(&self.saved_layout);
+                        library.apply_layout(self.session.layout());
+                    }
+                    if restore.as_ref().is_some_and(|r| r.clear_selection) {
+                        library.select(None);
                     }
                 }
                 // Develop reopens on its photo, even one the filters now hide.
-                if let Some(place) = restore
-                    && place.module == super::library::Module::Develop
-                    && let Some(id) = place.photo.or_else(|| self.library.as_ref()?.selected())
+                if let Some(restore) = restore
+                    && restore.place.module == crate::app::library::Module::Develop
+                    && let Some(id) = restore
+                        .place
+                        .photo
+                        .or_else(|| self.library.as_ref()?.selected())
                 {
                     self.develop_catalog_photo(id);
                 }
@@ -528,8 +672,7 @@ impl Editor {
                 let _ = self.save_session();
             }
             Err(e) => {
-                self.relink_open = None;
-                self.pending_photo = None;
+                self.waiting.failed();
                 self.onboarding.catalog_error = Some(e.clone());
                 self.messages.fail(format!("Catalog operation failed: {e}"));
             }
@@ -539,105 +682,179 @@ impl Editor {
     fn header_ready(&mut self, header: LoadedHeader) {
         let LoadedHeader {
             path: p,
+            from,
+            file,
             metadata: m,
             recipe: r,
             export: ex,
             status,
             ..
         } = header;
-        self.document.file = crate::storage::Identity::read(&p).ok();
+        // Opened from its original, the Library learns which file it is now: a
+        // copy built from another file goes out of date.
+        if from.editable_preview().is_none()
+            && let (Some(l), Some(photo), Some(now)) =
+                (&mut self.library, self.document.catalog_photo, &file)
+        {
+            l.note_original(photo, now);
+        }
+        self.document.file = file;
+        self.document.from = from;
         self.document.metadata = Some(m);
-        self.document.edit.replace(r);
-        self.document.export = ex;
-        self.document.edit.save_state_mut().saved();
         self.messages.settle(Topic::Save);
         self.messages.note(status);
-        if let (Some(l), Some(photo)) = (&self.library, self.document.catalog_photo) {
+        self.document.export = ex;
+        use crate::edit_session::{Opening, Stored};
+        let opening = if let (Some(l), Some(photo)) = (&self.library, self.document.catalog_photo) {
             self.document.lightroom_history = l
                 .session
-                .catalog
+                .catalog()
                 .lightroom_history(photo)
                 .unwrap_or_default();
-            self.document.snapshots.list = l.session.catalog.snapshots(photo).unwrap_or_default();
+            self.document.snapshots.list = l.session.catalog().snapshots(photo).unwrap_or_default();
             // The edit as the catalog stores it, read once: the Lightroom settings
             // applied below are the ones read with it.
-            let record = l.session.catalog.edit_record(photo);
-            let saved = record
-                .as_ref()
+            let start = l
+                .session
+                .catalog()
+                .edit_record(photo)
                 .map_err(|e| anyhow::anyhow!("{e:#}"))
-                .and_then(|r| r.saved(&p));
-            match saved {
-                Ok(Some(saved)) => {
-                    self.document.origin = super::state::EditOrigin::Saved;
-                    self.document.edit.replace(saved.recipe);
+                .and_then(|r| {
+                    crate::edits::Start::capture(
+                        &r,
+                        self.document.original(&p),
+                        self.raw_defaults.clone(),
+                    )
+                });
+            match start {
+                Ok(crate::edits::Start::Saved(saved)) => {
+                    self.document.origin = crate::app::develop::state::EditOrigin::Saved;
                     self.document.export = saved.export;
-                    // A History that cannot be read leaves the edit as it is.
-                    if let Ok(Some(history)) = l.session.catalog.load_history(photo) {
-                        self.document.edit.restore_history(history);
-                    }
-                    self.document.edit.save_state_mut().saved();
-                    self.document.lightroom_notice.clear();
-                    // Masks made from a selection are read from the catalog now. One
-                    // that cannot be leaves the edit and its History as they are, but
-                    // protected: saving it would lose the mask for good.
-                    let refs: Vec<(String, u32, u32)> =
-                        crate::model::masks::bitmap_refs(&self.document.edit.recipe().masks)
-                            .map(|(id, w, h)| (id.to_owned(), w, h))
-                            .collect();
-                    if let Err(e) = crate::storage::mask_assets::ensure_shaped(
-                        refs.iter().map(|(id, w, h)| (id.as_str(), *w, *h)),
-                    ) {
-                        self.document.edit.save_state_mut().protect(e.to_string());
-                        self.document.lightroom_notice = e.to_string();
+                    Opening {
+                        recipe: saved.recipe,
+                        stored: Stored::Edit(l.session.catalog().load_history(photo)),
                     }
                 }
-                Ok(None) => {
-                    self.document.export = ExportOptions::default();
-                    self.document.edit.save_state_mut().saved();
-                    self.document.lightroom_notice.clear();
+                Ok(start) => {
                     // No RAWmakase edit yet: start from the Lightroom edit, as
-                    // Lightroom shows it, once camera profiles are known.
-                    self.document.pending_lightroom =
-                        record.ok().and_then(|r| r.lightroom().map(str::to_owned));
+                    // Lightroom shows it, once camera profiles are known. Without
+                    // one, the raw defaults the photo opened with stay.
+                    self.document.pending_lightroom = match start {
+                        crate::edits::Start::Lightroom(text) => Some(text),
+                        _ => None,
+                    };
                     if self.document.pending_lightroom.is_some() {
-                        self.document.origin = super::state::EditOrigin::Lightroom;
+                        self.document.origin = crate::app::develop::state::EditOrigin::Lightroom;
+                    }
+                    self.document.export = ExportOptions::default();
+                    Opening {
+                        recipe: r,
+                        stored: Stored::Nothing,
                     }
                 }
                 Err(e) => {
                     // Unreadable is not unedited: it must not follow the defaults.
-                    self.document.origin = super::state::EditOrigin::Saved;
-                    self.document.edit.save_state_mut().protect(e.to_string());
-                    self.document.lightroom_notice = e.to_string();
+                    self.document.origin = crate::app::develop::state::EditOrigin::Saved;
+                    Opening {
+                        recipe: r,
+                        stored: Stored::Unreadable(e.to_string()),
+                    }
                 }
             }
-        }
+        } else {
+            Opening {
+                recipe: r,
+                stored: Stored::Nothing,
+            }
+        };
+        self.document.lightroom_notice = self.document.edit.open(opening).unwrap_or_default();
+        // The Library thumbnail the minimap stands in with was made from this edit.
+        self.preview.opened_orientation = Some(crate::app::develop::state::Orientation::of(
+            self.document.edit.recipe(),
+        ));
+        self.preview.library_thumbnail = Some(self.document.edit.recipe().clone());
         self.document.path = Some(p);
         let _ = self.save_session();
     }
 }
 impl Editor {
-    /// After a finished whole-photo render of the current edit, show it as
-    /// the photo's Library and filmstrip thumbnail.
     /// Whether the viewport shows the catalog photo's edit as the library would.
-    pub(super) fn shows_library_edit(&self) -> bool {
+    pub(in crate::app) fn shows_library_edit(&self) -> bool {
+        self.shows_library_edit_but_for_crop()
+            && !self.view.is(crate::app::develop::state::Tool::Crop)
+    }
+    /// [`Self::shows_library_edit`] but for the Crop tool, which shows the photo
+    /// uncropped and so never renders its thumbnail.
+    fn shows_library_edit_but_for_crop(&self) -> bool {
         self.library.is_some()
             && self.document.catalog_photo.is_some()
             && self.document.path.is_some()
             && !self.view.zoom.on
             && !self.view.compare.shows_before()
-            && !self.view.is(super::state::Tool::Crop)
             && self.presets.preview.is_none()
+            && !self.preview.peek.is_peeking()
     }
-    fn refresh_library_thumbnail(&mut self, ctx: &egui::Context, small: image::RgbImage) {
-        if self.preview.mode != super::state::TextureMode::Whole || !self.shows_library_edit() {
+    /// After a finished whole-photo render of the current edit, shows it as
+    /// the photo's Library and filmstrip thumbnail. A render made with a partial
+    /// AI Denoise result is not the photo's thumbnail: the final result's render
+    /// will be.
+    fn refresh_library_thumbnail(
+        &mut self,
+        ctx: &egui::Context,
+        small: image::RgbImage,
+        ai: crate::app::develop::state::RenderedAi,
+    ) {
+        use crate::app::develop::state::RenderedAi;
+        use crate::app::library::PreviewAi;
+        if self.preview.mode != crate::app::develop::state::TextureMode::Whole
+            || !self.shows_library_edit()
+        {
             return;
         }
-        let Ok(json) = serde_json::to_string(self.document.edit.recipe()) else {
-            return;
+        let shows = match ai {
+            _ if !self.document.edit.recipe().ai_denoise.renders() => PreviewAi::Off,
+            RenderedAi::None => PreviewAi::Plain,
+            RenderedAi::Complete => PreviewAi::Finished,
+            RenderedAi::Partial => return,
         };
         let (Some(library), Some(id)) = (&mut self.library, self.document.catalog_photo) else {
             return;
         };
-        library.update_edited(ctx, id, small, json);
+        let rendered = self.document.image_file.as_ref().map(|file| {
+            match self.document.from.editable_preview() {
+                Some(copy) => crate::app::library::RenderedFrom::Copy(&copy.file, file),
+                None => crate::app::library::RenderedFrom::Original(file),
+            }
+        });
+        library.update_edited(ctx, id, rendered, shows, small, self.document.edit.recipe());
+        self.preview.library_thumbnail = Some(self.document.edit.recipe().clone());
+    }
+    /// After a finished whole-photo render with the Crop tool open, asks the
+    /// Library to render the edit as the photo's thumbnail when it changed
+    /// since the thumbnail was made, so a turn or a new crop shows in the
+    /// filmstrip and the grid at once, and still does when Develop is left
+    /// with the tool open (#1330).
+    fn ask_library_thumbnail(&mut self) {
+        if self.preview.mode != crate::app::develop::state::TextureMode::Whole
+            || !self.view.is(crate::app::develop::state::Tool::Crop)
+            || self.library.is_none()
+            || self.document.catalog_photo.is_none()
+            || self.document.path.is_none()
+            || self.view.compare.shows_before()
+            || self.presets.preview.is_some()
+            || self.preview.peek.is_peeking()
+            || self.preview.library_thumbnail.as_ref() == Some(self.document.edit.recipe())
+        {
+            return;
+        }
+        let (Some(library), Some(id)) = (&mut self.library, self.document.catalog_photo) else {
+            return;
+        };
+        library.render_edited(id, self.document.edit.recipe());
+        self.preview.library_thumbnail = Some(self.document.edit.recipe().clone());
     }
 }
+
+#[cfg(test)]
+#[path = "events_editor_tests.rs"]
+mod editor_tests;

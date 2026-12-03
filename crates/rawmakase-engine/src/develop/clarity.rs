@@ -89,6 +89,13 @@ impl ClarityField {
     pub(crate) fn at(&self, sample: ClaritySample, log_lum: f32) -> f32 {
         sample.reconstruct(sample.read(&self.gain), sample.read(&self.guide), log_lum)
     }
+    /// This field with each cell's gain multiplied by `weights` (one per cell).
+    pub(crate) fn scaled(mut self, weights: &[f32]) -> Self {
+        for (g, w) in self.gain.iter_mut().zip(weights) {
+            *g *= w;
+        }
+        self
+    }
     /// GPU layout: measured gains, then their log-luminance guide.
     pub(crate) fn values(&self) -> impl Iterator<Item = f32> + '_ {
         self.gain.iter().chain(self.guide.iter()).copied()
@@ -135,6 +142,19 @@ impl ClarityDetail {
             guide: self.guide.clone(),
         }
     }
+    /// This detail with each cell's gains, at every slider position, multiplied by
+    /// `weights` (one per cell), as [`ClarityField::scaled`] scales one field.
+    pub(crate) fn scaled(&self, weights: &[f32]) -> Self {
+        Self {
+            fits: self.fits.clone().map(|mut fit| {
+                for (g, w) in fit.iter_mut().zip(weights) {
+                    *g *= w;
+                }
+                fit
+            }),
+            guide: self.guide.clone(),
+        }
+    }
     /// Guidance weights do not depend on the slider, so interpolation of the
     /// fitted gains commutes with reconstruction for global and masked Clarity.
     pub(crate) fn at(&self, sample: ClaritySample, amount: f32, log_lum: f32) -> f32 {
@@ -170,7 +190,7 @@ fn coefficients(weights: &[[f32; KNOTS]; 4], base: f32, blurs: [f32; 4]) -> [f32
 /// piecewise linear bilateral filter of Durand and Dorsey, with Gaussian range weights
 /// at levels `range / 2.5` apart. Each level is blurred on a grid reduced to about a
 /// third of its σ and sampled back bilinearly, as a bilateral grid.
-pub(super) fn bilateral<const N: usize>(
+fn bilateral<const N: usize>(
     x: &[f32],
     w: usize,
     h: usize,

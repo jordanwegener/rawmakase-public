@@ -2,8 +2,9 @@
 //!
 //! `Catalog` owns the connection; `schema.sql` owns every table. The catalog's
 //! operations are grouped by what they change: browsing queries and relinking
-//! here, edits in `edits`, virtual copies in `copies`, adding folders in
-//! `ingest`, and everything Lightroom-specific under `lightroom`.
+//! here, collections in `collections`, edits in `edits`, virtual copies in
+//! `copies`, adding folders in `ingest`, and everything Lightroom-specific
+//! under `lightroom`.
 use anyhow::{Result, ensure};
 use db::{Db, Reads, Write, sql};
 use std::path::Path;
@@ -12,14 +13,20 @@ use value::row;
 pub struct Catalog {
     location: CatalogLocation,
     db: Db,
-    /// The computer it is open on, whose folder locations apply.
-    computer: locations::Computer,
+    /// What it was opened with: the computer whose folder locations apply,
+    /// the folders file operations protect and the readers recovery uses.
+    opener: std::sync::Arc<Opener>,
     /// The file object the catalog was when it opened, if that could be
     /// told; file operations check it is still the one at its path.
-    file: Option<crate::storage::fsops::FileId>,
+    file: Option<crate::fsops::FileId>,
+    /// Where values read from it resolve their stored profiles and calibrations.
+    assets: crate::storage::recipe_assets::SharedSource,
+    /// What upgrading it as it opened did.
+    upgraded: Option<format_upgrade::Upgraded>,
 }
 
 mod checksums;
+mod collections;
 mod copies;
 mod db;
 mod defaults;
@@ -27,94 +34,169 @@ mod descriptive;
 mod develop_history;
 mod edit_records;
 mod edit_rows;
+mod editable_previews;
 mod edits;
 mod export_catalog;
 pub mod file_ops;
+mod fingerprint;
 pub mod folder_sync;
 mod format_upgrade;
+mod import_catalog;
 mod info;
 mod ingest;
+mod keywords;
 pub mod legacy_sidecar;
 pub mod lightroom;
+mod lightroom_archive;
 mod location;
 pub mod locations;
 mod mask_assets;
 mod models;
 mod naming;
-// XMP metadata sidecars; `legacy_sidecar` is the old `*.rawmakase.json` edits.
+mod opener;
+mod photo_ids;
+mod photo_uuids;
+mod recipe_assets;
+mod rule_inputs;
 mod sequences;
+#[cfg(any(test, feature = "test-support"))]
+pub mod upgrade_fixtures;
+// XMP metadata sidecars; `legacy_sidecar` is the old `*.rawmakase.json` edits.
 mod sidecar;
 mod snapshots;
+pub mod sort;
 mod stacks;
 mod value;
-pub use crate::ids::{CollectionId, FolderId, PhotoId, RootId, StackId};
+pub use crate::ids::{CollectionId, FolderId, PhotoId, PhotoUuid, RootId, StackId};
 pub use crate::xmp::descriptive::Read as FileMetadata;
 #[doc(hidden)]
 pub use checksums::ReadChecksum;
+pub use collections::{
+    CollectionOptions, Member, MembershipChange, Position, RemovedCollections, SmartRules,
+};
 pub use db::assert_shape as assert_sql_shape;
 pub use defaults::{CameraExifReader, ImportOptions, MetadataDefaults, NewPhotoDefaults};
 pub use descriptive::MetadataSnapshot;
-pub use develop_history::{HistoryUpdate, SavedHistory, SavedStep};
-pub use edits::{EditChange, EditToSave};
+pub use develop_history::{HistoryNotRead, HistoryUpdate, SavedHistory, SavedStep, StoredHistory};
+pub use editable_previews::{
+    EditablePreview, RAWMAKASE_DNG, file_name as editable_preview_file_name,
+    folder as editable_previews_folder,
+};
+pub use edits::PreviewEdit;
+pub use edits::{EditChange, EditToClear, EditToSave};
 pub use export_catalog::{CatalogExport, ExportScope, ExportedFolders};
-pub use ingest::{Ambiguity, Choice, Conflict, IMPORT_BURST_SECONDS, PendingBurstStacks};
+pub use fingerprint::Conditional;
+pub use format_upgrade::{OpeningProgress, Upgraded};
+pub use import_catalog::CatalogImport;
+pub use ingest::{
+    Ambiguity, Choice, Conflict, FileRefusal, FilesAdded, IMPORT_BURST_SECONDS, PendingBurstStacks,
+};
+pub use keywords::{
+    KeywordChange, KeywordRows, ListedKeyword, find_typed_keyword, keyword_labels, labels_of,
+};
 pub use lightroom::HistoryStep;
 pub use location::CatalogLocation;
 pub use locations::{Override, Overrides, RootLocations};
 pub use models::{Collection, CollectionKind, Folder, Photo, QUICK_COLLECTION};
+pub use opener::{FileReaders, Opener};
+pub use rule_inputs::{KeywordNode, RuleTexts};
 pub use sequences::SavedSequence;
-pub use sidecar::{RawXmpReader, SidecarReport, read_file as read_file_metadata, sidecars};
+pub use sidecar::{
+    RawXmpReader, SidecarAcquire, SidecarGuard, SidecarNaming, SidecarReport, SidecarSettings,
+    SidecarSnapshot, WriteOutcome as SidecarWriteOutcome, WriteTarget as SidecarWriteTarget,
+    read_file as read_file_metadata, sidecars, write_file as write_sidecar_file,
+    write_target as sidecar_write_target,
+};
 pub use snapshots::{Snapshot, SnapshotSettings};
 pub use stacks::{
     BurstCandidate, SavedStack, StackChange, StackPlace, StackState, StacksChanged, auto_stacks,
     auto_stacks_with_bursts,
 };
 impl Catalog {
-    pub fn create(path: &Path) -> Result<Self> {
-        ensure!(!path.exists(), "Catalog already exists: {}", path.display());
+    /// [`Opener::create`].
+    fn create_with(path: &Path, opener: std::sync::Arc<Opener>) -> Result<Self> {
+        if path.exists() {
+            return Err(rawmakase_model::error::Exists::new(format!(
+                "Catalog already exists: {}",
+                path.display()
+            ))
+            .into());
+        }
         let parent = crate::storage::parent_dir(path);
         std::fs::create_dir_all(parent)?;
-        let file = tempfile::NamedTempFile::new_in(parent)?;
+        let file = crate::storage::staging_file(parent)?;
         Db::create(file.path())?;
         crate::storage::persist_noclobber(file, path)?;
-        Self::open(path)
+        Self::open_with(path.into(), opener, &mut |_| {})
     }
-    /// Opens a catalog on this computer.
+    /// [`Opener::open_reporting`].
+    fn open_with(
+        location: CatalogLocation,
+        opener: std::sync::Arc<Opener>,
+        progress: &mut dyn FnMut(OpeningProgress),
+    ) -> Result<Self> {
+        let (db, file) = file_ops::opening(&location, || Db::open(&location));
+        let mut catalog = Self {
+            db: db?,
+            assets: recipe_assets::shared_source(&location),
+            location,
+            opener,
+            file,
+            upgraded: None,
+        };
+        catalog.upgrade_on_open(progress)?;
+        catalog.prepare()?;
+        Ok(catalog)
+    }
+    /// A new catalog at `path`, opened as tests open one
+    /// ([`Opener::for_tests`]).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create(path: &Path) -> Result<Self> {
+        Opener::for_tests().create(path)
+    }
+    /// A new catalog at `path`, opened as tests open one with `readers` of
+    /// the photos it adds.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn create_reading(path: &Path, readers: FileReaders) -> Result<Self> {
+        Opener {
+            readers: Some(readers),
+            ..Opener::for_tests()
+        }
+        .create(path)
+    }
+    /// The catalog at `location`, opened as tests open one
+    /// ([`Opener::for_tests`]).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open(location: impl Into<CatalogLocation>) -> Result<Self> {
-        Self::open_as(location, &locations::Computer::this())
+        Opener::for_tests().open(location)
     }
-    /// Opens a catalog on `computer`, whose folder locations apply.
-    ///
-    /// The format is checked before anything is written, and a catalog this
-    /// release can't read is left as it was. An open writes only what is
-    /// missing for this computer, and a catalog that can't be readied isn't
-    /// opened.
+    /// The catalog at `location`, opened on `computer` and otherwise as
+    /// tests open one.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn open_as(
         location: impl Into<CatalogLocation>,
         computer: &locations::Computer,
     ) -> Result<Self> {
-        let location = location.into();
-        let (db, file) = file_ops::opening(&location, || Db::open(&location));
-        let mut catalog = Self {
-            db: db?,
-            location,
-            computer: computer.clone(),
-            file,
-        };
-        catalog.prepare()?;
-        Ok(catalog)
+        Opener::new(computer.clone()).open(location)
+    }
+    /// What the catalog was opened with, which the catalogs it makes are
+    /// opened with too.
+    pub fn opener(&self) -> &Opener {
+        &self.opener
     }
     /// Where the catalog is, to name it and open it again.
     pub fn location(&self) -> &CatalogLocation {
         &self.location
     }
-    /// Readies an open catalog for this computer. Usually there is nothing
-    /// to do, and nothing is written.
+    /// Readies an open catalog for this computer and gives photos older
+    /// releases added their UUIDs. Usually there is nothing to do, and
+    /// nothing is written.
     fn prepare(&mut self) -> Result<()> {
         // The schema is idempotent: a catalog from an earlier release gains the
         // tables added since.
         self.db.apply_schema()?;
-        locations::prepare(&mut self.db, &self.computer)
+        locations::prepare(&mut self.db, &self.opener.computer)?;
+        photo_uuids::prepare(&mut self.db)
     }
     pub fn photos(&self) -> Result<Vec<Photo>> {
         row! {
@@ -129,8 +211,13 @@ impl Catalog {
                 format: String,
                 copy_name: String,
                 master: Option<PhotoId>,
-                keywords: String,
                 has_lightroom_edits: bool,
+            }
+        }
+        row! {
+            struct KeywordRow {
+                photo: PhotoId,
+                keyword: i64,
             }
         }
         let mappings = self.folders()?;
@@ -139,13 +226,25 @@ impl Catalog {
             mappings.into_iter().map(|f| (f.id, f.path)).collect();
         let rows: Vec<PhotoRow> = self.db.read(
             sql!(
-                "SELECT p.id,p.folder,p.filename,p.captured,p.rating,p.flag,p.label,p.format,p.copy_name,p.master_id, COALESCE((SELECT string_agg(k.name, ', ')
-                 FROM photo_keywords pk JOIN keywords k ON k.id=pk.keyword WHERE pk.photo=p.id AND k.name<>''),''),length(COALESCE(p.lightroom_develop,''))>0
+                "SELECT p.id,p.folder,p.filename,p.captured,p.rating,p.flag,p.label,p.format,p.copy_name,p.master_id,length(COALESCE(p.lightroom_develop,''))>0
                  FROM photos p
                  ORDER BY p.captured,p.filename,p.id"
             ),
             &[],
         )?;
+        let mut keywords: std::collections::HashMap<PhotoId, Vec<i64>> =
+            std::collections::HashMap::new();
+        let tags: Vec<KeywordRow> = self.db.read(
+            sql!(
+                "SELECT pk.photo, pk.keyword FROM photo_keywords pk JOIN keywords k ON k.id=pk.keyword
+                 WHERE k.name<>'' ORDER BY pk.photo, k.id"
+            ),
+            &[],
+        )?;
+        for k in tags {
+            keywords.entry(k.photo).or_default().push(k.keyword);
+        }
+        let labels = keywords::keyword_labels(&keywords::keyword_list(&self.db)?);
         Ok(rows
             .into_iter()
             .map(|r| Photo {
@@ -166,7 +265,11 @@ impl Catalog {
                 copy_name: r.copy_name,
                 master: r.master,
                 stack: stacks.get(&r.id).copied(),
-                keywords: r.keywords,
+                keywords: keywords::labels_of(
+                    keywords.get(&r.id).map_or(&[][..], Vec::as_slice),
+                    &labels,
+                ),
+                keyword_ids: keywords.remove(&r.id).unwrap_or_default(),
                 has_lightroom_edits: r.has_lightroom_edits,
             })
             .collect())
@@ -214,106 +317,6 @@ impl Catalog {
             })
             .collect())
     }
-    pub fn collections(&self) -> Result<Vec<Collection>> {
-        row! {
-            struct CollectionRow {
-                id: CollectionId,
-                name: String,
-                parent: Option<CollectionId>,
-                kind: String,
-            }
-        }
-        let rows: Vec<CollectionRow> = self.db.read(
-            sql!("SELECT id, name, parent, kind FROM collections ORDER BY name"),
-            &[],
-        )?;
-        Ok(rows
-            .into_iter()
-            .map(|r| Collection {
-                id: r.id,
-                kind: CollectionKind::from_lightroom(&r.kind, &r.name),
-                name: r.name,
-                parent: r.parent,
-            })
-            .collect())
-    }
-    /// Lightroom's Quick Collection: the one imported with the catalog, or a
-    /// new one made the same way.
-    pub fn quick_collection(&mut self) -> Result<CollectionId> {
-        const KIND: &str = "com.adobe.ag.library.collection";
-        let found = self.db.read_optional(
-            sql!("SELECT id FROM collections WHERE name=?1 AND kind=?2 AND parent IS NULL"),
-            &[&models::QUICK_COLLECTION, &KIND],
-        )?;
-        if let Some(id) = found {
-            return Ok(id);
-        }
-        self.db.write(|w| {
-            w.insert_returning_id(
-                sql!(
-                    "INSERT INTO collections(name, parent, kind) VALUES (?, NULL, ?) RETURNING id"
-                ),
-                &[&models::QUICK_COLLECTION, &KIND],
-            )
-        })
-    }
-    /// Adds `add` to and removes `remove` from a collection, in one transaction.
-    pub fn change_collection(
-        &mut self,
-        collection: CollectionId,
-        add: &[PhotoId],
-        remove: &[PhotoId],
-    ) -> Result<()> {
-        self.db.write(|w| {
-            for photo in add {
-                w.execute(
-                    sql!(
-                        "INSERT INTO collection_photos(collection, photo) VALUES (?, ?)
-                         ON CONFLICT DO NOTHING"
-                    ),
-                    &[&collection, photo],
-                )?;
-            }
-            for photo in remove {
-                w.execute(
-                    sql!("DELETE FROM collection_photos WHERE collection=? AND photo=?"),
-                    &[&collection, photo],
-                )?;
-            }
-            Ok(())
-        })
-    }
-    /// Every collection's photos, by collection.
-    pub fn collection_photos(
-        &self,
-    ) -> Result<std::collections::HashMap<CollectionId, std::collections::HashSet<PhotoId>>> {
-        row! {
-            struct Member {
-                collection: CollectionId,
-                photo: PhotoId,
-            }
-        }
-        let mut members: std::collections::HashMap<_, std::collections::HashSet<_>> =
-            Default::default();
-        let rows: Vec<Member> = self
-            .db
-            .read(sql!("SELECT collection, photo FROM collection_photos"), &[])?;
-        for row in rows {
-            members.entry(row.collection).or_default().insert(row.photo);
-        }
-        Ok(members)
-    }
-    #[cfg(test)]
-    pub(crate) fn collection_members(
-        &self,
-        id: CollectionId,
-    ) -> Result<std::collections::HashSet<PhotoId>> {
-        let members: Vec<PhotoId> = self.db.read(
-            sql!("SELECT photo FROM collection_photos WHERE collection=?"),
-            &[&id],
-        )?;
-        Ok(members.into_iter().collect())
-    }
     /// Every root: where it was added and this computer's location of it.
     pub fn roots(&self) -> Result<Vec<(RootId, String, Option<String>)>> {
         row! {
@@ -328,7 +331,7 @@ impl Catalog {
                 "SELECT r.id,r.original_path,l.path FROM roots r LEFT JOIN folder_locations l
                  ON l.root=r.id AND l.relative_path='' AND l.computer=? ORDER BY r.id"
             ),
-            &[&self.computer.id],
+            &[&self.opener.computer.id],
         )?;
         Ok(rows
             .into_iter()
@@ -350,17 +353,37 @@ impl Catalog {
     /// Sets rating, flag and label of several photos in one transaction:
     /// all of them are saved, or none.
     pub fn set_metadata_of(&mut self, changes: &[(PhotoId, i32, i32, String)]) -> Result<()> {
+        row! {
+            struct Current {
+                rating: i32,
+                flag: i32,
+                label: String,
+            }
+        }
         self.db.write(|w| {
             for (id, rating, flag, label) in changes {
                 ensure!((0..=5).contains(rating), "Rating must be between 0 and 5");
                 ensure!((-1..=1).contains(flag), "Invalid pick/reject flag");
-                ensure!(
-                    w.execute(
-                        sql!("UPDATE photos SET rating=?,flag=?,label=? WHERE id=?"),
-                        &[rating, flag, label, id]
-                    )? == 1,
-                    "Unknown photo"
-                );
+                let current: Option<Current> = w.read_optional(
+                    sql!("SELECT rating, flag, label FROM photos WHERE id=?"),
+                    &[id],
+                )?;
+                let current = current.ok_or_else(|| anyhow::anyhow!("Unknown photo"))?;
+                let mut mask = crate::xmp::sidecar::SidecarFields::EMPTY;
+                if current.rating != *rating {
+                    mask |= crate::xmp::sidecar::SidecarFields::RATING;
+                }
+                if current.flag != *flag {
+                    mask |= crate::xmp::sidecar::SidecarFields::FLAG;
+                }
+                if current.label != *label {
+                    mask |= crate::xmp::sidecar::SidecarFields::LABEL;
+                }
+                w.execute(
+                    sql!("UPDATE photos SET rating=?,flag=?,label=? WHERE id=?"),
+                    &[rating, flag, label, id],
+                )?;
+                sidecar::enqueue_if_auto(w, &[*id], mask)?;
             }
             Ok(())
         })
@@ -385,23 +408,39 @@ mod boundary_tests;
 #[cfg(test)]
 mod checksums_tests;
 #[cfg(test)]
+mod collections_tests;
+#[cfg(test)]
 mod descriptive_tests;
 #[cfg(test)]
 mod edit_rows_tests;
 #[cfg(test)]
+mod editable_previews_tests;
+#[cfg(test)]
 mod export_catalog_tests;
+#[cfg(test)]
+mod fingerprint_tests;
 #[cfg(test)]
 mod format_upgrade_tests;
 #[cfg(test)]
 mod import_bursts_tests;
 #[cfg(test)]
+mod import_catalog_tests;
+#[cfg(test)]
 mod ingest_tests;
+#[cfg(test)]
+mod keywords_tests;
+#[cfg(test)]
+mod lightroom_archive_tests;
 #[cfg(test)]
 mod locations_tests;
 #[cfg(test)]
 mod mask_assets_tests;
 #[cfg(test)]
 mod open_tests;
+#[cfg(test)]
+mod photo_ids_tests;
+#[cfg(test)]
+mod photo_uuids_tests;
 #[cfg(test)]
 mod portability_tests;
 #[cfg(test)]
@@ -411,6 +450,8 @@ pub mod preview_cache;
 mod private_tests;
 #[cfg(test)]
 mod sequences_tests;
+#[cfg(test)]
+mod smart_rules_tests;
 #[cfg(test)]
 mod sql_scan;
 #[cfg(test)]

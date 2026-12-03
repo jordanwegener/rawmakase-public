@@ -113,7 +113,13 @@ fn develop_settings_round_trip_through_the_exported_xmp() -> Result<()> {
     assert!(packet.contains("xmp:CreateDate=\"2018-08-26T10:39:33\""));
     assert!(packet.contains("coffee &amp; books"));
     let preset = crate::xmp::parse(Path::new("export.xmp"), &packet)?;
-    let back = preset.apply(&Recipe::default(), &m, &[], None)?;
+    let back = preset.apply(
+        &Recipe::default(),
+        &m,
+        &[],
+        None,
+        &rawmakase_model::lens::lensfun::installed::Handle::none(),
+    )?;
     for (a, b) in [
         (back.exposure, r.exposure),
         (back.contrast, r.contrast),
@@ -131,10 +137,19 @@ fn develop_settings_round_trip_through_the_exported_xmp() -> Result<()> {
     ] {
         assert!((a - b).abs() < 0.006, "{a} != {b}");
     }
-    assert_eq!(back.crop, r.crop);
+    // Lightroom's corners of the turned crop, to six decimals.
+    assert!(
+        back.crop
+            .iter()
+            .zip(r.crop)
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "{:?}",
+        back.crop
+    );
     assert_eq!(back.curve.points.len(), 3);
     assert_eq!(back.upright, r.upright);
     assert!(back.lens_ca);
+    assert!(back.unknown.is_empty(), "{:?}", back.unknown);
     // Panel switches: an off panel is written and read back; on ones are left out.
     use crate::model::panels::{Panel, PanelState};
     r.panels.set(Panel::Effects, PanelState::Off);
@@ -146,6 +161,7 @@ fn develop_settings_round_trip_through_the_exported_xmp() -> Result<()> {
         &m,
         &[],
         None,
+        &rawmakase_model::lens::lensfun::installed::Handle::none(),
     )?;
     assert_eq!(back.panels, r.panels);
     Ok(())
@@ -168,8 +184,8 @@ fn a_turned_and_mirrored_crop_round_trips_through_xmp() -> Result<()> {
         straighten: 4.5,
         ..Default::default()
     };
-    crate::develop::turn(&mut r, crate::develop::QuarterTurn::Right);
-    crate::develop::mirror(&mut r, crate::develop::Mirror::Horizontal);
+    crate::model::orientation::turn(&mut r, crate::model::orientation::QuarterTurn::Right);
+    crate::model::orientation::mirror(&mut r, crate::model::orientation::Mirror::Horizontal);
     assert_eq!(r.crop, [0.25, 0.1, 0.875, 0.6]);
     assert_eq!(r.straighten, -4.5);
     let photo = crate::xmp::write::Photo {
@@ -183,15 +199,31 @@ fn a_turned_and_mirrored_crop_round_trips_through_xmp() -> Result<()> {
         &m,
         &[],
         None,
+        &rawmakase_model::lens::lensfun::installed::Handle::none(),
     )?;
-    assert_eq!(back.crop, r.crop);
+    // Lightroom's corners of the turned crop, written to six decimals, give it back
+    // to within their rounding.
+    assert!(
+        back.crop
+            .iter()
+            .zip(r.crop)
+            .all(|(a, b)| (a - b).abs() < 1e-5),
+        "{:?}",
+        back.crop
+    );
     assert_eq!(back.straighten, r.straighten);
     // A lens preset applied on top keeps the crop and angle.
     let lens = r#"<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" crs:LensManualDistortionAmount="20" crs:LensProfileEnable="1"/></rdf:RDF></x:xmpmeta>"#;
-    let lensed = crate::xmp::parse(Path::new("lens.xmp"), lens)?.apply(&back, &m, &[], None)?;
+    let lensed = crate::xmp::parse(Path::new("lens.xmp"), lens)?.apply(
+        &back,
+        &m,
+        &[],
+        None,
+        &rawmakase_model::lens::lensfun::installed::Handle::none(),
+    )?;
     assert_ne!(lensed.lens_manual_distortion, back.lens_manual_distortion);
-    assert_eq!(lensed.crop, r.crop);
-    assert_eq!(lensed.straighten, r.straighten);
+    assert_eq!(lensed.crop, back.crop);
+    assert_eq!(lensed.straighten, back.straighten);
     Ok(())
 }
 /// With Constrain Crop the settings carry the crop as rendered, which Camera Raw renders
@@ -230,6 +262,7 @@ fn constrain_crop_writes_the_crop_as_rendered() -> Result<()> {
         &m,
         &[],
         None,
+        &rawmakase_model::lens::lensfun::installed::Handle::none(),
     )?;
     assert!(back.constrain_crop);
     for (a, b) in back.crop.iter().zip(rendered) {
@@ -309,6 +342,114 @@ fn jpeg_carries_camera_exif_gps_and_xmp() -> Result<()> {
         Replace::NoClobber,
     )?;
     assert!(image::open(&tif).is_ok());
+    Ok(())
+}
+/// The segments of a JPEG up to its scan, each as marker and body, read by
+/// their length fields; `None` where a length does not lead to the next marker.
+fn jpeg_segments(jpeg: &[u8]) -> Option<Vec<(u8, &[u8])>> {
+    let mut out = Vec::new();
+    let mut at = 2;
+    loop {
+        let marker = *jpeg.get(at + 1).filter(|_| jpeg[at] == 0xff)?;
+        if marker == 0xda {
+            return Some(out);
+        }
+        let len = u16::from_be_bytes([*jpeg.get(at + 2)?, *jpeg.get(at + 3)?]) as usize;
+        out.push((marker, jpeg.get(at + 4..at + 2 + len)?));
+        at += 2 + len;
+    }
+}
+
+#[test]
+fn camera_exif_too_large_for_a_jpeg_segment_is_cut_to_fit() -> Result<()> {
+    // A source whose EXIF directory holds more than a JPEG's 64 KB APP1
+    // segment: each value is under the 4096 bytes reading keeps, but there are
+    // twenty of them. The export used to write the segment's length modulo
+    // 65536, which leaves a JPEG whose segments can't be followed.
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.ARW");
+    fs::write(&source, b"source")?;
+    let image = Rendered {
+        width: 8,
+        height: 4,
+        pixels: vec![[0.5; 3]; 32],
+    };
+    let filler = "x".repeat(4000);
+    let mut exif = vec![
+        crate::exif::Field::ascii(0x9003, "2018:08:26 10:39:33"),
+        crate::exif::Field::ascii(0xa434, "FE 55mm F1.8 ZA"),
+    ];
+    exif.extend((0..20).map(|i| crate::exif::Field::ascii(0xa500 + i, &filler)));
+    let embed = Embed {
+        camera: Some(crate::exif::CameraExif {
+            main: vec![
+                crate::exif::Field::ascii(0x010f, "SONY"),
+                crate::exif::Field::ascii(0x0110, "ILCE-7M2"),
+            ],
+            exif,
+            gps: vec![crate::exif::Field::rational(0x0002, 52, 1)],
+        }),
+        ..Default::default()
+    };
+    let jpg = dir.path().join("out.jpg");
+    export_with(
+        &jpg,
+        &source,
+        &image,
+        &Metadata::default(),
+        &ExportOptions::default(),
+        &embed,
+        Replace::NoClobber,
+    )?;
+    let bytes = fs::read(&jpg)?;
+    let segments = jpeg_segments(&bytes).expect("segments that lead to the scan");
+    let exif: Vec<&[u8]> = segments
+        .iter()
+        .filter(|(marker, body)| *marker == 0xe1 && body.starts_with(b"Exif\0\0"))
+        .map(|(_, body)| *body)
+        .collect();
+    assert_eq!(exif.len(), 1);
+    assert!(image::open(&jpg).is_ok());
+    // What matters is kept: the camera, the capture time, the lens and GPS;
+    // only filler is left out.
+    let read = crate::exif::read(&jpg).expect("the export's EXIF");
+    let text = |fields: &[crate::exif::Field], tag| {
+        fields.iter().find(|f| f.tag == tag).and_then(|f| f.text())
+    };
+    assert_eq!(text(&read.main, 0x010f).as_deref(), Some("SONY"));
+    assert_eq!(text(&read.main, 0x0110).as_deref(), Some("ILCE-7M2"));
+    assert_eq!(
+        text(&read.exif, 0x9003).as_deref(),
+        Some("2018:08:26 10:39:33")
+    );
+    assert_eq!(text(&read.exif, 0xa434).as_deref(), Some("FE 55mm F1.8 ZA"));
+    assert_eq!(read.gps.len(), 1);
+    let kept = read
+        .exif
+        .iter()
+        .filter(|f| (0xa500..0xa514).contains(&f.tag))
+        .count();
+    assert!((1..20).contains(&kept), "{kept} of the 20 fillers kept");
+    // TIFF and PNG have no such limit: they keep all of it.
+    for name in ["out.tif", "out.png"] {
+        let path = dir.path().join(name);
+        export_with(
+            &path,
+            &source,
+            &image,
+            &Metadata::default(),
+            &ExportOptions::default(),
+            &embed,
+            Replace::NoClobber,
+        )?;
+        let read = crate::exif::read(&path).expect("the export's EXIF");
+        let kept = read
+            .exif
+            .iter()
+            .filter(|f| (0xa500..0xa514).contains(&f.tag))
+            .count();
+        assert_eq!(kept, 20, "{name}");
+    }
     Ok(())
 }
 #[test]
@@ -589,8 +730,8 @@ fn export_refuses_to_destroy_a_raw_the_source_or_an_existing_file() -> Result<()
     let m = Metadata::default();
     let options = ExportOptions::default();
     // Each of these is a refusal, so succeeding at all is the failure.
-    let message = |r: anyhow::Result<()>| match r {
-        Ok(()) => panic!("export unexpectedly succeeded"),
+    let message = |r: anyhow::Result<Option<String>>| match r {
+        Ok(_) => panic!("export unexpectedly succeeded"),
         Err(e) => e.to_string(),
     };
 
@@ -636,6 +777,11 @@ fn export_refuses_to_destroy_a_raw_the_source_or_an_existing_file() -> Result<()
         )),
         "Destination already exists"
     );
+    assert!(
+        export(&target, &source, &image, &m, &options, Replace::NoClobber)
+            .unwrap_err()
+            .is::<rawmakase_model::error::Exists>()
+    );
     assert_eq!(fs::read(&target)?, b"previous");
 
     // With it, the file is replaced and no temporary is left behind.
@@ -659,7 +805,7 @@ fn export_refuses_to_destroy_a_raw_the_source_or_an_existing_file() -> Result<()
             &options,
             Replace::NoClobber
         )),
-        "Export extension must be .jpg, .jpeg, .tif, .tiff or .png"
+        "Export extension must be .jpg, .jpeg, .tif, .tiff, .png or .jxl"
     );
     assert!(!webp.exists());
     Ok(())
@@ -818,6 +964,7 @@ fn a_fitted_look_travels_in_extended_xmp() -> Result<()> {
         &m,
         &[],
         None,
+        &rawmakase_model::lens::lensfun::installed::Handle::none(),
     )?;
     assert_eq!(back.profile.as_deref(), Some(&profile));
     Ok(())
@@ -939,76 +1086,81 @@ fn descriptive_fields_are_written_as_lightroom_does() -> Result<()> {
     assert!(packet.contains("xmp:CreateDate=\"2024-05-01T12:30:15.120456+02:00\""));
     Ok(())
 }
-/// An exported XMP reads back with the settings it was written with, and names no
-/// operators: one engine renders every recipe.
-#[test]
-fn exported_xmp_reads_back_its_settings_without_operator_markers() -> Result<()> {
-    use crate::model::recipe::Recipe;
-    let m = Metadata {
-        wb: [2., 1., 1.5],
-        daylight_wb: [2., 1., 1.5],
-        matrix: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-        cam_xyz: [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]],
-        ..Default::default()
-    };
-    let photo = crate::xmp::write::Photo {
-        settings: true,
-        format: "image/jpeg".into(),
-        ..Default::default()
-    };
-    let mut r = Recipe::with_profiles(&m, &[]);
-    r.sharpening = 0.4;
-    r.effects.lens_vignette = -0.3;
-    r.effects.grain = 0.4;
-    r.effects.clarity = 0.3;
-    r.effects.texture = 0.3;
-    r.noise_chroma = 0.3;
-    r.saturation = -0.3;
-    r.vibrance = 0.4;
-    // Black & white, so the packet carries the mix.
-    r.effects.monochrome = true;
-    r.effects.gray_mix[2] = 0.3;
-    let packet = crate::xmp::write::packet(&r, &m, &photo);
-    for marker in [
-        "RAWmakaseOriginal",
-        "RAWmakaseMarkers",
-        "RAWmakaseWhiteBalanceModel",
-    ] {
-        assert!(!packet.contains(marker), "{marker}: {packet}");
-    }
-    let back = crate::xmp::parse(Path::new("export.xmp"), &packet)?.apply(
-        &Recipe::default(),
-        &m,
-        &[],
-        None,
-    )?;
-    let near = |a: f32, b: f32| (a - b).abs() < 1e-2;
-    assert!(near(back.sharpening, r.sharpening));
-    assert!(near(back.effects.lens_vignette, r.effects.lens_vignette));
-    assert!(near(back.effects.grain, r.effects.grain));
-    assert!(near(back.effects.clarity, r.effects.clarity));
-    assert!(near(back.effects.texture, r.effects.texture));
-    assert!(near(back.noise_chroma, r.noise_chroma));
-    assert!(near(back.saturation, r.saturation));
-    assert!(near(back.vibrance, r.vibrance));
-    assert!(near(back.effects.gray_mix[2], r.effects.gray_mix[2]));
-    assert!(back.unknown.is_empty(), "{:?}", back.unknown);
-    Ok(())
-}
 #[test]
 fn a_temporary_file_cut_off_at_exit_is_removed_and_one_done_with_forgotten() -> Result<()> {
-    static WRITING: Writing = Writing(Mutex::new(Vec::new()));
+    let writing = InFlight::default();
     let dir = tempfile::tempdir()?;
     // A worker still writing when the process ends: its file is never dropped.
     let cut_off = NamedTempFile::new_in(dir.path())?;
-    let _unfinished = WRITING.track(cut_off.path());
+    let _unfinished = writing.track(cut_off.path());
     let (_, cut_off) = cut_off.keep()?;
     // One done with, either way, is forgotten.
     let done = NamedTempFile::new_in(dir.path())?;
-    drop(WRITING.track(done.path()));
-    assert_eq!(*WRITING.paths(), std::slice::from_ref(&cut_off));
-    WRITING.remove_all();
+    drop(writing.track(done.path()));
+    assert_eq!(*writing.paths(), std::slice::from_ref(&cut_off));
+    writing.remove_unfinished();
     assert!(!cut_off.exists());
     assert!(done.path().exists());
+    Ok(())
+}
+
+/// An export staged by one program is not another's to delete: exports
+/// recorded nowhere, as the library's are, are left to the program that
+/// wrote them, and one program's cleanup deletes only its own.
+#[test]
+fn one_programs_cleanup_leaves_anothers_exports() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = ExportImage::srgb(Rendered {
+        width: 2,
+        height: 2,
+        pixels: vec![[0.5; 3]; 4],
+    });
+    let stage = |name: &str, in_flight: Option<&InFlight>| {
+        stage_image(
+            &dir.path().join(name),
+            &image,
+            &crate::camera_data::Metadata::default(),
+            &ExportOptions::default(),
+            &Embed::default(),
+            in_flight,
+        )
+    };
+    let (ours, theirs) = (InFlight::default(), InFlight::default());
+    let mine = stage("mine.png", Some(&ours))?;
+    let other = stage("other.png", Some(&theirs))?;
+    let unrecorded = stage("library.png", None)?;
+    ours.remove_unfinished();
+    assert!(!mine.file.path().exists());
+    assert!(other.file.path().exists());
+    assert!(unrecorded.file.path().exists());
+    Ok(())
+}
+/// iCloud Drive marks a dot file in a synced folder hidden, and the flag stays on the
+/// file once it is renamed into place, so an export staged as a dot file can end up
+/// invisible in Finder (#1084).
+#[test]
+fn an_export_is_never_staged_as_a_dot_file() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let image = Rendered {
+        width: 2,
+        height: 2,
+        pixels: vec![[0.5; 3]; 4],
+    };
+    for name in ["out.jpg", "out.tif", "out.png", "out.jxl"] {
+        let staged = stage(
+            &dir.path().join(name),
+            &image,
+            &Metadata::default(),
+            &ExportOptions::default(),
+            &Embed::default(),
+        )?;
+        let path = staged.file.path();
+        assert_eq!(path.parent(), Some(dir.path()), "{name}");
+        assert!(
+            !crate::storage::is_hidden(path),
+            "{name}: {}",
+            path.display()
+        );
+    }
     Ok(())
 }

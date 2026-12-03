@@ -1,8 +1,9 @@
 //! The choices of Lightroom's Export dialog: where the file goes, its name, format,
 //! size and metadata. Saved as `export.json` in the data folder, so the next
 //! export (and Export with Previous) starts from them.
+use crate::color::OutputSpace;
 use crate::storage::RasterFormat;
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -12,13 +13,16 @@ mod tokens;
 pub use rename::RenameSettings;
 pub use saved::{SavedTemplate, SavedTemplates};
 pub use tokens::{
-    BUILTIN, Builtin, DatePart, Def, DisplayError, Field, Menu, Needs, Part, Span, TOKENS, Token,
-    TokenTemplate, builtin, by_label, menu,
+    BUILTIN, Builtin, DatePart, Def, DisplayError, Field, IMPORT_BUILTIN, Menu, Needs, Part, Span,
+    TOKENS, Token, TokenTemplate, builtin, by_label, import_menu, menu,
 };
 
 /// The Export dialog's choice that takes its text from the photo's
 /// copyright, as Lightroom's Simple Copyright Watermark does.
 pub const SIMPLE_COPYRIGHT: &str = "<simple-copyright>";
+
+/// The largest Limit File Size To, in K.
+pub const SIZE_LIMIT_MAX: u32 = 1_000_000;
 
 /// A photo's own export choices, saved with its edit.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,24 +30,59 @@ pub const SIMPLE_COPYRIGHT: &str = "<simple-copyright>";
 pub struct ExportOptions {
     pub quality: u8,
     pub max_edge: u32,
+    /// A JPEG XL export is lossy at `quality` rather than lossless: the Export
+    /// dialog's choice ([`ExportSettings::jxl_lossy`]). Never saved with an edit, so
+    /// the catalog's records are unchanged; lossless otherwise.
+    #[serde(skip)]
+    pub jxl_lossy: bool,
+    /// The largest a JPEG export may be, in bytes, metadata included: the Export
+    /// dialog's Limit File Size To ([`ExportSettings::limit_size`]), which picks the
+    /// highest quality that fits in place of `quality`. Never saved with an edit,
+    /// as [`Self::jxl_lossy`] isn't.
+    #[serde(skip)]
+    pub max_bytes: Option<u64>,
 }
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
             quality: 92,
             max_edge: 0,
+            jxl_lossy: false,
+            max_bytes: None,
         }
     }
 }
+/// Refuses settings that can't be exported, as
+/// [`rawmakase_model::error::Invalid`] saying the formatted message.
+macro_rules! refuse {
+    ($($message:tt)*) => {
+        return Err(rawmakase_model::error::Invalid::new(format!($($message)*)).into())
+    };
+}
+/// [`refuse!`] unless `condition` holds.
+macro_rules! require {
+    ($condition:expr, $($message:tt)*) => {
+        if !$condition {
+            refuse!($($message)*);
+        }
+    };
+}
+
 impl ExportOptions {
+    /// Whether the options are in range. A failure is
+    /// [`rawmakase_model::error::Invalid`].
     pub fn validate(&self) -> Result<()> {
-        ensure!(
+        require!(
             (1..=100).contains(&self.quality),
             "JPEG quality must be 1–100"
         );
-        ensure!(
+        require!(
             self.max_edge <= 30_000,
             "Export edge must not exceed 30000 pixels"
+        );
+        require!(
+            self.max_bytes != Some(0),
+            "A file size limit must be above 0 K"
         );
         Ok(())
     }
@@ -51,12 +90,23 @@ impl ExportOptions {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum Destination {
-    #[default]
     SameFolder,
+    /// The default: an export never lands among the originals, where a name can
+    /// match another photo's file, unless chosen.
+    #[default]
     Desktop,
     Pictures,
     Folder,
 }
+/// The user's own Desktop and Pictures folders, which those destinations
+/// export to, as the caller finds them; without one, that destination has
+/// no folder, as a Folder destination has none until one is chosen.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UserFolders {
+    pub desktop: Option<PathBuf>,
+    pub pictures: Option<PathBuf>,
+}
+
 impl Destination {
     pub const ALL: [Self; 4] = [
         Self::SameFolder,
@@ -83,16 +133,20 @@ pub enum Format {
     Jpeg,
     Tiff,
     Png,
+    /// JPEG XL, lossy or lossless ([`ExportSettings::jxl_lossy`]): 8-bit sRGB, or
+    /// an HDR export's 16-bit PQ or HLG.
+    Jxl,
 }
 impl Format {
     /// The formats an export can be written in.
-    pub const ALL: [Self; 3] = [Self::Jpeg, Self::Tiff, Self::Png];
+    pub const ALL: [Self; 4] = [Self::Jpeg, Self::Tiff, Self::Png, Self::Jxl];
 
     pub fn raster(self) -> RasterFormat {
         match self {
             Format::Jpeg => RasterFormat::Jpeg,
             Format::Tiff => RasterFormat::Tiff,
             Format::Png => RasterFormat::Png,
+            Format::Jxl => RasterFormat::Jxl,
         }
     }
     /// The extension an export is named with.
@@ -103,13 +157,60 @@ impl Format {
         self.raster().mime_type()
     }
     /// The format `path`'s extension names, in any case: .jpg, .jpeg, .tif,
-    /// .tiff or .png.
+    /// .tiff, .png or .jxl.
     pub fn from_path(path: &Path) -> Option<Format> {
         let raster = RasterFormat::of(path)?;
         Self::ALL.into_iter().find(|f| f.raster() == raster)
     }
+    /// Whether an export in this format can be in `space`: ProPhoto RGB is written
+    /// only as 16-bit TIFF, as 8 bits band in so wide a gamut.
+    pub fn supports(self, space: OutputSpace) -> Result<()> {
+        if self == Format::Jxl && space != OutputSpace::Srgb {
+            refuse!("JPEG XL exports are sRGB, or HDR; choose sRGB, HDR export or another format");
+        }
+        if space.needs_sixteen_bits() && self != Format::Tiff {
+            refuse!(
+                "{} exports only as 16-bit TIFF; choose TIFF or another color space",
+                space.label()
+            );
+        }
+        Ok(())
+    }
+    /// Whether an HDR export can be written in this format: TIFF and JPEG XL hold
+    /// HDR pixels, and JPEG and JPEG XL a gain map.
+    pub fn holds_hdr(self) -> bool {
+        matches!(self, Format::Tiff | Format::Jxl | Format::Jpeg)
+    }
+    /// Refuses an HDR export of `output` that `format` can't hold: a gain map in
+    /// anything but JPEG or JPEG XL (or in a gamut other than Rec. 709, its sRGB
+    /// base's), HDR pixels in anything but TIFF and JPEG XL, and linear light in
+    /// anything but TIFF.
+    pub fn check_hdr(format: Format, output: crate::color::hdr_output::HdrOutput) -> Result<()> {
+        use crate::color::hdr_output::HdrGamut;
+        if output.gain_map {
+            require!(
+                matches!(format, Format::Jpeg | Format::Jxl),
+                "Gain maps are written as JPEG or JPEG XL; choose one, or HDR pixels in TIFF"
+            );
+            require!(
+                output.gamut == HdrGamut::Rec709,
+                "A gain map's base is sRGB: choose the Rec. 709 gamut"
+            );
+            return Ok(());
+        }
+        require!(
+            matches!(format, Format::Tiff | Format::Jxl),
+            "HDR pixels are written as TIFF or JPEG XL; choose one, or a gain map for JPEG"
+        );
+        require!(
+            format == Format::Tiff
+                || output.transfer != crate::color::hdr_output::HdrTransfer::Linear,
+            "Linear HDR is written as 32-bit float TIFF only; choose TIFF, PQ or HLG"
+        );
+        Ok(())
+    }
     /// Every extension an export can have, as a sentence lists them:
-    /// ".jpg, .jpeg, .tif, .tiff or .png".
+    /// ".jpg, .jpeg, .tif, .tiff, .png or .jxl".
     pub fn extensions_listed() -> String {
         let extensions: Vec<String> = Self::ALL
             .into_iter()
@@ -223,6 +324,15 @@ pub struct NameFields {
     pub captured: Option<String>,
     /// A virtual copy's name.
     pub copy_name: String,
+    /// The name its file had when it entered the catalog (its master's for
+    /// a virtual copy), with its extension; `None` when the catalog doesn't
+    /// know it, and the Original filename token then gives the current name.
+    pub original_name: Option<String>,
+    /// The number of the Import Photos run naming it (Lightroom's Import #),
+    /// which only that run gives.
+    pub import_number: Option<u32>,
+    /// The Shoot Name typed in Import Photos, which only that run gives.
+    pub shoot_name: Option<String>,
     /// Lens, exposure, focal length, ISO and dimensions; its camera is not
     /// used, see `camera`.
     pub info: crate::metadata::PhotoInfo,
@@ -276,6 +386,9 @@ impl NameFields {
     pub const NONE: NameFields = NameFields {
         captured: None,
         copy_name: String::new(),
+        original_name: None,
+        import_number: None,
+        shoot_name: None,
         info: crate::metadata::PhotoInfo {
             camera: None,
             lens: None,
@@ -422,6 +535,11 @@ impl NameTemplate {
             .as_ref()
             .map_or(self.naming.uses_sequence(), TokenTemplate::uses_sequence)
     }
+    /// Whether it takes Import Photos' Shoot Name: none of Lightroom's
+    /// presets does.
+    pub fn uses_shoot(&self) -> bool {
+        self.tokens.as_ref().is_some_and(TokenTemplate::uses_shoot)
+    }
 }
 
 /// Lightroom's Post-Processing: what happens once an export is written.
@@ -481,8 +599,24 @@ impl Include {
     }
 }
 
+/// What Export's dialog chose. Read and written through serde, it keeps what a
+/// later release chose that this one doesn't know ([`ExportSettings::from_value`]),
+/// so settings kept in an app's own document survive this release saving them
+/// as `export.json` does. The serde form is JSON's: it goes through a
+/// [`serde_json::Value`], and a format that refuses a unit for `None` can't
+/// hold it.
+///
+/// `ExportSettings::serialize` and `ExportSettings::deserialize` called by
+/// path are the derive's reading and writing of the fields, which the serde
+/// traits are built on: they keep a later release's fields but not its
+/// format, color space, Rename To or HDR encoding, and a later color space
+/// read through them exports as sRGB. Use the traits
+/// (`serde_json::from_value`, `serde_json::to_value`) or
+/// [`ExportSettings::from_value`] and [`ExportSettings::to_value`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+// The derive describes the fields; the traits below go through the value form,
+// which keeps a later release's choices.
+#[serde(default, remote = "Self")]
 pub struct ExportSettings {
     pub destination: Destination,
     pub folder: Option<PathBuf>,
@@ -513,7 +647,41 @@ pub struct ExportSettings {
     pub format: Format,
     #[serde(skip)]
     pub later_format: LaterFormat,
+    /// The color space of the pixels and the embedded profile; sRGB in settings
+    /// saved before there was a choice, and standing in for one only a later
+    /// release knows (see [`LaterColorSpace`]), which is refused rather than
+    /// exported as sRGB.
+    #[serde(deserialize_with = "known_or_default")]
+    pub color_space: OutputSpace,
+    #[serde(skip)]
+    pub later_color_space: LaterColorSpace,
+    /// An HDR export's encoding (docs/hdr.md#hdr-export): the edit's HDR master in
+    /// place of its SDR rendition, written as a TIFF. `None`, the default, exports
+    /// SDR in `color_space`. Omitted when `None`, so releases that predate it read the
+    /// settings. One only a later release knows reads as `None` here and is kept
+    /// (see [`LaterHdr`]), refused rather than exported as SDR.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "known_or_default"
+    )]
+    pub hdr: Option<crate::color::hdr_output::HdrOutput>,
+    #[serde(skip)]
+    pub later_hdr: LaterHdr,
     pub quality: u8,
+    /// A JPEG XL export is lossy, at `quality`, rather than lossless. New settings
+    /// start lossy; settings saved before JPEG XL could be lossy lack it and read as
+    /// lossless, as they exported then (the field's own default, not the struct's).
+    #[serde(default)]
+    pub jxl_lossy: bool,
+    /// Lightroom's Limit File Size To, for JPEG: the highest quality whose file,
+    /// metadata included, is at most `size_limit` K, in place of `quality`. When even
+    /// the lowest quality is larger, the smallest file is exported, with a note, as
+    /// Lightroom does. Off in settings saved before there was a choice.
+    pub limit_size: bool,
+    /// The limit in K of 1000 bytes, so a file never exceeds a limit an upload form
+    /// states in either kind of kilobyte.
+    pub size_limit: u32,
     pub resize: bool,
     pub long_edge: u32,
     pub ppi: u32,
@@ -535,6 +703,17 @@ pub struct ExportSettings {
     pub watermark_name: String,
     /// Lightroom's After Export.
     pub after_export: AfterExport,
+    /// Send To: the export destination an extension contributes that the
+    /// files are sent to once written, as `<extension>/<destination>`; none
+    /// sends them nowhere. Omitted when none, as releases before it saved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub send_to: Option<String>,
+    /// The options chosen for each export destination, by
+    /// `<extension>/<destination>`, then by option id: only those changed
+    /// from their default. Kept for destinations not chosen now, so choosing
+    /// one again finds its options.
+    #[serde(skip_serializing_if = "SendToOptions::is_empty")]
+    pub send_to_options: SendToOptions,
     /// Settings a later release added; see [`LaterFields`].
     #[serde(flatten)]
     pub later_fields: LaterFields,
@@ -542,7 +721,7 @@ pub struct ExportSettings {
 impl Default for ExportSettings {
     fn default() -> Self {
         Self {
-            destination: Destination::SameFolder,
+            destination: Destination::default(),
             folder: None,
             subfolder: false,
             subfolder_name: "Exported".into(),
@@ -556,7 +735,14 @@ impl Default for ExportSettings {
             uppercase: false,
             format: Format::Jpeg,
             later_format: LaterFormat::default(),
+            color_space: OutputSpace::Srgb,
+            later_color_space: LaterColorSpace::default(),
+            hdr: None,
+            later_hdr: LaterHdr::default(),
             quality: 92,
+            jxl_lossy: true,
+            limit_size: false,
+            size_limit: 500,
             resize: false,
             long_edge: 2048,
             ppi: 240,
@@ -569,8 +755,24 @@ impl Default for ExportSettings {
             watermark: false,
             watermark_name: SIMPLE_COPYRIGHT.into(),
             after_export: AfterExport::Nothing,
+            send_to: None,
+            send_to_options: SendToOptions::new(),
             later_fields: LaterFields::default(),
         }
+    }
+}
+
+impl Serialize for ExportSettings {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.to_value()
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+impl<'de> Deserialize<'de> for ExportSettings {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_value(serde_json::Value::deserialize(deserializer)?)
+            .map_err(serde::de::Error::custom)
     }
 }
 
@@ -579,6 +781,18 @@ impl Default for ExportSettings {
 /// still finds its choice after this one saves the settings.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LaterFormat(Option<serde_json::Value>);
+
+/// The saved color space when only a later release knows it. Kept and saved
+/// back until a space is chosen, as [`LaterFormat`] is, but never exported as
+/// another: [`ExportSettings::output_space`] refuses it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LaterColorSpace(Option<serde_json::Value>);
+
+/// The saved HDR export when only a later release knows its encoding. Kept and
+/// saved back until HDR export is chosen here, as [`LaterColorSpace`] is, and never
+/// exported as SDR: [`ExportSettings::hdr_output`] refuses it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LaterHdr(Option<serde_json::Value>);
 
 /// The saved Rename To when only a later release knows it, as
 /// [`LaterFormat`] is for the format.
@@ -604,6 +818,11 @@ impl CustomNaming {
         self.0.get("over")
     }
 }
+
+/// [`ExportSettings::send_to_options`]: option values by option id, by
+/// export destination.
+pub type SendToOptions =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, serde_json::Value>>;
 
 /// The saved settings only a later release knows, as they were read. They
 /// mean nothing here and are saved back untouched, so that release still finds
@@ -631,41 +850,38 @@ where
     })
 }
 
-fn path() -> PathBuf {
-    crate::storage::data_dir().join("export.json")
-}
-/// The desktop's own Desktop and Pictures folders: on Linux those named in
-/// user-dirs.dirs (in the desktop's language, or moved by the user), on
-/// Windows those the shell reports (OneDrive backup moves them), and on macOS
-/// those in the home folder. Without one, the folder of that name at home.
-fn desktop() -> PathBuf {
-    user_folder(directories::UserDirs::desktop_dir, "Desktop")
-}
-fn pictures() -> PathBuf {
-    user_folder(directories::UserDirs::picture_dir, "Pictures")
-}
-fn user_folder(folder: fn(&directories::UserDirs) -> Option<&Path>, name: &str) -> PathBuf {
-    let dirs = directories::UserDirs::new();
-    match &dirs {
-        Some(dirs) => folder(dirs).map_or_else(|| dirs.home_dir().join(name), Path::to_path_buf),
-        // UserDirs needs the profile folder from the shell on Windows; the
-        // environment may still name it.
-        None => std::env::home_dir().unwrap_or_default().join(name),
-    }
-}
-
 impl ExportSettings {
-    /// The last export's choices, if there was one.
-    pub fn load() -> Option<Self> {
-        Self::load_from(&path())
-    }
-    pub fn save(&self) -> anyhow::Result<()> {
-        self.save_to(&path())
-    }
     /// The format the user picks, which replaces one from a later release.
     pub fn choose_format(&mut self, format: Format) {
         self.format = format;
         self.later_format = LaterFormat::default();
+    }
+    /// The HDR export the user picks (`None` for SDR), which replaces one from a
+    /// later release.
+    pub fn choose_hdr(&mut self, hdr: Option<crate::color::hdr_output::HdrOutput>) {
+        self.hdr = hdr;
+        self.later_hdr = LaterHdr::default();
+    }
+    /// The color space the user picks, which replaces one from a later release.
+    pub fn choose_color_space(&mut self, space: OutputSpace) {
+        self.color_space = space;
+        self.later_color_space = LaterColorSpace::default();
+    }
+    /// The saved color space only a later release knows, as saved.
+    pub fn later_color_space(&self) -> Option<&serde_json::Value> {
+        self.later_color_space.0.as_ref()
+    }
+    /// The color space to export in, checked with the format before anything
+    /// renders: refused when only a later release knows it, and for ProPhoto RGB in
+    /// a format other than TIFF. Every export checks its settings with this.
+    pub fn output_space(&self) -> Result<OutputSpace> {
+        if let Some(later) = self.later_color_space() {
+            refuse!(
+                "The color space {later} is from a later version of RAWmakase; choose another in the Export dialog"
+            );
+        }
+        self.format.supports(self.color_space)?;
+        Ok(self.color_space)
     }
     /// The Rename To preset the user picks, which replaces a custom template
     /// and a choice from a later release.
@@ -705,44 +921,83 @@ impl ExportSettings {
             .then(|| template.tokens())
             .flatten()
     }
-    fn load_from(path: &Path) -> Option<Self> {
-        let saved: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    /// The settings saved at `path` (the desktop's last export's choices are
+    /// its data folder's `export.json`), or `None` when there are none to
+    /// read: [`ExportSettings::from_value`] of the file.
+    pub fn load_from(path: &Path) -> Option<Self> {
+        Self::from_value(serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?).ok()
+    }
+    /// Saves the settings at `path`, atomically: [`ExportSettings::to_value`].
+    pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
+        crate::storage::atomic_json(path, &self.to_value()?)
+    }
+    /// Settings as saved (`export.json`'s, or a preset's kept in an app's own
+    /// document). A choice only a later release knows (a format, a color space,
+    /// a Rename To, an HDR encoding, or a field) is kept as it was read, to be
+    /// written back by [`ExportSettings::to_value`] until one is chosen here.
+    /// Serde reads an `ExportSettings` this way.
+    pub fn from_value(saved: serde_json::Value) -> serde_json::Result<Self> {
         let later_format = saved
             .get("format")
             .filter(|format| Format::deserialize(*format).is_err())
+            .cloned();
+        let later_color_space = saved
+            .get("color_space")
+            .filter(|space| OutputSpace::deserialize(*space).is_err())
             .cloned();
         let later_naming = saved
             .get("naming")
             .filter(|naming| Option::<Naming>::deserialize(*naming).is_err())
             .cloned();
-        let mut settings = Self::deserialize(saved).ok()?;
+        let later_hdr = saved
+            .get("hdr")
+            .filter(|hdr| Option::<crate::color::hdr_output::HdrOutput>::deserialize(*hdr).is_err())
+            .cloned();
+        // The derive's reading of the fields (`remote = "Self"`), not the trait's.
+        let mut settings = Self::deserialize(saved)?;
+        settings.later_hdr = LaterHdr(later_hdr);
         settings.later_format = LaterFormat(later_format);
+        settings.later_color_space = LaterColorSpace(later_color_space);
         settings.later_naming = LaterNaming(later_naming);
-        Some(settings)
+        Ok(settings)
     }
-    fn save_to(&self, path: &Path) -> anyhow::Result<()> {
-        let mut saved = serde_json::to_value(self)?;
+    /// The settings as they are saved, a later release's choices written back
+    /// where these still stand in for them. Serde writes an `ExportSettings`
+    /// this way.
+    pub fn to_value(&self) -> serde_json::Result<serde_json::Value> {
+        // The derive's writing of the fields (`remote = "Self"`), not the trait's.
+        let mut saved = Self::serialize(self, serde_json::value::Serializer)?;
         // Still the stand-ins they were read as: the later release's choices.
         if let LaterFormat(Some(later)) = &self.later_format
             && self.format == Format::default()
         {
             saved["format"] = later.clone();
         }
+        if let LaterColorSpace(Some(later)) = &self.later_color_space
+            && self.color_space == OutputSpace::default()
+        {
+            saved["color_space"] = later.clone();
+        }
         if let LaterNaming(Some(later)) = &self.later_naming
             && self.naming.is_none()
         {
             saved["naming"] = later.clone();
         }
-        crate::storage::atomic_json(path, &saved)
+        if let LaterHdr(Some(later)) = &self.later_hdr
+            && self.hdr.is_none()
+        {
+            saved["hdr"] = later.clone();
+        }
+        Ok(saved)
     }
     /// The chosen folder, before any subfolder; `None` until a specific
-    /// folder is picked.
-    pub fn base_folder(&self, source: &Path) -> Option<PathBuf> {
+    /// folder is picked, or for the Desktop or Pictures without that folder
+    /// in `places`.
+    pub fn base_folder(&self, source: &Path, places: &UserFolders) -> Option<PathBuf> {
         match self.destination {
             Destination::SameFolder => source.parent().map(Path::to_path_buf),
-            Destination::Desktop => Some(desktop()),
-            Destination::Pictures => Some(pictures()),
+            Destination::Desktop => places.desktop.clone(),
+            Destination::Pictures => places.pictures.clone(),
             Destination::Folder => self.folder.clone(),
         }
     }
@@ -781,26 +1036,77 @@ impl ExportSettings {
         };
         (name, note)
     }
-    /// Where `source` exports to.
-    pub fn target(&self, source: &Path) -> Option<PathBuf> {
-        self.target_for(source, &NameContext::ONE)
+    /// Where `source` exports to, with the user's folders `places`.
+    pub fn target(&self, source: &Path, places: &UserFolders) -> Option<PathBuf> {
+        self.target_for(source, &NameContext::ONE, places)
             .map(|(path, _)| path)
     }
     /// Where `source` exports to at its place in the export, and what its name
     /// has to say.
-    pub fn target_for(&self, source: &Path, at: &NameContext) -> Option<(PathBuf, Vec<String>)> {
-        let mut folder = self.base_folder(source)?;
+    pub fn target_for(
+        &self,
+        source: &Path,
+        at: &NameContext,
+        places: &UserFolders,
+    ) -> Option<(PathBuf, Vec<String>)> {
+        let folder = self.folder_for(source, places)?;
+        let (file, note) = self.file_name_for(source, at);
+        Some((folder.join(file), note))
+    }
+    /// The one folder the files of `sources` export to, its subfolder
+    /// included; `None` when they go to several (beside originals in
+    /// several folders), with no source, and until a specific folder is
+    /// picked.
+    pub fn export_folder<'a>(
+        &self,
+        sources: impl IntoIterator<Item = &'a Path>,
+        places: &UserFolders,
+    ) -> Option<PathBuf> {
+        let mut folders = sources.into_iter().map(|s| self.folder_for(s, places));
+        let first = folders.next()??;
+        folders.all(|f| f.as_ref() == Some(&first)).then_some(first)
+    }
+    /// Where `source` exports to, its subfolder included.
+    fn folder_for(&self, source: &Path, places: &UserFolders) -> Option<PathBuf> {
+        let mut folder = self.base_folder(source, places)?;
         let name = self.subfolder_name.trim();
         if self.subfolder && !name.is_empty() {
             folder.push(name);
         }
-        let (file, note) = self.file_name_for(source, at);
-        Some((folder.join(file), note))
+        Some(folder)
+    }
+    /// The HDR encoding these settings export, if any. It is refused in a format that
+    /// can't hold it ([`Format::check_hdr`]).
+    pub fn hdr_output(&self) -> Result<Option<crate::color::hdr_output::HdrOutput>> {
+        if let LaterHdr(Some(later)) = &self.later_hdr {
+            refuse!(
+                "The HDR export {later} is from a later version of RAWmakase; choose another in the Export dialog"
+            );
+        }
+        if let Some(output) = self.hdr {
+            Format::check_hdr(self.format, output)?;
+            return Ok(Some(output));
+        }
+        Ok(None)
+    }
+    /// What every export checks before anything renders: an HDR export's encoding in
+    /// its format, else the SDR color space in its format ([`Self::output_space`]).
+    /// An HDR export never uses the SDR color space, so that is not checked then.
+    /// A failure, here and in the checks it makes, is
+    /// [`rawmakase_model::error::Invalid`].
+    pub fn check_output(&self) -> Result<()> {
+        if self.hdr_output()?.is_none() {
+            self.output_space()?;
+        }
+        Ok(())
     }
     pub fn options(&self) -> ExportOptions {
         ExportOptions {
             quality: self.quality.clamp(1, 100),
             max_edge: if self.resize { self.long_edge } else { 0 },
+            jxl_lossy: self.jxl_lossy,
+            max_bytes: (self.limit_size && self.format == Format::Jpeg)
+                .then(|| u64::from(self.size_limit.clamp(1, SIZE_LIMIT_MAX)) * 1000),
         }
     }
     pub fn mime_type(&self) -> &'static str {
@@ -829,7 +1135,7 @@ fn name_part(text: &str) -> String {
 }
 
 /// Whether `name` is one of Windows' device names (CON, NUL, COM1…), in any case.
-fn reserved(name: &str) -> bool {
+pub fn reserved(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|device| {
@@ -873,63 +1179,45 @@ pub fn unique(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// The Desktop and Pictures destinations, printed for
-    /// [`desktop_and_pictures_are_the_xdg_user_folders`], which runs this
-    /// test in its own process with its own home and configuration.
     #[test]
-    #[ignore = "run by desktop_and_pictures_are_the_xdg_user_folders"]
-    fn print_desktop_and_pictures() {
-        println!("desktop={}", desktop().display());
-        println!("pictures={}", pictures().display());
-    }
-    /// A desktop in another language, or one the user moved, names its
-    /// folders in user-dirs.dirs; without that file they are under home.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn desktop_and_pictures_are_the_xdg_user_folders() -> anyhow::Result<()> {
-        let home = tempfile::tempdir()?;
-        let config = home.path().join("config");
-        let folders = |config: &Path| -> anyhow::Result<(String, String)> {
-            let out = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "export_settings::tests::print_desktop_and_pictures",
-                ])
-                .args(["--ignored", "--nocapture", "--test-threads=1"])
-                .env("HOME", home.path())
-                .env("XDG_CONFIG_HOME", config)
-                .output()?;
-            let out = String::from_utf8(out.stdout)?;
-            let value = |key: &str| {
-                out.lines()
-                    .find_map(|line| line.split_once(key).map(|(_, value)| value))
-                    .map(str::to_owned)
-                    .unwrap_or_default()
-            };
-            Ok((value("desktop="), value("pictures=")))
+    fn the_desktop_and_pictures_are_the_folders_given() {
+        let source = Path::new("/photos/DSC0001.ARW");
+        let places = UserFolders {
+            desktop: Some("/home/reader/Pulpit".into()),
+            pictures: Some("/srv/photos".into()),
         };
-        let under_home = |name: &str| home.path().join(name).display().to_string();
+        let mut s = ExportSettings::default();
         assert_eq!(
-            folders(&config)?,
-            (under_home("Desktop"), under_home("Pictures"))
+            s.target(source, &places),
+            Some(PathBuf::from("/home/reader/Pulpit/DSC0001.jpg"))
         );
-        std::fs::create_dir_all(&config)?;
-        std::fs::write(
-            config.join("user-dirs.dirs"),
-            "XDG_DESKTOP_DIR=\"$HOME/Pulpit\"\nXDG_PICTURES_DIR=\"/srv/photos\"\n",
-        )?;
+        s.destination = Destination::Pictures;
         assert_eq!(
-            folders(&config)?,
-            (under_home("Pulpit"), "/srv/photos".into())
+            s.base_folder(source, &places),
+            Some(PathBuf::from("/srv/photos"))
         );
-        Ok(())
+        // Without the folder, no folder: never the working one.
+        assert_eq!(s.target(source, &UserFolders::default()), None);
+        s.destination = Destination::Desktop;
+        assert_eq!(s.export_folder([source], &UserFolders::default()), None);
+    }
+    #[test]
+    fn a_first_export_goes_to_the_desktop_and_a_saved_choice_stays() {
+        assert_eq!(ExportSettings::default().destination, Destination::Desktop);
+        let saved = r#"{"destination":"SameFolder"}"#;
+        let read: ExportSettings = serde_json::from_str(saved).unwrap();
+        assert_eq!(read.destination, Destination::SameFolder);
     }
     #[test]
     fn target_follows_destination_subfolder_and_naming() {
+        let none = UserFolders::default();
         let source = Path::new("/photos/2026/DSC0001.ARW");
-        let mut s = ExportSettings::default();
+        let mut s = ExportSettings {
+            destination: Destination::SameFolder,
+            ..Default::default()
+        };
         assert_eq!(
-            s.target(source),
+            s.target(source, &none),
             Some(PathBuf::from("/photos/2026/DSC0001.jpg"))
         );
         s.subfolder = true;
@@ -938,19 +1226,26 @@ mod tests {
         s.format = Format::Tiff;
         s.uppercase = true;
         assert_eq!(
-            s.target(source),
+            s.target(source, &none),
             Some(PathBuf::from("/photos/2026/Exported/DSC0001-web.TIF"))
         );
+        // Beside originals in one folder, that folder's subfolder; in two,
+        // no one folder.
+        let other = Path::new("/photos/2025/DSC0002.ARW");
+        assert_eq!(
+            s.export_folder([source, source], &none),
+            Some(PathBuf::from("/photos/2026/Exported"))
+        );
+        assert_eq!(s.export_folder([source, other], &none), None);
+        assert_eq!(s.export_folder([], &none), None);
         s.destination = Destination::Folder;
-        assert_eq!(s.target(source), None);
-    }
-    #[test]
-    fn each_format_is_named_by_the_extension_it_is_read_back_from() {
-        for format in [Format::Jpeg, Format::Tiff, Format::Png] {
-            let path = PathBuf::from(format!("out.{}", format.extension().to_uppercase()));
-            assert_eq!(Format::from_path(&path), Some(format));
-        }
-        assert_eq!(Format::from_path(Path::new("out.webp")), None);
+        assert_eq!(s.target(source, &none), None);
+        assert_eq!(s.export_folder([source], &none), None);
+        s.folder = Some("/exports".into());
+        assert_eq!(
+            s.export_folder([source, other], &none),
+            Some(PathBuf::from("/exports/Exported"))
+        );
     }
     #[test]
     fn a_format_from_a_later_release_keeps_the_other_settings() {
@@ -982,7 +1277,7 @@ mod tests {
         assert_eq!((read.format, read.quality), (Format::Jpeg, 70));
         assert_eq!(read.folder, Some(PathBuf::from("/x")));
         // A format chosen here replaces it, JPEG too.
-        let mut png = read.clone();
+        let mut png = read;
         png.format = Format::Png;
         png.save_to(&file)?;
         assert_eq!(saved_format(&file)?, "Png");
@@ -998,6 +1293,97 @@ mod tests {
             ExportSettings::load_from(&file).unwrap().save_to(&file)?;
             assert_eq!(saved_format(&file)?, name);
         }
+        Ok(())
+    }
+    /// JPEG XL exports were lossless before they could be lossy, so settings saved
+    /// then still export lossless; new settings start lossy, at the JPEG quality.
+    #[test]
+    fn jpeg_xl_settings_saved_before_lossy_ones_stay_lossless() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("export.json");
+        std::fs::write(&file, r#"{"format":"Jxl","quality":80,"newer_flag":1}"#)?;
+        let mut read = ExportSettings::load_from(&file).unwrap();
+        assert!(!read.jxl_lossy);
+        assert!(!read.options().jxl_lossy);
+        assert_eq!(read.options().quality, 80);
+        read.save_to(&file)?;
+        let written: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        assert_eq!(written["jxl_lossy"], false);
+        assert_eq!(written["newer_flag"], 1);
+        read.jxl_lossy = true;
+        read.save_to(&file)?;
+        let lossy = ExportSettings::load_from(&file).unwrap();
+        assert!(lossy.jxl_lossy && lossy.options().jxl_lossy);
+        let fresh = ExportSettings::default();
+        assert!(fresh.jxl_lossy && fresh.options().jxl_lossy);
+        // An edit's own export options (saved in the catalog) never carry it, and read
+        // as lossless, as the command line exports.
+        let options: ExportOptions = serde_json::from_str(r#"{"quality":80,"max_edge":0}"#)?;
+        assert!(!options.jxl_lossy);
+        assert_eq!(
+            serde_json::to_value(&options)?,
+            serde_json::json!({"quality": 80, "max_edge": 0})
+        );
+        Ok(())
+    }
+    /// Settings kept inside an app's own document (an iPad app's list of export
+    /// presets), read and written through serde as part of it, keep what a later
+    /// release chose (its format, color space, Rename To, HDR encoding and fields)
+    /// exactly as `export.json` does, and the value form says the same.
+    #[test]
+    fn settings_in_a_larger_document_keep_a_later_releases_choices() -> anyhow::Result<()> {
+        #[derive(Serialize, Deserialize)]
+        struct Preset {
+            name: String,
+            settings: ExportSettings,
+        }
+        let later = serde_json::json!({
+            "format": "Webp",
+            "color_space": "FutureSpace",
+            "naming": {"Future": 1},
+            "hdr": {"Future": 2},
+            "sharpen": {"amount": 2},
+            "quality": 80,
+        });
+        let document = serde_json::json!([{"name": "Web", "settings": later}]);
+        let presets: Vec<Preset> = serde_json::from_value(document)?;
+        let settings = &presets[0].settings;
+        assert_eq!((settings.format, settings.quality), (Format::Jpeg, 80));
+        assert!(settings.output_space().is_err(), "a later space is refused");
+        let written = serde_json::to_value(&presets)?;
+        for key in [
+            "format",
+            "color_space",
+            "naming",
+            "hdr",
+            "sharpen",
+            "quality",
+        ] {
+            assert_eq!(written[0]["settings"][key], later[key], "{key}");
+        }
+        // The value form is the same rule.
+        let read = ExportSettings::from_value(later.clone())?;
+        assert_eq!(read, *settings);
+        let value = read.to_value()?;
+        for key in [
+            "format",
+            "color_space",
+            "naming",
+            "hdr",
+            "sharpen",
+            "quality",
+        ] {
+            assert_eq!(value[key], later[key], "{key}");
+        }
+        // The derive's functions, called by path, are the fields alone, as the
+        // type's docs warn.
+        let bare = ExportSettings::deserialize(later)?;
+        assert_eq!(bare.output_space()?, OutputSpace::Srgb);
+        assert!(
+            <ExportSettings as Deserialize>::deserialize(value)?
+                .output_space()
+                .is_err()
+        );
         Ok(())
     }
     #[test]
@@ -1032,6 +1418,145 @@ mod tests {
         assert_eq!(written["newer_flag"], true);
         Ok(())
     }
+    /// Settings saved before the choice export sRGB; each space reads back as saved.
+    #[test]
+    fn the_color_space_is_srgb_unless_chosen_and_reads_back() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("export.json");
+        std::fs::write(&file, r#"{"format":"Tiff","folder":"/x"}"#)?;
+        let read = ExportSettings::load_from(&file).unwrap();
+        assert_eq!(read.color_space, OutputSpace::Srgb);
+        assert_eq!(read.output_space()?, OutputSpace::Srgb);
+        for space in OutputSpace::ALL {
+            let mut settings = read.clone();
+            settings.choose_color_space(space);
+            settings.save_to(&file)?;
+            let back = ExportSettings::load_from(&file).unwrap();
+            assert_eq!(back.output_space()?, space);
+            assert_eq!(back, settings);
+        }
+        Ok(())
+    }
+    /// ProPhoto RGB is written only as 16-bit TIFF: with JPEG or PNG it is refused,
+    /// before anything renders. A JPEG XL is sRGB.
+    #[test]
+    fn prophoto_needs_tiff_and_the_others_take_any_format() {
+        for format in Format::ALL {
+            for space in OutputSpace::ALL {
+                let mut s = ExportSettings::default();
+                s.choose_format(format);
+                s.choose_color_space(space);
+                let allowed = if format == Format::Jxl {
+                    space == OutputSpace::Srgb
+                } else {
+                    space != OutputSpace::ProPhoto || format == Format::Tiff
+                };
+                assert_eq!(s.output_space().is_ok(), allowed, "{format:?} {space:?}");
+                assert_eq!(format.supports(space).is_ok(), allowed);
+            }
+        }
+        let mut s = ExportSettings::default();
+        s.choose_color_space(OutputSpace::ProPhoto);
+        let error = s.output_space().unwrap_err().to_string();
+        assert!(
+            error.contains("ProPhoto RGB") && error.contains("TIFF"),
+            "{error}"
+        );
+    }
+    /// An HDR export only a later release knows, or one with a field only it knows,
+    /// is kept and saved back and refused, never exported as SDR, until HDR export
+    /// is chosen here.
+    #[test]
+    fn an_hdr_export_from_a_later_release_is_kept_and_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("export.json");
+        let saved = |file: &Path| -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::from_str(&std::fs::read_to_string(file)?)?)
+        };
+        for later in [
+            r#"{"gamut":"rec2020","transfer":"future"}"#,
+            r#"{"gamut":"rec2020","transfer":"pq","peak":1000}"#,
+        ] {
+            std::fs::write(&file, format!(r#"{{"format":"Tiff","hdr":{later}}}"#))?;
+            let mut read = ExportSettings::load_from(&file).unwrap();
+            assert!(read.hdr.is_none());
+            let error = read.hdr_output().unwrap_err().to_string();
+            assert!(error.contains("later version"), "{error}");
+            read.quality = 70;
+            read.save_to(&file)?;
+            let back: serde_json::Value = serde_json::from_str(later)?;
+            assert_eq!(saved(&file)?["hdr"], back);
+            read.choose_hdr(None);
+            assert!(read.hdr_output()?.is_none());
+            read.save_to(&file)?;
+            assert!(saved(&file)?.get("hdr").is_none());
+        }
+        // A null HDR export is none, not a later one.
+        std::fs::write(&file, r#"{"format":"Jpeg","hdr":null}"#)?;
+        let read = ExportSettings::load_from(&file).unwrap();
+        assert_eq!(read.hdr_output()?, None);
+        // A gain map only in JPEG, over an sRGB (Rec. 709) base; HDR pixels never in
+        // JPEG.
+        use crate::color::hdr_output::{HdrGamut, HdrOutput};
+        let gain = HdrOutput {
+            gamut: HdrGamut::Rec709,
+            gain_map: true,
+            ..Default::default()
+        };
+        assert!(Format::check_hdr(Format::Jpeg, gain).is_ok());
+        assert!(Format::check_hdr(Format::Tiff, gain).is_err());
+        assert!(Format::check_hdr(Format::Jxl, gain).is_ok());
+        assert!(
+            Format::check_hdr(
+                Format::Jpeg,
+                HdrOutput {
+                    gamut: HdrGamut::Rec2020,
+                    ..gain
+                }
+            )
+            .is_err()
+        );
+        assert!(Format::check_hdr(Format::Jpeg, HdrOutput::default()).is_err());
+        // One this release knows round-trips.
+        let mut known = ExportSettings::default();
+        known.choose_format(Format::Tiff);
+        known.choose_hdr(Some(Default::default()));
+        known.save_to(&file)?;
+        let read = ExportSettings::load_from(&file).unwrap();
+        assert_eq!(read.hdr_output()?, Some(Default::default()));
+        Ok(())
+    }
+    /// A space only a later release knows is kept and saved back, as a later
+    /// format is, but never exported as another: an export refuses it until a space
+    /// is chosen here.
+    #[test]
+    fn a_color_space_from_a_later_release_is_kept_and_refused() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("export.json");
+        let saved = |file: &Path| -> anyhow::Result<serde_json::Value> {
+            Ok(serde_json::from_str(&std::fs::read_to_string(file)?)?)
+        };
+        std::fs::write(&file, r#"{"color_space":"DisplayP3","quality":80}"#)?;
+        let mut read = ExportSettings::load_from(&file).unwrap();
+        assert_eq!(read.quality, 80);
+        assert!(read.later_color_space().is_some());
+        let error = read.output_space().unwrap_err().to_string();
+        assert!(
+            error.contains("DisplayP3") && error.contains("color space"),
+            "{error}"
+        );
+        read.quality = 70;
+        read.save_to(&file)?;
+        assert_eq!(saved(&file)?["color_space"], "DisplayP3");
+        assert_eq!(saved(&file)?["quality"], 70);
+        let mut read = ExportSettings::load_from(&file).unwrap();
+        assert!(read.output_space().is_err());
+        read.choose_color_space(OutputSpace::AdobeRgb);
+        assert_eq!(read.output_space()?, OutputSpace::AdobeRgb);
+        read.save_to(&file)?;
+        assert_eq!(saved(&file)?["color_space"], "AdobeRgb");
+        Ok(())
+    }
     #[test]
     fn settings_this_release_knows_are_saved_as_they_were() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -1048,7 +1573,11 @@ mod tests {
             "start_number",
             "uppercase",
             "format",
+            "color_space",
             "quality",
+            "jxl_lossy",
+            "limit_size",
+            "size_limit",
             "resize",
             "long_edge",
             "ppi",
@@ -1083,6 +1612,33 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn send_to_is_saved_only_when_chosen_and_read_back() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("export.json");
+        let mut settings = ExportSettings::default();
+        settings.save_to(&file)?;
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        assert!(saved.get("send_to").is_none());
+        assert!(saved.get("send_to_options").is_none());
+        settings.send_to = Some("dev.jane.gallery/web".into());
+        settings
+            .send_to_options
+            .entry("dev.jane.gallery/web".into())
+            .or_default()
+            .insert("title".into(), "Wedding".into());
+        settings.save_to(&file)?;
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&file)?)?;
+        assert_eq!(
+            saved["send_to_options"]["dev.jane.gallery/web"]["title"],
+            "Wedding"
+        );
+        let read = ExportSettings::load_from(&file).unwrap();
+        assert_eq!(read.send_to.as_deref(), Some("dev.jane.gallery/web"));
+        assert_eq!(read.send_to_options, settings.send_to_options);
+        assert!(read.later_fields.0.is_empty());
+        Ok(())
+    }
+    #[test]
     fn every_export_extension_and_mime_type_is_what_it_was() {
         for (name, format) in [
             ("a.jpeg", Format::Jpeg),
@@ -1090,16 +1646,23 @@ mod tests {
             ("a.tiff", Format::Tiff),
             ("a.Tiff", Format::Tiff),
             ("a.png", Format::Png),
+            ("a.JXL", Format::Jxl),
         ] {
             assert_eq!(Format::from_path(Path::new(name)), Some(format), "{name}");
         }
+        // Each format is read back from the extension it is named by.
+        for format in Format::ALL {
+            let path = PathBuf::from(format!("a.{}", format.extension().to_uppercase()));
+            assert_eq!(Format::from_path(&path), Some(format), "{path:?}");
+        }
+        assert_eq!(Format::from_path(Path::new("a.webp")), None);
         assert_eq!(
             Format::ALL.map(Format::mime_type),
-            ["image/jpeg", "image/tiff", "image/png"]
+            ["image/jpeg", "image/tiff", "image/png", "image/jxl"]
         );
         assert_eq!(
             Format::extensions_listed(),
-            ".jpg, .jpeg, .tif, .tiff or .png"
+            ".jpg, .jpeg, .tif, .tiff, .png or .jxl"
         );
     }
     #[test]

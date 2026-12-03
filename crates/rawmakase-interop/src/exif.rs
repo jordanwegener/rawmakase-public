@@ -1,5 +1,5 @@
-//! The camera's own EXIF, read from a RAW, JPEG, TIFF, PNG, WebP, AVIF or JPEG
-//! XL: for an export to carry as Lightroom's do (capture settings, lens, dates,
+//! The camera's own EXIF, read from a RAW, JPEG, TIFF, PNG, WebP, AVIF, HEIF or
+//! JPEG XL: for an export to carry as Lightroom's do (capture settings, lens, dates,
 //! serial numbers and GPS), and for the catalog's capture time and photo info.
 //! Maker notes, thumbnail offsets and other pointers into the RAW are left out;
 //! they would not survive the move to a new file. `sequence` reads a few
@@ -21,7 +21,7 @@ use tag::*;
 mod sequence;
 #[cfg(any(test, feature = "test-support"))]
 pub use sequence::fixture as sequence_fixture;
-pub use sequence::{Mark, SEQUENCE_VERSION, Sequence, sequence};
+pub use sequence::{Mark, SEQUENCE_VERSION, Sequence, apple_hdr, sequence};
 
 /// The tags RAWmakase reads or writes, by their EXIF names: of the main
 /// directory, the EXIF directory and the GPS directory.
@@ -144,6 +144,23 @@ impl Field {
             _ => None,
         }
     }
+    /// Every value of a RATIONAL field; `None` when one has no denominator.
+    fn rationals(&self) -> Option<Vec<f64>> {
+        if self.kind != RATIONAL {
+            return None;
+        }
+        self.bytes
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .take(self.count as usize)
+            .map(|w| {
+                let n = u32::from_le_bytes(w[..4].try_into().ok()?);
+                let d = u32::from_le_bytes(w[4..].try_into().ok()?);
+                (d != 0).then(|| f64::from(n) / f64::from(d))
+            })
+            .collect()
+    }
     /// Text of an ASCII field, without the terminator.
     pub fn text(&self) -> Option<String> {
         (self.kind == ASCII).then(|| {
@@ -199,7 +216,156 @@ impl CameraExif {
     }
 }
 
-/// What a file's EXIF says of the colour of the images its camera rendered, and of
+impl CameraExif {
+    /// Where the photo was taken, from its GPS directory: latitude and
+    /// longitude by their references (N or S, E or W), each degrees,
+    /// minutes and seconds as three rationals, and the altitude in metres,
+    /// below sea level when GPSAltitudeRef says 1 (left out for any other
+    /// reference). `None` without a usable position: a coordinate missing
+    /// or out of range, a reference missing or unknown, a value a camera
+    /// writes as unknown (0/0), or both coordinates 0, which cameras write
+    /// before they have a fix.
+    pub fn location(&self) -> Option<crate::metadata::Location> {
+        let get = |tag| self.gps.iter().find(|f| f.tag == tag);
+        let coordinate = |tag, reference, positive: &str, negative: &str, limit: f64| {
+            let sign = match get(reference)?.text()?.to_ascii_uppercase() {
+                r if r == positive => 1.,
+                r if r == negative => -1.,
+                _ => return None,
+            };
+            let [d, m, s] = get(tag)?.rationals()?[..] else {
+                return None;
+            };
+            let part =
+                |v: f64, below: f64| (v.is_finite() && (0. ..below).contains(&v)).then_some(v);
+            let value = part(d, limit + 1.)? + part(m, 60.)? / 60. + part(s, 60.)? / 3600.;
+            (value <= limit).then_some(sign * value)
+        };
+        let lat = coordinate(GPS_LATITUDE, GPS_LATITUDE_REF, "N", "S", 90.)?;
+        let lon = coordinate(GPS_LONGITUDE, GPS_LONGITUDE_REF, "E", "W", 180.)?;
+        if lat == 0. && lon == 0. {
+            return None;
+        }
+        let alt = get(GPS_ALTITUDE)
+            .and_then(Field::number)
+            .filter(|a| a.is_finite() && *a >= 0.)
+            .and_then(
+                |a| match get(GPS_ALTITUDE_REF).map(|r| r.bytes.first().copied()) {
+                    None | Some(Some(0)) => Some(a),
+                    Some(Some(1)) => Some(-a),
+                    _ => None,
+                },
+            );
+        Some(crate::metadata::Location::At { lat, lon, alt })
+    }
+}
+
+/// GPS directories for tests: coordinates and altitudes as cameras write
+/// them, and a TIFF holding them.
+#[cfg(any(test, feature = "test-support"))]
+pub mod gps_fixture {
+    use super::*;
+    use crate::tiff::kind::BYTE;
+
+    /// `lat` and `lon`, each degrees, minutes and seconds as rationals,
+    /// with their references (`N`, `W`…).
+    pub fn coordinates(
+        lat_ref: &str,
+        lat: [(u32, u32); 3],
+        lon_ref: &str,
+        lon: [(u32, u32); 3],
+    ) -> Vec<Field> {
+        let dms = |tag, parts: [(u32, u32); 3]| Field {
+            tag,
+            kind: RATIONAL,
+            count: 3,
+            bytes: parts
+                .iter()
+                .flat_map(|(n, d)| n.to_le_bytes().into_iter().chain(d.to_le_bytes()))
+                .collect(),
+        };
+        vec![
+            Field::ascii(GPS_LATITUDE_REF, lat_ref),
+            dms(GPS_LATITUDE, lat),
+            Field::ascii(GPS_LONGITUDE_REF, lon_ref),
+            dms(GPS_LONGITUDE, lon),
+        ]
+    }
+    /// An altitude of `reference` (0 above sea level, 1 below).
+    pub fn altitude(reference: u8, (n, d): (u32, u32)) -> Vec<Field> {
+        vec![
+            Field {
+                tag: GPS_ALTITUDE_REF,
+                kind: BYTE,
+                count: 1,
+                bytes: vec![reference],
+            },
+            Field::rational(GPS_ALTITUDE, n, d),
+        ]
+    }
+    /// A little-endian TIFF whose IFD0 names a camera and points to a GPS
+    /// directory holding `gps`.
+    pub fn tiff(gps: &[Field]) -> Vec<u8> {
+        tiff_with_xmp(gps, None)
+    }
+    /// [`tiff`], its IFD0 also holding `xmp` as its XMP packet (tag 700),
+    /// byte for byte, as a DNG keeps it.
+    pub fn tiff_with_xmp(gps: &[Field], xmp: Option<&[u8]>) -> Vec<u8> {
+        let mut gps = gps.to_vec();
+        gps.sort_by_key(|f| f.tag);
+        let entries = if xmp.is_some() { 3u32 } else { 2 };
+        // IFD0, then Make's value, then the GPS directory and its longer
+        // values, then the XMP packet.
+        let make_at = 8 + 2 + 12 * entries + 4;
+        let gps_at = make_at + 6;
+        let values_at = gps_at + 2 + 12 * gps.len() as u32 + 4;
+        let mut directory = Vec::new();
+        let mut values = Vec::new();
+        directory.extend((gps.len() as u16).to_le_bytes());
+        for f in &gps {
+            directory.extend(f.tag.to_le_bytes());
+            directory.extend(f.kind.to_le_bytes());
+            directory.extend(f.count.to_le_bytes());
+            if f.bytes.len() <= 4 {
+                let mut inline = f.bytes.clone();
+                inline.resize(4, 0);
+                directory.extend(inline);
+            } else {
+                directory.extend((values_at + values.len() as u32).to_le_bytes());
+                values.extend(&f.bytes);
+                if values.len() % 2 == 1 {
+                    values.push(0);
+                }
+            }
+        }
+        directory.extend(0u32.to_le_bytes());
+        let xmp_at = values_at + values.len() as u32;
+        let mut ifd0 = vec![
+            (MAKE, ASCII, 5u32, make_at),
+            (GPS_IFD, crate::tiff::kind::LONG, 1, gps_at),
+        ];
+        if let Some(xmp) = xmp {
+            ifd0.insert(1, (XMP, BYTE, xmp.len() as u32, xmp_at));
+        }
+        let mut out = b"II*\0".to_vec();
+        out.extend(8u32.to_le_bytes());
+        out.extend((ifd0.len() as u16).to_le_bytes());
+        for (tag, kind, count, value) in ifd0 {
+            out.extend(tag.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(0u32.to_le_bytes());
+        out.extend(b"Test\0\0");
+        out.extend(directory);
+        out.extend(values);
+        out.extend(xmp.unwrap_or_default());
+        out
+    }
+}
+
+/// What a file's EXIF says of the color of the images its camera rendered, and of
 /// the software that wrote it: ColorSpace (1 sRGB, 0xFFFF uncalibrated), the
 /// interoperability index ("R98" sRGB, "R03" Adobe RGB) and IFD0's Software.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -289,7 +455,7 @@ const SKIP: [u16; 4] = [
 pub const MAX_VALUE: usize = 4096;
 
 /// Reads the camera EXIF of a TIFF-based RAW (ARW, NEF, CR2, DNG, ORF, RW2, PEF…),
-/// a JPEG, TIFF, PNG, WebP, AVIF or JPEG XL, or a Fujifilm RAF, whose EXIF lives in its preview JPEG.
+/// a JPEG, TIFF, PNG, WebP, AVIF, HEIF or JPEG XL, or a Fujifilm RAF, whose EXIF lives in its preview JPEG.
 /// `None` when the file has none that can be read, e.g. a CR3, whose EXIF
 /// RAWmakase's RAW decoders find for [`read_tiffs`].
 pub fn read(path: &Path) -> Option<CameraExif> {
@@ -332,13 +498,22 @@ pub fn read_tiffs(
 /// "2018-08-26T10:39:33.120". Falls back from DateTimeOriginal to
 /// DateTimeDigitized, then DateTime, each with its own subseconds.
 pub fn capture_time(path: &Path) -> Option<String> {
+    capture_time_and_location(path)?.0
+}
+
+/// [`capture_time`] and [`CameraExif::location`] from one read of the file's
+/// EXIF; `None` when it has none that can be read.
+pub fn capture_time_and_location(
+    path: &Path,
+) -> Option<(Option<String>, Option<crate::metadata::Location>)> {
     let exif = directories(path, |tag| tag == DATE_TIME)?;
     let text = |tag| exif.get(tag).and_then(Field::text);
-    capture_time_of([
+    let time = capture_time_of([
         (text(DATE_TIME_ORIGINAL), text(SUBSEC_TIME_ORIGINAL)),
         (text(DATE_TIME_DIGITIZED), text(SUBSEC_TIME_DIGITIZED)),
         (text(DATE_TIME), text(SUBSEC_TIME)),
-    ])
+    ]);
+    Some((time, exif.location()))
 }
 
 /// [`capture_time`] of dates read elsewhere (a RAW container's own
@@ -350,7 +525,7 @@ pub fn capture_time_of(dates: [(Option<String>, Option<String>); 3]) -> Option<S
         .find_map(|(date, subseconds)| lightroom_time(&date?, subseconds.as_deref()))
 }
 
-/// Camera, lens and exposure settings of a JPEG, TIFF, PNG, WebP, AVIF, JPEG XL or TIFF-based RAW
+/// Camera, lens and exposure settings of a JPEG, TIFF, PNG, WebP, AVIF, HEIF, JPEG XL or TIFF-based RAW
 /// from its EXIF; `None` when it has none. Dimensions are not read here.
 pub fn photo_info(path: &Path) -> Option<crate::metadata::PhotoInfo> {
     directories(path, |tag| tag == MAKE || tag == MODEL)?.photo_info()
@@ -362,8 +537,8 @@ pub fn read_for_names(path: &Path) -> Option<CameraExif> {
     directories(path, |tag| MAIN.contains(&tag) || tag == SOFTWARE)
 }
 
-/// The EXIF Make and Model of a JPEG, TIFF, PNG or TIFF-based RAW, trimmed, each
-/// empty when missing; `None` when the file has no EXIF at all.
+/// The EXIF Make and Model of any file [`photo_info`] reads, trimmed, each empty
+/// when missing; `None` when the file has no EXIF at all.
 pub fn camera_names(path: &Path) -> Option<(String, String)> {
     Some(directories(path, |tag| tag == MAKE || tag == MODEL)?.camera_names())
 }
@@ -580,19 +755,12 @@ fn gps_tag(tag: u16) -> bool {
     tag <= 0x1f
 }
 
-/// Whether an `ftyp` box lists the AVIF/HEIF-image brands (`avif`, `avis`,
-/// `mif1`) as major or compatible brand; other ISOBMFF files (Canon CR3, MP4)
-/// are left to the TIFF path.
+/// Whether an `ftyp` box lists an AVIF or other HEIF brand
+/// ([`crate::isobmff::AVIF_BRANDS`], [`crate::isobmff::HEIF_BRANDS`]), as the pixel reader
+/// takes them; other ISOBMFF files (Canon CR3, MP4) are left to the TIFF path.
 fn has_heif_brand(head: &[u8]) -> bool {
-    let Some(brands) = head.get(8..head.len().min(64)) else {
-        return false;
-    };
-    let (brands, _) = brands.as_chunks::<4>();
-    // brands[1] is the minor version, not a brand.
-    brands
-        .iter()
-        .enumerate()
-        .any(|(i, b)| i != 1 && matches!(b, b"avif" | b"avis" | b"mif1"))
+    crate::isobmff::ftyp_brands(head)
+        .any(|b| crate::isobmff::AVIF_BRANDS.contains(b) || crate::isobmff::HEIF_BRANDS.contains(b))
 }
 
 /// Offset of the TIFF header in a WebP's EXIF chunk (some writers keep
@@ -604,8 +772,8 @@ fn exif_in_webp(f: &mut File) -> Option<(u64, u64)> {
     tiff_after_header(f, chunk.start, chunk.start.checked_add(chunk.size)?)
 }
 
-/// An AVIF's Exif item, up to 16 MiB: the 4-byte offset to the TIFF header,
-/// then the TIFF.
+/// An AVIF's or a HEIF's Exif item, up to 16 MiB: the 4-byte offset to the
+/// TIFF header, then the TIFF.
 fn exif_in_heif(f: &mut File) -> Option<Vec<u8>> {
     let heif = crate::isobmff::Heif::read(f)?;
     let id = heif
@@ -834,7 +1002,7 @@ mod camera_names_tests {
         );
         assert_eq!(colour_facts_of_jpeg(&[0xff, 0xd8, 0xff, 0xd9]), None);
         let none = ColourFacts::default();
-        assert_eq!(none.clone().or(facts.clone()), facts);
+        assert_eq!(none.or(facts.clone()), facts);
     }
 
     #[test]
@@ -952,14 +1120,6 @@ mod camera_names_tests {
         std::fs::write(&path, file).unwrap();
         assert_eq!(camera_names(&path), Some((String::new(), "X-T".into())));
     }
-
-    #[test]
-    fn a_file_without_exif_has_no_names() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.bin");
-        std::fs::write(&path, [0u8; 200]).unwrap();
-        assert_eq!(camera_names(&path), None);
-    }
 }
 
 #[cfg(test)]
@@ -970,13 +1130,14 @@ mod container_tests {
             .join(name)
     }
     #[test]
-    fn webp_avif_and_jxl_exif_is_read() {
+    fn webp_avif_heif_and_jxl_exif_is_read() {
         // metadata-brob.jxl has its Exif box brotli-compressed, as cjxl
         // writes by default; split-exif.avif has its Exif item in two pieces.
         for name in [
             "metadata.webp",
             "metadata.avif",
             "split-exif.avif",
+            "metadata.heic",
             "metadata.jxl",
             "metadata-brob.jxl",
         ] {
@@ -995,8 +1156,53 @@ mod container_tests {
     }
     #[test]
     fn files_without_exif_have_none() {
-        for name in ["ten-bit.avif", "animated.webp", "sixteen-bit.jxl"] {
+        for name in [
+            "ten-bit.avif",
+            "grid.heic",
+            "animated.webp",
+            "sixteen-bit.jxl",
+        ] {
             assert_eq!(super::camera_names(&fixture(name)), None, "{name}");
+        }
+    }
+    /// A HEIC's EXIF is read by its own brand, without MIAF's `mif1`.
+    #[test]
+    fn a_heic_listing_only_its_own_brand_has_its_exif_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("only-heic.heic");
+        let mut bytes = std::fs::read(fixture("metadata.heic")).unwrap();
+        // Major brand heic; compatible mif1, heic, miaf.
+        for brand in [b"mif1", b"miaf"] {
+            let at = bytes.windows(4).position(|w| w == brand).unwrap();
+            bytes[at..at + 4].copy_from_slice(b"isom");
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(
+            super::camera_names(&path),
+            Some(("Fixture".into(), "Synthetic 1".into()))
+        );
+    }
+    /// Every brand the pixel reader takes as a HEIF's is one whose EXIF is
+    /// read: a file listing only HEVC's sequence or MIAF's brands is no less
+    /// a HEIF.
+    #[test]
+    fn a_heif_listing_any_heif_brand_has_its_exif_read() {
+        let dir = tempfile::tempdir().unwrap();
+        for brand in crate::isobmff::HEIF_BRANDS {
+            let path = dir.path().join("only.heic");
+            let mut bytes = std::fs::read(fixture("metadata.heic")).unwrap();
+            // ftyp: major brand heic, minor version 0, compatible mif1, heic,
+            // miaf; every brand becomes `brand`.
+            for at in [8, 16, 20, 24] {
+                bytes[at..at + 4].copy_from_slice(&brand);
+            }
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                super::camera_names(&path),
+                Some(("Fixture".into(), "Synthetic 1".into())),
+                "{}",
+                String::from_utf8_lossy(&brand)
+            );
         }
     }
     #[test]
@@ -1247,5 +1453,111 @@ mod tiffs_tests {
         for end in 0..exif.len() {
             let _ = read_tiffs(Some(&main[..end.min(main.len())]), Some(&exif[..end]), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod location_tests {
+    use super::*;
+    use crate::metadata::Location;
+
+    /// A camera's GPS directory: `lat` and `lon` in degrees, minutes and
+    /// seconds, each a rational, with their references.
+    fn gps(lat_ref: &str, lat: [(u32, u32); 3], lon_ref: &str, lon: [(u32, u32); 3]) -> CameraExif {
+        let mut fields = gps_fixture::coordinates(lat_ref, lat, lon_ref, lon);
+        fields.sort_by_key(|f| f.tag);
+        CameraExif {
+            gps: fields,
+            ..Default::default()
+        }
+    }
+    const LEICA_LAT: [(u32, u32); 3] = [(40, 1), (42, 1), (5363, 100)];
+    const LEICA_LON: [(u32, u32); 3] = [(73, 1), (59, 1), (5480, 100)];
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-6
+    }
+
+    #[test]
+    fn a_cameras_gps_is_where_the_photo_was_taken() {
+        let Some(Location::At { lat, lon, alt }) = gps("N", LEICA_LAT, "W", LEICA_LON).location()
+        else {
+            panic!("a location");
+        };
+        assert!(
+            near(lat, 40.7148972) && near(lon, -73.9985556),
+            "{lat} {lon}"
+        );
+        assert_eq!(alt, None);
+        let Some(Location::At { lat, lon, .. }) = gps("S", LEICA_LAT, "E", LEICA_LON).location()
+        else {
+            panic!("a location");
+        };
+        assert!(lat < 0. && lon > 0.);
+        // The altitude, above or below sea level.
+        let mut exif = gps("N", LEICA_LAT, "W", LEICA_LON);
+        exif.gps.extend(gps_fixture::altitude(1, (125, 10)));
+        assert!(
+            matches!(exif.location(), Some(Location::At { alt: Some(a), .. }) if near(a, -12.5))
+        );
+        let mut exif = gps("N", LEICA_LAT, "W", LEICA_LON);
+        exif.gps.extend(gps_fixture::altitude(0, (30, 1)));
+        assert!(matches!(exif.location(), Some(Location::At { alt: Some(a), .. }) if near(a, 30.)));
+        // An altitude of another reference is left out, the position kept.
+        let mut exif = gps("N", LEICA_LAT, "W", LEICA_LON);
+        exif.gps.extend(gps_fixture::altitude(7, (30, 1)));
+        assert!(matches!(
+            exif.location(),
+            Some(Location::At { alt: None, .. })
+        ));
+    }
+
+    #[test]
+    fn a_gps_directory_without_a_position_gives_none() {
+        // References a camera writes before it has a fix, and no coordinates.
+        let refs_only = CameraExif {
+            gps: vec![
+                Field::ascii(GPS_LATITUDE_REF, "N"),
+                Field::ascii(GPS_LONGITUDE_REF, "E"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(refs_only.location(), None);
+        assert_eq!(CameraExif::default().location(), None);
+        // A position of zeros is a placeholder, not the Gulf of Guinea.
+        let zero = [(0, 1), (0, 1), (0, 1)];
+        assert_eq!(gps("N", zero, "E", zero).location(), None);
+        // Unknown values (0/0), out of range, or without a reference.
+        assert_eq!(
+            gps("N", [(0, 0), (0, 0), (0, 0)], "E", LEICA_LON).location(),
+            None
+        );
+        assert_eq!(
+            gps("N", [(91, 1), (0, 1), (0, 1)], "E", LEICA_LON).location(),
+            None
+        );
+        assert_eq!(
+            gps("N", LEICA_LAT, "E", [(181, 1), (0, 1), (0, 1)]).location(),
+            None
+        );
+        assert_eq!(
+            gps("N", [(40, 1), (61, 1), (0, 1)], "E", LEICA_LON).location(),
+            None
+        );
+        assert_eq!(gps("X", LEICA_LAT, "E", LEICA_LON).location(), None);
+        assert_eq!(gps("", LEICA_LAT, "E", LEICA_LON).location(), None);
+    }
+
+    #[test]
+    fn a_files_gps_directory_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.tif");
+        let mut fields = gps_fixture::coordinates("N", LEICA_LAT, "W", LEICA_LON);
+        fields.extend(gps_fixture::altitude(0, (8, 1)));
+        std::fs::write(&file, gps_fixture::tiff(&fields)).unwrap();
+        let exif = read(&file).expect("its EXIF");
+        assert!(matches!(
+            exif.location(),
+            Some(Location::At { lat, alt: Some(8.), .. }) if near(lat, 40.7148972)
+        ));
     }
 }

@@ -9,6 +9,7 @@
 //! are copied into a computer's rows the first time it opens the catalog
 //! with this release; after that they are only written, for older releases.
 use super::db::{Db, Reads, Write, sql};
+use super::editable_previews::{read_relocated, relocated};
 use super::value::row;
 use super::{Catalog, FolderId, RootId};
 use anyhow::{Context, Result, ensure};
@@ -23,27 +24,11 @@ pub struct Computer {
     pub name: String,
 }
 impl Computer {
-    /// This computer.
-    pub fn this() -> Computer {
-        // Tests never write to the data folder of the computer they run on.
-        if cfg!(test) {
-            return Computer {
-                id: "test".into(),
-                name: "Test".into(),
-            };
-        }
-        Self::load_from(&crate::storage::local_data_dir()).unwrap_or_else(|_| {
-            // Without a writable data folder, the name is the most stable id left.
-            let name = host_name();
-            Computer {
-                id: format!("host:{name}"),
-                name,
-            }
-        })
-    }
-    /// The computer whose id is kept in `dir`, made there the first time.
-    pub fn load_from(dir: &Path) -> Result<Computer> {
-        let file = dir.join(id_file());
+    /// The computer named `name` whose id is kept in `dir` (the local data
+    /// folder), made there the first time. Nothing is looked up: the
+    /// program gives the name its system shows.
+    pub fn load_from(dir: &Path, name: String) -> Result<Computer> {
+        let file = dir.join(id_file(&name));
         let read = |file: &Path| -> Option<String> {
             let id = std::fs::read_to_string(file).ok()?.trim().to_string();
             (!id.is_empty()).then_some(id)
@@ -64,17 +49,14 @@ impl Computer {
                 }
             }
         };
-        Ok(Computer {
-            id,
-            name: host_name(),
-        })
+        Ok(Computer { id, name })
     }
 }
 /// The name of the file holding the computer id. On Linux the data folder
 /// can be in a home directory several computers share (over NFS, or a synced
-/// XDG_DATA_HOME), so each machine, as /etc/machine-id (else its host
-/// name) tells them apart, keeps its own.
-fn id_file() -> String {
+/// XDG_DATA_HOME), so each machine, as /etc/machine-id (else its `name`)
+/// tells them apart, keeps its own.
+fn id_file(name: &str) -> String {
     let machine = cfg!(target_os = "linux")
         .then(|| std::fs::read_to_string("/etc/machine-id").ok())
         .flatten()
@@ -82,7 +64,7 @@ fn id_file() -> String {
         .filter(|id| !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric()));
     // Without one, the host name still tells machines sharing a home apart.
     let host = || {
-        let name: String = host_name()
+        let name: String = name
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
             .collect();
@@ -97,33 +79,6 @@ fn id_file() -> String {
         None => "computer-id".into(),
     }
 }
-/// The computer's name as its system shows it, for labels only.
-fn host_name() -> String {
-    let run = |program: &str, args: &[&str]| {
-        std::process::Command::new(program)
-            .args(args)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .or_else(|| {
-            cfg!(target_os = "macos")
-                .then(|| run("scutil", &["--get", "ComputerName"]))
-                .flatten()
-        })
-        .or_else(|| {
-            std::fs::read_to_string("/etc/hostname")
-                .ok()
-                .map(|s| s.trim().to_string())
-        })
-        .or_else(|| run("hostname", &[]))
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "This computer".into())
-}
-
 /// Whether to keep a root's folder locations when the root moves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Overrides {
@@ -255,7 +210,7 @@ pub(super) fn names(logical: &str) -> impl Iterator<Item = &str> {
     logical.split('/').filter(|n| !n.is_empty())
 }
 /// Whether `path` was written on Windows: a drive letter or a UNC share.
-fn is_windows_path(path: &str) -> bool {
+pub(super) fn is_windows_path(path: &str) -> bool {
     let b = path.as_bytes();
     path.starts_with(r"\\")
         || (b.len() >= 3
@@ -456,7 +411,7 @@ impl Catalog {
                 "SELECT root, relative_path, path FROM folder_locations WHERE computer=?
                  ORDER BY root, relative_path"
             ),
-            &[&self.computer.id],
+            &[&self.opener.computer.id],
         )?;
         for l in locations {
             rows.entry(l.root)
@@ -464,10 +419,6 @@ impl Catalog {
                 .push((l.relative, PathBuf::from(l.path)));
         }
         Ok(rows)
-    }
-    /// A folder's root and logical path.
-    fn logical_path(&self, folder: FolderId) -> Result<(RootId, String)> {
-        logical_path(&self.db, folder)?.context("Unknown folder")
     }
     /// Finds root `id` at `path` on this computer, keeping its folders'
     /// own locations.
@@ -487,8 +438,14 @@ impl Catalog {
     fn set_root_location(&mut self, id: RootId, path: &Path, overrides: Overrides) -> Result<()> {
         ensure!(path.is_dir(), "Choose an existing folder");
         let path = path.to_string_lossy();
-        let computer = &self.computer.id;
-        self.db.write(|w| {
+        let computer = &self.opener.computer.id;
+        // As the transaction below writes this computer's rows.
+        let found = read_relocated(&self.db, computer, |rows| {
+            let own = rows.entry(id).or_default();
+            own.retain(|(relative, _)| !relative.is_empty() && overrides == Overrides::Keep);
+            own.push((String::new(), PathBuf::from(&*path)));
+        })?;
+        self.db.write(|w| relocated(w, computer, &found, |w| {
             // Older releases read the last change made anywhere.
             ensure!(
                 w.execute(
@@ -517,12 +474,13 @@ impl Catalog {
                 }
             }
             Ok(())
-        })
+        }))
     }
+    #[cfg(any(test, feature = "test-support"))]
     /// Finds folder `id` and its subfolders at `path` on this computer,
     /// keeping the locations of folders below it.
     pub fn relink_folder(&mut self, id: FolderId, path: &Path) -> Result<()> {
-        let (root, logical) = self.logical_path(id)?;
+        let (root, logical) = logical_path(&self.db, id)?.context("Unknown folder")?;
         self.relink_folder_at(root, &logical, path, Overrides::Keep)
     }
     /// Finds the folder of `root` at logical path `relative` and everything
@@ -537,8 +495,19 @@ impl Catalog {
         overrides: Overrides,
     ) -> Result<()> {
         ensure!(path.is_dir(), "Choose an existing folder");
-        let computer = &self.computer.id;
-        self.db.write(|w| {
+        let computer = &self.opener.computer.id;
+        // As the transaction below writes this computer's rows.
+        let found = read_relocated(&self.db, computer, |rows| {
+            let own = rows.entry(root).or_default();
+            own.retain(|(below, _)| {
+                below != relative && !(overrides == Overrides::Clear && within(relative, below))
+            });
+            own.push((
+                relative.to_string(),
+                PathBuf::from(&*path.to_string_lossy()),
+            ));
+        })?;
+        self.db.write(|w| relocated(w, computer, &found, |w| {
             let folders = logical_folders(w, root)?;
             ensure!(
                 folders.iter().any(|(_, logical)| within(relative, logical)),
@@ -572,14 +541,20 @@ impl Catalog {
                 )?;
             }
             Ok(())
-        })
+        }))
     }
     /// Forgets this computer's location of root `root` ('') or of its folder
     /// `relative`: it is then found through the nearest location above it,
     /// else where its root was added. Folders below keep their own.
     pub fn clear_folder_location(&mut self, root: RootId, relative: &str) -> Result<()> {
-        let computer = &self.computer.id;
-        self.db.write(|w| clear(w, computer, root, relative))
+        let computer = &self.opener.computer.id;
+        let found = read_relocated(&self.db, computer, |rows| {
+            if let Some(own) = rows.get_mut(&root) {
+                own.retain(|(below, _)| below != relative);
+            }
+        })?;
+        self.db
+            .write(|w| relocated(w, computer, &found, |w| clear(w, computer, root, relative)))
     }
     /// The folders of every root located separately on this computer, by
     /// root.
@@ -631,7 +606,7 @@ impl Catalog {
                  JOIN computers c ON c.id=l.computer WHERE l.computer<>?
                  ORDER BY c.name, l.relative_path"
             ),
-            &[&self.computer.id],
+            &[&self.opener.computer.id],
         )?;
         for e in others {
             elsewhere.entry(e.root).or_default().push((
@@ -665,14 +640,14 @@ impl Catalog {
     pub fn rename_computer(&mut self, name: &str) -> Result<()> {
         let name = name.trim();
         ensure!(!name.is_empty(), "Name this computer");
-        let computer = &self.computer.id;
+        let computer = &self.opener.computer.id;
         self.db.write(|w| {
             w.execute(
                 sql!("UPDATE computers SET name=? WHERE id=?"),
                 &[&name, computer],
             )
         })?;
-        self.computer.name = name.into();
+        std::sync::Arc::make_mut(&mut self.opener).computer.name = name.into();
         Ok(())
     }
     /// This computer's name as the catalog has it.
@@ -681,9 +656,9 @@ impl Catalog {
             .db
             .read_optional(
                 sql!("SELECT name FROM computers WHERE id=?"),
-                &[&self.computer.id],
+                &[&self.opener.computer.id],
             )?
-            .unwrap_or_else(|| self.computer.name.clone()))
+            .unwrap_or_else(|| self.opener.computer.name.clone()))
     }
 }
 /// Clears `computer`'s location of `relative` in `root` and, in the same

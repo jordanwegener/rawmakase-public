@@ -16,12 +16,27 @@ pub(crate) struct PhotoMeasures {
     /// Its luminance's 0.1th percentile: a darkest level a few dark pixels do not move,
     /// which Camera Raw's default black follows.
     pub(crate) dark: f32,
-    /// Its luminance's 99th percentile: the level Dehaze's response is relative to, and
-    /// a stop below the level Whites stretches toward.
+    /// Its luminance's 99th percentile (plain, used by HDR positive Whites).
     pub(crate) p99: f32,
+    /// Its luminance's 99th percentile excluding flat regions (tested at as-shot white
+    /// balance, reduced to `MAX_EDGE`): a stop below the level SDR positive Whites
+    /// stretches toward.
+    pub(crate) whites_p99: f32,
+    /// Its luminance's 1st percentile across all reduced cells, including flat regions
+    /// (so flat dark backgrounds do not trigger a false narrow-range lift): when the
+    /// scene's dynamic range `whites_p99 - whites_p01` is below 5 stops, Camera Raw
+    /// raises the SDR positive-Whites stretch target by `0.2 * (5 - dr)` stops.
+    pub(crate) whites_p01: f32,
+    /// Whether the source is a rendered file (JPEG, PNG, TIFF), which keeps the legacy
+    /// rendered-file Whites, Blacks and Contrast pivot rules calibrated against Lightroom.
+    pub(crate) rendered: bool,
+    /// Camera Raw 18.7's Contrast pivot (encoded sRGB level) measured on the raw scene
+    /// input (before the scene tone stage, profile tone curve and Dehaze). For rendered
+    /// files, `contrast_pivot` uses the legacy Lightroom-calibrated rendered rule instead.
+    pub(crate) contrast_pivot: f32,
 }
 /// What the stage cache keeps of a photo's measurement copy for the settings the
-/// measures read: the measures, and the haze positive Dehaze removes, measured on the
+/// measures read: the measures, and the haze Dehaze uses, measured on the
 /// same scene values the first time a render needs it; and what renders measure on
 /// the same scene values with one more setting, by that setting.
 #[derive(Debug)]
@@ -32,9 +47,12 @@ pub(crate) struct Measured {
     pivots: Kept<f32>,
     /// The Shadows/Highlights map's base by the Exposure it was built at.
     maps: Kept<std::sync::Arc<crate::develop::local_tone::MapBase>>,
-    /// The copy's camera colour (white balance, the profile's matrix and HueSatMap,
+    /// The copy's camera color (white balance, the profile's matrix and HueSatMap,
     /// calibration), which the map's base exposes.
     colors: std::sync::OnceLock<std::sync::Arc<Vec<[f32; 3]>>>,
+    /// The copy's linear scene RGB at as-shot white balance and Exposure 0, reused
+    /// across Highlights slider edits to measure the post-Highlights maximum.
+    as_shot: std::sync::OnceLock<std::sync::Arc<Vec<[f32; 3]>>>,
 }
 impl Measured {
     pub(crate) fn new(measures: PhotoMeasures) -> Self {
@@ -44,11 +62,12 @@ impl Measured {
             pivots: Kept::default(),
             maps: Kept::default(),
             colors: Default::default(),
+            as_shot: Default::default(),
         }
     }
-    /// The copy's camera colour, made by `make` unless kept. Not initialised in place: a
+    /// The copy's camera color, made by `make` unless kept. Not initialised in place: a
     /// render that waited on it could be the task its parallel work runs; renders
-    /// making it at the same time make the same colours.
+    /// making it at the same time make the same colors.
     pub(crate) fn colors(
         &self,
         make: impl FnOnce() -> Vec<[f32; 3]>,
@@ -58,6 +77,18 @@ impl Measured {
         }
         let colors = std::sync::Arc::new(make());
         self.colors.get_or_init(|| colors).clone()
+    }
+    /// The copy's linear scene RGB at as-shot white balance and Exposure 0, made by
+    /// `make` unless kept.
+    pub(crate) fn as_shot(
+        &self,
+        make: impl FnOnce() -> Vec<[f32; 3]>,
+    ) -> std::sync::Arc<Vec<[f32; 3]>> {
+        if let Some(c) = self.as_shot.get() {
+            return c.clone();
+        }
+        let colors = std::sync::Arc::new(make());
+        self.as_shot.get_or_init(|| colors).clone()
     }
     /// How many pivots and map bases are kept.
     #[cfg(test)]
@@ -126,10 +157,22 @@ impl Default for PhotoMeasures {
             min: -12.,
             dark: -12.,
             p99: -1.,
+            whites_p99: -1.,
+            whites_p01: -12.,
+            rendered: false,
+            contrast_pivot: crate::develop::basic_tone::TYPICAL_PIVOT,
         }
     }
 }
 impl PhotoMeasures {
+    /// The level positive Whites follows in an HDR render (log2) at `exposure` stops:
+    /// twice the 99th percentile of luminance, as in SDR, but not limited by the sensor's
+    /// white ([`super::hdr_whites`]). On the twelve HDR validation photos it predicts the
+    /// level Camera Raw's Whites +100 renders at to 0.17 stop (standard deviation); the
+    /// 98th and 99.5th percentiles do no better.
+    pub(crate) fn hdr_whites_level(&self, exposure: f32) -> f32 {
+        self.p99 + 1. + exposure
+    }
     /// The white point (log2 W*) at `exposure` stops: the sensor's white, limited to
     /// twice the photo's maximum but not below 1; with the sensor's white below 1
     /// (negative Exposure), that white but not below 0.5, so highlights expand by at
@@ -142,11 +185,20 @@ impl PhotoMeasures {
             sensor.min((self.max + exposure + 1.).max(0.))
         }
     }
-    /// The level Whites stretches toward (log2) at `exposure` stops: twice the 99th
-    /// percentile of luminance, at most the sensor's white (fitted on training photos;
-    /// docs/scene-tone-stage.md#whites-and-blacks).
+    /// The level SDR positive Whites stretches toward (log2) at `exposure` stops: twice
+    /// the 99th percentile of non-flat luminance, lifted by `0.2 * max(0, 5 - dr)` when
+    /// the photo's dynamic range `dr = whites_p99 - whites_p01` is under 5 stops, and
+    /// capped at `sensor.max(sensor.clamp(-1, 0) + 1)` (Camera Raw 18.7, measured on
+    /// synthetic probes; docs/scene-tone-stage.md#whites-and-blacks). Rendered files
+    /// keep their legacy cap at `sensor_white`.
     pub(crate) fn whites_top(&self, exposure: f32) -> f32 {
-        (self.p99 + 1.).min(self.sensor_white) + exposure
+        if self.rendered {
+            return (self.whites_p99 + 1.).min(self.sensor_white) + exposure;
+        }
+        let sensor = self.sensor_white + exposure;
+        let cap = sensor.max(sensor.clamp(-1., 0.) + 1.);
+        let dr = (self.whites_p99 - self.whites_p01).max(0.);
+        (self.whites_p99 + exposure + 1. + 0.2 * (5. - dr).max(0.)).min(cap)
     }
     /// The black key (log2 of the photo's darkest level) at `exposure` stops.
     pub(crate) fn black_key(&self, exposure: f32) -> f32 {
@@ -170,6 +222,10 @@ mod tests {
             min: -12.,
             dark: -12.,
             p99: -1.,
+            whites_p99: -1.,
+            whites_p01: -12.,
+            rendered: false,
+            ..Default::default()
         }
         .white_point(exposure)
         .exp2()
@@ -186,12 +242,29 @@ mod tests {
             min: -12.,
             dark: -12.,
             p99,
+            whites_p99: p99,
+            whites_p01: -12.,
+            rendered: false,
+            ..Default::default()
         };
         // A specular highlight at the sensor's white does not hold Whites back.
         assert_eq!(measures(1., -3.).whites_top(0.), -2.);
-        // Never above the sensor's white; Exposure moves it.
+        // Capped at `sensor.clamp(-1, 0) + 1`; Exposure moves it.
         assert_eq!(measures(1., 0.5).whites_top(0.), 1.);
         assert_eq!(measures(1., -3.).whites_top(-1.), -3.);
+        // Narrow dynamic range (< 5 stops) lifts the stretch target by 0.2 * (5 - dr).
+        let narrow = PhotoMeasures {
+            sensor_white: 0.,
+            max: -1.,
+            min: -3.,
+            dark: -3.,
+            p99: -1.,
+            whites_p99: -1.,
+            whites_p01: -3.,
+            rendered: false,
+            ..Default::default()
+        };
+        assert!((narrow.whites_top(0.) - 0.6).abs() < 1e-6);
     }
 
     #[test]

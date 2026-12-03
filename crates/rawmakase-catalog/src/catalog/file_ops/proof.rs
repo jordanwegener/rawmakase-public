@@ -22,7 +22,7 @@
 //! goes to the Trash. A listed name is a journalled one when they are the
 //! same composed, case and all.
 use super::disk::{Disk, Presence, parent};
-use crate::storage::fsops::{ContentHash, FsError, VolumeKind};
+use crate::fsops::{ContentHash, FsError, VolumeKind};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,8 @@ pub(in crate::catalog) enum Proof {
     /// By file id, on a volume that keeps them.
     #[default]
     Ids,
-    /// By exact name, size and SHA-256, on FAT and exFAT.
+    /// By exact name, size and SHA-256, on FAT, exFAT and SMB shares
+    /// ([`of`]).
     Names,
 }
 
@@ -51,7 +52,7 @@ pub(in crate::catalog) struct Proofs {
     #[serde(default)]
     pub copies: Proof,
     /// Its copies are made at their final names: their volume has no
-    /// exclusive rename (macOS's exFAT).
+    /// exclusive rename (macOS's exFAT, an SMB share).
     #[serde(default)]
     pub direct: bool,
     /// When it was planned, in seconds since 1970: an empty file left where
@@ -62,7 +63,7 @@ pub(in crate::catalog) struct Proofs {
 }
 
 impl Proofs {
-    pub fn is_default(&self) -> bool {
+    pub(super) fn is_default(&self) -> bool {
         *self == Self::default()
     }
 }
@@ -91,7 +92,7 @@ impl Proofs {
 /// so they prove nothing either. GVFS's FUSE mounts keep no
 /// birth time, no permissions and no extended attributes, and number files
 /// per mount.
-pub(super) fn of(facts: &crate::storage::fsops::VolumeFacts) -> Option<Proof> {
+pub(super) fn of(facts: &crate::fsops::VolumeFacts) -> Option<Proof> {
     match facts.kind {
         _ if facts.stable_ids => Some(Proof::Ids),
         VolumeKind::Fat | VolumeKind::Exfat if facts.local => Some(Proof::Names),
@@ -108,7 +109,7 @@ pub(super) fn of(facts: &crate::storage::fsops::VolumeFacts) -> Option<Proof> {
 /// by a rename that can replace a file another computer put at its name
 /// (measured on CIFS), so neither is used. Nothing is deleted instead. What
 /// a move's question says; the Trash decides when it runs.
-pub(super) fn no_trash(facts: &crate::storage::fsops::VolumeFacts) -> bool {
+pub(super) fn no_trash(facts: &crate::fsops::VolumeFacts) -> bool {
     facts.kind == VolumeKind::Smb
 }
 
